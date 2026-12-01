@@ -284,7 +284,7 @@ class FakeOzonPerformance:
 
 def _ingest_sample_marketplace_data(monkeypatch: pytest.MonkeyPatch) -> date:
     recent_ts = datetime.now(UTC).replace(microsecond=0) - timedelta(days=1)
-    monkeypatch.setattr(wb_collect, "_wb_client", lambda: FakeWbApi(recent_ts))
+    monkeypatch.setattr(wb_collect, "_wb_client", lambda capability: FakeWbApi(recent_ts))
     monkeypatch.setattr(ozon_collect, "_ozon_client", lambda: FakeOzonApi(recent_ts))
     monkeypatch.setattr(
         ozon_collect, "_ozon_performance_client", lambda: FakeOzonPerformance(recent_ts)

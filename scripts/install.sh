@@ -21,9 +21,7 @@ echo "  OK"
 # 2. Create .env if missing
 echo "[2/6] Configuring environment..."
 if [ ! -f .env ]; then
-  python3 scripts/init_env.py --env "${ENV:-dev}" || true
-  echo "  >> Edit .env and set your marketplace API keys, then re-run this script."
-  exit 1
+  python3 scripts/init_env.py --env "${ENV:-dev}"
 fi
 echo "  .env found"
 

@@ -18,11 +18,19 @@ from celery.signals import before_task_publish, task_postrun, task_prerun, worke
 from kombu import Queue
 
 from common.celery_config import DEFAULT_TASK_QUEUE, TASK_QUEUES, TASK_ROUTES
-from common.env_validation import collect_worker_startup_issues, raise_for_issues
+from common.env_validation import (
+    MARKETPLACE_CREDENTIAL_KEYS,
+    collect_worker_startup_issues,
+    configured_credential,
+    raise_for_issues,
+)
 from common.file_secrets import load_file_secrets
 from common.redis_url import build_redis_url
 
 load_file_secrets()
+for credential_key in MARKETPLACE_CREDENTIAL_KEYS:
+    if credential_key in os.environ:
+        os.environ[credential_key] = configured_credential(os.environ[credential_key])
 
 REDIS_URL = build_redis_url(
     os.getenv("REDIS_URL", "redis://localhost:6379/0"),

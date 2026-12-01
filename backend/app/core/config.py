@@ -4,12 +4,13 @@ from __future__ import annotations
 
 from functools import lru_cache
 
-from pydantic import Field
+from pydantic import Field, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 from common.env_validation import (
     STRICT_ENVIRONMENTS,
     collect_backend_startup_issues,
+    configured_credential,
     raise_for_issues,
 )
 from common.file_secrets import load_file_secrets
@@ -107,6 +108,25 @@ class Settings(BaseSettings):
     admin_rate_limit_per_minute: str = Field(
         default="20/minute", alias="ADMIN_RATE_LIMIT_PER_MINUTE"
     )
+
+    @field_validator(
+        "wb_statistics_token",
+        "wb_analytics_token",
+        "wb_marketplace_token",
+        "wb_content_token",
+        "wb_feedbacks_token",
+        "ozon_client_id",
+        "ozon_api_key",
+        "ym_api_key",
+        "ym_api_key_pricing",
+        "ym_api_key_reviews",
+        "ym_business_id",
+        "ym_campaign_id",
+        mode="before",
+    )
+    @classmethod
+    def normalize_marketplace_credential(cls, value: str | None) -> str:
+        return configured_credential(value)
 
     @property
     def is_strict_env(self) -> bool:

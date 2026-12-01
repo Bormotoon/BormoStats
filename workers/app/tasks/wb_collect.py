@@ -128,15 +128,21 @@ RAW_WB_FUNNEL_COLUMNS = [
 ]
 
 
-def _wb_client() -> WbApiClient | None:
+def _wb_client(capability: str) -> WbApiClient | None:
     statistics_token = os.getenv("WB_TOKEN_STATISTICS", "")
     analytics_token = os.getenv("WB_TOKEN_ANALYTICS", "")
-    if not statistics_token or not analytics_token:
+    finance_token = os.getenv("WB_TOKEN_FINANCE", "")
+    required_token = {
+        "statistics": statistics_token,
+        "analytics": analytics_token,
+        "finance": finance_token or statistics_token,
+    }[capability]
+    if not required_token:
         return None
     return WbApiClient(
         statistics_token=statistics_token,
         analytics_token=analytics_token,
-        finance_token=os.getenv("WB_TOKEN_FINANCE", ""),
+        finance_token=finance_token,
     )
 
 
@@ -145,7 +151,7 @@ def _wb_client() -> WbApiClient | None:
 
 @shared_task(name="tasks.wb_collect.wb_sales_incremental")
 def wb_sales_incremental(account_id: str = WB_ACCOUNT_ID) -> dict[str, Any]:
-    wb = _wb_client()
+    wb = _wb_client("statistics")
     if wb is None:
         return {"status": "skipped", "reason": "missing WB tokens"}
 
@@ -166,7 +172,7 @@ def wb_sales_incremental(account_id: str = WB_ACCOUNT_ID) -> dict[str, Any]:
 
 @shared_task(name="tasks.wb_collect.wb_sales_backfill_days")
 def wb_sales_backfill_days(days: int = 14, account_id: str = WB_ACCOUNT_ID) -> dict[str, Any]:
-    wb = _wb_client()
+    wb = _wb_client("statistics")
     if wb is None:
         return {"status": "skipped", "reason": "missing WB tokens"}
 
@@ -191,7 +197,7 @@ def wb_sales_backfill_days(days: int = 14, account_id: str = WB_ACCOUNT_ID) -> d
 
 @shared_task(name="tasks.wb_collect.wb_orders_incremental")
 def wb_orders_incremental(account_id: str = WB_ACCOUNT_ID) -> dict[str, Any]:
-    wb = _wb_client()
+    wb = _wb_client("statistics")
     if wb is None:
         return {"status": "skipped", "reason": "missing WB tokens"}
 
@@ -212,7 +218,7 @@ def wb_orders_incremental(account_id: str = WB_ACCOUNT_ID) -> dict[str, Any]:
 
 @shared_task(name="tasks.wb_collect.wb_orders_backfill_days")
 def wb_orders_backfill_days(days: int = 14, account_id: str = WB_ACCOUNT_ID) -> dict[str, Any]:
-    wb = _wb_client()
+    wb = _wb_client("statistics")
     if wb is None:
         return {"status": "skipped", "reason": "missing WB tokens"}
 
@@ -237,7 +243,7 @@ def wb_orders_backfill_days(days: int = 14, account_id: str = WB_ACCOUNT_ID) -> 
 
 @shared_task(name="tasks.wb_collect.wb_stocks_snapshot")
 def wb_stocks_snapshot(account_id: str = WB_ACCOUNT_ID) -> dict[str, Any]:
-    wb = _wb_client()
+    wb = _wb_client("analytics")
     if wb is None:
         return {"status": "skipped", "reason": "missing WB tokens"}
 
@@ -262,7 +268,7 @@ def wb_stocks_snapshot(account_id: str = WB_ACCOUNT_ID) -> dict[str, Any]:
 def wb_funnel_roll(account_id: str = WB_ACCOUNT_ID) -> dict[str, Any]:
     task_name = "tasks.wb_collect.wb_funnel_roll"
     run_id, started_at = new_run_context()
-    wb = _wb_client()
+    wb = _wb_client("analytics")
     if wb is None:
         return {"status": "skipped", "reason": "missing WB tokens"}
 
@@ -315,7 +321,7 @@ def wb_funnel_backfill_days(days: int = 14, account_id: str = WB_ACCOUNT_ID) -> 
     safe_days = max(1, min(days, 364))
     task_name = "tasks.wb_collect.wb_funnel_backfill_days"
     run_id, started_at = new_run_context()
-    wb = _wb_client()
+    wb = _wb_client("analytics")
     if wb is None:
         return {"status": "skipped", "reason": "missing WB tokens"}
 
@@ -372,7 +378,7 @@ def _moscow_today() -> date:
 def _collect_sales_report(account_id: str, from_day: date) -> dict[str, Any]:
     task_name = "tasks.wb_collect.wb_finance_report"
     run_id, started_at = new_run_context()
-    wb = _wb_client()
+    wb = _wb_client("finance")
     if wb is None:
         return {"status": "skipped", "reason": "missing WB tokens"}
 
@@ -447,7 +453,7 @@ def wb_balance_snapshot(account_id: str = WB_ACCOUNT_ID) -> dict[str, Any]:
     """The balance widget of the seller cabinet: current balance and the amount to withdraw."""
     task_name = "tasks.wb_collect.wb_balance_snapshot"
     run_id, started_at = new_run_context()
-    wb = _wb_client()
+    wb = _wb_client("finance")
     if wb is None:
         return {"status": "skipped", "reason": "missing WB tokens"}
     ch_client = get_ch_client()
