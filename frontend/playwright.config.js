@@ -10,6 +10,7 @@ export default defineConfig({
   use: {
     baseURL: "http://127.0.0.1:4173/ui/",
     trace: "retain-on-failure",
+    ...(process.env.PLAYWRIGHT_CHROME_CHANNEL ? { channel: process.env.PLAYWRIGHT_CHROME_CHANNEL } : {}),
   },
   webServer: {
     command: "npm run build && npx vite preview --host 127.0.0.1 --port 4173 --strictPort",

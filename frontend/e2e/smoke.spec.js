@@ -24,6 +24,7 @@ async function mockApi(page, { seenKeys = [] } = {}) {
     const key = request.headers()["x-api-key"] || "";
     seenKeys.push({ url: request.url(), key });
     const path = new URL(request.url()).pathname;
+    if (path.endsWith("/auth/setup") && request.method() === "GET") return json(route, 200, { required: false });
     if (path.endsWith("/auth/login")) {
       const body = request.postDataJSON();
       if (body.email === "ann@example.com" && body.password === "correct horse") return json(route, 200, { token: USER_KEY });

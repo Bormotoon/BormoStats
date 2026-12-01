@@ -4,7 +4,7 @@ from typing import Any
 from uuid import uuid4
 
 import pytest
-from app.tasks import wb_collect
+from app.tasks import ozon_collect, wb_collect, ym_collect
 from fastapi.testclient import TestClient
 
 
@@ -73,3 +73,43 @@ def test_owner_and_managed_marketplace_flow(
     assert not result.json()["configured"]["WB_TOKEN_STATISTICS"]
     assert wb_collect.wb_sales_incremental()["status"] == "skipped"
     assert observed == [sample]
+
+    # Ozon and Yandex Market must work independently of the disconnected WB.
+    states = {row["marketplace"]: row for row in api_client.get(url, headers=headers).json()}
+    for provider, values in (
+        ("ozon", {"OZON_API_KEY": sample + "-ozon"}),
+        ("ym", {"YM_API_KEY": sample + "-ym", "YM_BUSINESS_ID": "123", "YM_CAMPAIGN_ID": "456"}),
+    ):
+        result = api_client.put(
+            f"{url}/{provider}",
+            json={"revision": states[provider]["revision"], "values": values},
+            headers=headers,
+        )
+        assert result.status_code == 200, result.text
+        assert result.json()["source"] == "managed"
+        assert sample not in result.text
+
+    received: list[str] = []
+
+    def fake_ozon(**kwargs: Any) -> object:
+        received.append(kwargs["api_key"])
+        return object()
+
+    def fake_ym(value: str) -> object:
+        received.append(value)
+        return object()
+
+    monkeypatch.setattr(ozon_collect, "OzonApiClient", fake_ozon)
+    monkeypatch.setattr(ym_collect, "YmClient", fake_ym)
+    monkeypatch.setattr(
+        ozon_collect,
+        "_collect_postings",
+        lambda **kw: {"connected": ozon_collect._ozon_client() is not None},
+    )
+    monkeypatch.setattr(
+        ym_collect, "_collect", lambda *a, **kw: {"connected": ym_collect._client() is not None}
+    )
+    assert ozon_collect.ozon_postings_incremental()["connected"]
+    assert ym_collect.ym_offer_mappings_snapshot()["connected"]
+    assert received == [sample + "-ozon", sample + "-ym"]
+    assert wb_collect.wb_sales_incremental()["status"] == "skipped"
