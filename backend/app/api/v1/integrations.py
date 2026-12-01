@@ -17,6 +17,7 @@ from app.models.integrations import (
     WebhookTestResult,
 )
 from app.services.integrations_service import IntegrationsService
+from app.services.marketplace_credentials import scoped_settings
 from fastapi import APIRouter, Body, HTTPException, Query, status
 
 from common.webhooks import EVENT_TYPES, WILDCARD_EVENT
@@ -51,7 +52,10 @@ def stock_update(
 
 
 @router.get("/stock/config")
-def stock_config(settings: SettingsDependency, auth: ManagerAuth) -> dict[str, str]:
+def stock_config(
+    ch: ChClientDependency, settings: SettingsDependency, auth: ManagerAuth
+) -> dict[str, str]:
+    settings, _ = scoped_settings(ch, settings, auth.organization_id)
     return {
         "ym_stock_mode": settings.ym_stock_mode,
         "ym_campaign_id": settings.ym_campaign_id,

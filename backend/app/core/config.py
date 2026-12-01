@@ -78,6 +78,13 @@ class Settings(BaseSettings):
     ai_api_key: str = Field(default="", alias="AI_API_KEY")
     ai_model: str = Field(default="gpt-4o-mini", alias="AI_MODEL")
 
+    wb_account_id: str = Field(default="default", alias="WB_ACCOUNT_ID")
+    ozon_account_id: str = Field(default="default", alias="OZON_ACCOUNT_ID")
+    wb_finance_token: str = Field(default="", alias="WB_TOKEN_FINANCE")
+    wb_prices_token: str = Field(default="", alias="WB_TOKEN_PRICES")
+    wb_promotion_token: str = Field(default="", alias="WB_TOKEN_PROMOTION")
+    ozon_perf_client_id: str = Field(default="", alias="OZON_PERF_CLIENT_ID")
+    ozon_perf_client_secret: str = Field(default="", alias="OZON_PERF_CLIENT_SECRET")
     wb_statistics_token: str = Field(default="", alias="WB_TOKEN_STATISTICS")
     wb_analytics_token: str = Field(default="", alias="WB_TOKEN_ANALYTICS")
     wb_marketplace_token: str = Field(default="", alias="WB_TOKEN_MARKETPLACE")
@@ -110,6 +117,11 @@ class Settings(BaseSettings):
     )
 
     @field_validator(
+        "wb_finance_token",
+        "wb_prices_token",
+        "wb_promotion_token",
+        "ozon_perf_client_id",
+        "ozon_perf_client_secret",
         "wb_statistics_token",
         "wb_analytics_token",
         "wb_marketplace_token",

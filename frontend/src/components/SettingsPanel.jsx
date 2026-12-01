@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
 import { SignOut, Storefront, UserCircle, Warning } from "@phosphor-icons/react";
+import MarketplaceConnections from "./MarketplaceConnections.jsx";
 import { SHOP_RENAMED_EVENT } from "./Layout.jsx";
 import { useI18n } from "../utils/i18n.jsx";
 import {
@@ -140,6 +141,8 @@ export default function SettingsPanel() {
       {principal && ["admin", "owner"].includes(principal.role) && <ShopName initial={principal.organization_name || ""} />}
 
       {principal && principal.auth_method !== "admin_key" && <PasswordChange />}
+
+      {principal?.role === "owner" && <MarketplaceConnections key={principal.organization_id} principal={principal} />}
 
       <button
         type="button"

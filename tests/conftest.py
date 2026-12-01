@@ -60,6 +60,12 @@ _DEFAULTS = {
     "WEBHOOK_ALLOW_PRIVATE_TARGETS": "false",
     "MARKETPLACE_ACTIONS_ENABLED": "false",
 }
+from common.env_validation import MARKETPLACE_CREDENTIAL_KEYS  # noqa: E402
+
+for key in MARKETPLACE_CREDENTIAL_KEYS:
+    _DEFAULTS.setdefault(key, "")
+for key in ("WB_ACCOUNT_ID", "OZON_ACCOUNT_ID", "YM_ACCOUNT_ID"):
+    _DEFAULTS.setdefault(key, "")
 for key, value in _DEFAULTS.items():
     os.environ.setdefault(key, value)
 

@@ -44,7 +44,6 @@ marketplace price APIs otherwise; all outcomes are audited in ``sys_marketplace_
 
 from __future__ import annotations
 
-import os
 from collections import Counter
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -52,6 +51,7 @@ from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import structlog
+from app.utils import marketplace_credentials as credentials
 from app.utils.celery_helpers import shared_task
 from app.utils.events import emit_event
 from app.utils.locking import LockNotAcquiredError, lock_scope
@@ -521,6 +521,7 @@ def price_executor(
 
 
 @shared_task(name=TASK_NAME)
+@credentials.marketplace_task()
 def repricer_evaluate_rules() -> dict[str, object]:
     """Evaluate active price rules; simulate or apply price changes with an audit trail."""
     run_id, started_at = new_run_context()
@@ -529,21 +530,21 @@ def repricer_evaluate_rules() -> dict[str, object]:
     try:
         with (
             lock_scope(get_redis_client(), source="repricer", account_id="all", ttl_seconds=900),
-            WbActionsClient(prices_token=os.getenv("WB_TOKEN_PRICES", "")) as wb,
+            WbActionsClient(prices_token=credentials.value("WB_TOKEN_PRICES")) as wb,
             OzonActionsClient(
-                client_id=os.getenv("OZON_CLIENT_ID", ""), api_key=os.getenv("OZON_API_KEY", "")
+                client_id=credentials.value("OZON_CLIENT_ID"),
+                api_key=credentials.value("OZON_API_KEY"),
             ) as ozon,
             YmActionsClient(
-                api_key=os.getenv("YM_API_KEY_PRICING", "") or os.getenv("YM_API_KEY", ""),
-                business_id=os.getenv("YM_BUSINESS_ID", ""),
-                campaign_id=os.getenv("YM_CAMPAIGN_ID", ""),
+                api_key=credentials.value("YM_API_KEY_PRICING") or credentials.value("YM_API_KEY"),
+                business_id=credentials.value("YM_BUSINESS_ID"),
+                campaign_id=credentials.value("YM_CAMPAIGN_ID"),
             ) as ym,
         ):
             budget = max_actions_per_run()
             for rule in fetch_active_rules(client):
-                ym_account = os.getenv("YM_ACCOUNT_ID") or os.getenv("YM_CAMPAIGN_ID") or "default"
-                if rule.marketplace == "ym" and rule.account_id != ym_account:
-                    stats["ym_account_mismatch"] += 1
+                if not credentials.permits(rule.marketplace, rule.account_id, rule.organization_id):
+                    stats[f"{rule.marketplace}_account_mismatch"] += 1
                     continue
                 stats["checked"] += 1
                 try:

@@ -81,3 +81,30 @@ def test_password_sign_in_opens_a_session_that_signs_out(
 
     assert api_client.post("/api/v1/auth/logout", headers=_as(token)).json() == {"revoked": True}
     assert api_client.get("/api/v1/users/me", headers=_as(token)).status_code == 401
+
+
+def test_recovery_invalidates_previous_session(
+    integration_runtime: Any, api_client: TestClient
+) -> None:
+    created = api_client.post(
+        "/api/v1/users",
+        json={"name": "Recovery owner", "email": "recover@example.test", "role": 1, "org_role": 1},
+    )
+    assert created.status_code == 201
+    uid = created.json()["user_id"]
+    assert (
+        api_client.put(
+            f"/api/v1/auth/users/{uid}/password", json={"password": "original-demo"}
+        ).status_code
+        == 200
+    )
+    old = api_client.post(
+        "/api/v1/auth/login",
+        json={"email": "recover@example.test", "password": "original-demo"},
+        headers=_as(""),
+    ).json()["token"]
+    body = {"email": "recover@example.test", "password": "replacement-demo"}
+    assert api_client.post("/api/v1/auth/recover", json=body, headers=_as("")).status_code == 401
+    assert api_client.post("/api/v1/auth/recover", json=body).status_code == 200
+    assert api_client.get("/api/v1/users/me", headers=_as(old)).status_code == 401
+    assert api_client.post("/api/v1/auth/login", json=body, headers=_as("")).status_code == 200

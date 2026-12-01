@@ -84,6 +84,8 @@ class ObservabilityMiddleware(BaseHTTPMiddleware):
             response.headers["Permissions-Policy"] = (
                 "geolocation=(), camera=(), microphone=(), payment=()"
             )
+            if request.url.path.startswith(("/api/v1/auth/", "/api/v1/marketplace-credentials")):
+                response.headers["Cache-Control"] = "no-store"
             if request.url.path.startswith("/api/"):
                 response.headers["Content-Security-Policy"] = (
                     "default-src 'none'; frame-ancestors 'none'"

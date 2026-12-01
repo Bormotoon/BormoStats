@@ -19,6 +19,7 @@ from app.models.integrations import (
     WebhookSubscriptionUpdate,
     WebhookSubscriptionWithSecret,
 )
+from app.services.marketplace_credentials import scoped_settings
 from app.services.task_queue import send_task
 from clickhouse_connect.driver import Client
 
@@ -67,13 +68,24 @@ class IntegrationsService:
     def push_stock(
         self, items: list[StockUpdateItem], marketplace: str | None = None
     ) -> list[StockUpdateResult]:
+        cfg, _ = scoped_settings(self._ch, self._settings, self._org)
+        # Keep the original cached settings untouched; this service is per request.
+        resolved = IntegrationsService(self._ch, cfg, self._org)
         results: list[StockUpdateResult] = []
+        if not cfg.marketplace_actions_enabled:
+            return [
+                StockUpdateResult(
+                    marketplace=mp, success=False, errors=["Marketplace actions are disabled"]
+                )
+                for mp in ("wb", "ozon", "ym")
+                if marketplace is None or marketplace == mp
+            ]
         if marketplace is None or marketplace == "wb":
-            results.append(self._push_wb_stock(items))
+            results.append(resolved._push_wb_stock(items))
         if marketplace is None or marketplace == "ozon":
-            results.append(self._push_ozon_stock(items))
+            results.append(resolved._push_ozon_stock(items))
         if marketplace is None or marketplace == "ym":
-            results.append(self._push_ym_stock(items))
+            results.append(resolved._push_ym_stock(items))
         self.emit_event(
             "stock.update.completed",
             {

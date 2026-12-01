@@ -21,6 +21,7 @@ _EXEMPT_PATHS = frozenset({"/", "/health", "/ready", "/metrics"})
 _ADMIN_PREFIXES = ("/api/v1/admin", "/api/v1/organizations", "/api/v1/integrations")
 # password guessing: sign-in attempts get their own, much smaller bucket per client
 LOGIN_PATH = "/api/v1/auth/login"
+LOGIN_PATHS = frozenset({LOGIN_PATH, "/api/v1/auth/setup", "/api/v1/auth/recover"})
 LOGIN_RATE_LIMIT = "10/minute"
 MAX_TRACKED_CLIENTS = 10_000
 
@@ -89,7 +90,7 @@ def setup_rate_limiter(app: FastAPI, settings: Settings) -> None:
             is_admin = path.startswith(_ADMIN_PREFIXES)
             buckets = admin_buckets if is_admin else public_buckets
             bucket_key = "admin" if is_admin else "public"
-            if path == LOGIN_PATH:
+            if path in LOGIN_PATHS:
                 buckets, bucket_key = login_buckets, "login"
             client_key = request.client.host if request.client else "unknown"
 

@@ -8,6 +8,7 @@ from collections.abc import Callable
 from typing import Any
 
 import httpx
+from app.utils import marketplace_credentials as credentials
 from app.utils.celery_helpers import shared_task
 from app.utils.history_archive import (
     STAT_SPECS,
@@ -119,11 +120,12 @@ def _commit_catalogue(
 
 
 @shared_task(name="tasks.history.wb_catalog_snapshot")
+@credentials.marketplace_task("wb")
 def wb_catalog_snapshot(account_id: str = WB_ACCOUNT_ID) -> dict[str, Any]:
-    content_token = os.getenv("WB_TOKEN_CONTENT", "").strip()
+    content_token = credentials.value("WB_TOKEN_CONTENT").strip()
     if not content_token:
         return {"status": "skipped", "reason": "missing WB_TOKEN_CONTENT"}
-    prices_token = os.getenv("WB_TOKEN_PRICES", "").strip()
+    prices_token = credentials.value("WB_TOKEN_PRICES").strip()
 
     def build() -> tuple[dict[str, dict[str, Any]], tuple[str, ...]]:
         with WbCatalogClient(content_token, prices_token) as wb:
@@ -141,9 +143,10 @@ def wb_catalog_snapshot(account_id: str = WB_ACCOUNT_ID) -> dict[str, Any]:
 
 
 @shared_task(name="tasks.history.ozon_catalog_snapshot")
+@credentials.marketplace_task("ozon")
 def ozon_catalog_snapshot(account_id: str = OZON_ACCOUNT_ID) -> dict[str, Any]:
-    client_id = os.getenv("OZON_CLIENT_ID", "")
-    api_key = os.getenv("OZON_API_KEY", "")
+    client_id = credentials.value("OZON_CLIENT_ID")
+    api_key = credentials.value("OZON_API_KEY")
     if not client_id or not api_key:
         return {"status": "skipped", "reason": "missing Ozon credentials"}
 
@@ -172,9 +175,10 @@ def ozon_catalog_snapshot(account_id: str = OZON_ACCOUNT_ID) -> dict[str, Any]:
 
 
 @shared_task(name="tasks.history.ym_catalog_snapshot")
+@credentials.marketplace_task("ym")
 def ym_catalog_snapshot(account_id: str = YM_ACCOUNT_ID) -> dict[str, Any]:
-    api_key = os.getenv("YM_API_KEY", "")
-    business_id = os.getenv("YM_BUSINESS_ID", "")
+    api_key = credentials.value("YM_API_KEY")
+    business_id = credentials.value("YM_BUSINESS_ID")
     if not api_key or not business_id:
         return {"status": "skipped", "reason": "missing Yandex Market credentials"}
 
@@ -182,8 +186,8 @@ def ym_catalog_snapshot(account_id: str = YM_ACCOUNT_ID) -> dict[str, Any]:
         with YmClient(api_key) as ym:
             mappings = ym.offer_mappings(business_id)
             prices = (
-                ym.offer_prices(os.getenv("YM_CAMPAIGN_ID", ""))
-                if os.getenv("YM_CAMPAIGN_ID")
+                ym.offer_prices(credentials.value("YM_CAMPAIGN_ID"))
+                if credentials.value("YM_CAMPAIGN_ID")
                 else []
             )
         docs: dict[str, dict[str, Any]] = {}

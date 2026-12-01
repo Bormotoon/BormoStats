@@ -397,6 +397,8 @@ def resolve_auth_context(
     digest = hashlib.sha256(key.encode("utf-8")).hexdigest()
     cached = _CACHE.get(digest)
     if cached is not None:
+        if key.startswith(SESSION_PREFIX) and not SessionService(ch).is_current(key):
+            raise _unauthorized("session expired, sign in again")
         return cached
     if key.startswith(SESSION_PREFIX):
         ctx = _authenticate_session(request, ch, key)
