@@ -352,7 +352,15 @@ def api_client(integration_runtime: IntegrationEnv) -> TestClient:
     app.state.ch_client = ch_client  # used by the audit middleware
 
     try:
-        with TestClient(app, headers={"X-API-Key": integration_runtime.admin_api_key}) as client:
+        # The app's rate limiter survives across TestClient lifetimes. Give each
+        # independent test its own documentation-range client address, without
+        # relaxing the production rate limit or bypassing the middleware.
+        client_host = f"2001:db8::{uuid4().hex[:4]}:{uuid4().hex[:4]}"
+        with TestClient(
+            app,
+            headers={"X-API-Key": integration_runtime.admin_api_key},
+            client=(client_host, 50000),
+        ) as client:
             yield client
     finally:
         app.dependency_overrides.clear()
