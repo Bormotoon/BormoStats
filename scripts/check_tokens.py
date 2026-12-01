@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Validate required marketplace credentials and smoke-check API access."""
+"""Validate infrastructure and smoke-check configured marketplace credentials."""
 
 from __future__ import annotations
 
@@ -19,7 +19,12 @@ ROOT_DIR = Path(__file__).resolve().parents[1]
 if str(ROOT_DIR) not in sys.path:
     sys.path.insert(0, str(ROOT_DIR))
 
-from common.env_validation import collect_bootstrap_issues  # noqa: E402
+from common.env_validation import (  # noqa: E402
+    collect_bootstrap_issues,
+    collect_marketplace_issues,
+    configured_credential,
+)
+from common.file_secrets import load_file_secrets  # noqa: E402
 
 
 @dataclass(frozen=True)
@@ -84,11 +89,10 @@ def _request_json(
 
 def _as_error_detail(exc: Exception) -> str:
     if isinstance(exc, HTTPError):
-        body = exc.read().decode("utf-8", errors="replace")[:200]
-        return f"http_{exc.code}: {body}"
+        return f"http_{exc.code}"
     if isinstance(exc, URLError):
-        return f"network_error: {exc.reason}"
-    return str(exc)
+        return "network_error"
+    return type(exc).__name__
 
 
 def _validate_env() -> list[str]:
@@ -144,7 +148,7 @@ def _check_wb_token_ttl() -> CheckResult:
 
 
 def _check_wb_statistics(timeout_seconds: float) -> CheckResult:
-    token = os.getenv("WB_TOKEN_STATISTICS", "")
+    token = configured_credential(os.getenv("WB_TOKEN_STATISTICS"))
     dt = (datetime.now(UTC) - timedelta(hours=2)).strftime("%Y-%m-%dT%H:%M:%S")
     try:
         status, payload = _request_json(
@@ -161,7 +165,7 @@ def _check_wb_statistics(timeout_seconds: float) -> CheckResult:
 
 
 def _check_wb_analytics(timeout_seconds: float) -> CheckResult:
-    token = os.getenv("WB_TOKEN_ANALYTICS", "")
+    token = configured_credential(os.getenv("WB_TOKEN_ANALYTICS"))
     today = datetime.now(UTC).date().strftime("%Y-%m-%d")
     body = {"selectedPeriod": {"start": today, "end": today}, "limit": 1, "offset": 0}
     try:
@@ -178,8 +182,8 @@ def _check_wb_analytics(timeout_seconds: float) -> CheckResult:
 
 
 def _check_ozon_seller(timeout_seconds: float) -> CheckResult:
-    client_id = os.getenv("OZON_CLIENT_ID", "")
-    api_key = os.getenv("OZON_API_KEY", "")
+    client_id = configured_credential(os.getenv("OZON_CLIENT_ID"))
+    api_key = configured_credential(os.getenv("OZON_API_KEY"))
     now = datetime.now(UTC)
     since = (now - timedelta(minutes=30)).strftime("%Y-%m-%dT%H:%M:%SZ")
     to = now.strftime("%Y-%m-%dT%H:%M:%SZ")
@@ -198,8 +202,8 @@ def _check_ozon_seller(timeout_seconds: float) -> CheckResult:
 
 
 def _check_ozon_finance(timeout_seconds: float) -> CheckResult:
-    client_id = os.getenv("OZON_CLIENT_ID", "")
-    api_key = os.getenv("OZON_API_KEY", "")
+    client_id = configured_credential(os.getenv("OZON_CLIENT_ID"))
+    api_key = configured_credential(os.getenv("OZON_API_KEY"))
     day = (date.today() - timedelta(days=1)).strftime("%Y-%m-%d")
     try:
         status, _ = _request_json(
@@ -215,8 +219,8 @@ def _check_ozon_finance(timeout_seconds: float) -> CheckResult:
 
 
 def _check_ozon_perf(timeout_seconds: float) -> CheckResult:
-    client_id = os.getenv("OZON_PERF_CLIENT_ID", "")
-    client_secret = os.getenv("OZON_PERF_CLIENT_SECRET", "")
+    client_id = configured_credential(os.getenv("OZON_PERF_CLIENT_ID"))
+    client_secret = configured_credential(os.getenv("OZON_PERF_CLIENT_SECRET"))
     if not client_id.strip() or not client_secret.strip():
         return CheckResult("ozon_perf", True, "not configured; skipped", warning=True)
 
@@ -238,8 +242,8 @@ def _check_ozon_perf(timeout_seconds: float) -> CheckResult:
 
 
 def _check_yandex_market(timeout_seconds: float) -> CheckResult:
-    api_key = os.getenv("YM_API_KEY", "").strip()
-    business_id = os.getenv("YM_BUSINESS_ID", "").strip()
+    api_key = configured_credential(os.getenv("YM_API_KEY"))
+    business_id = configured_credential(os.getenv("YM_BUSINESS_ID"))
     if not api_key and not business_id:
         return CheckResult("yandex_market", True, "not configured; skipped", warning=True)
     if not api_key or not business_id:
@@ -261,6 +265,7 @@ def _check_yandex_market(timeout_seconds: float) -> CheckResult:
 
 def main() -> int:
     args = parse_args()
+    load_file_secrets()
 
     issues = _validate_env()
     if issues and not args.allow_placeholder:
@@ -278,17 +283,35 @@ def main() -> int:
         print("Skipping API smoke checks (--skip-api).")
         return 0
 
-    results = [
-        _check_wb_token_ttl(),
-        _check_wb_statistics(args.timeout_seconds),
-        _check_wb_analytics(args.timeout_seconds),
-        _check_ozon_seller(args.timeout_seconds),
-        _check_ozon_finance(args.timeout_seconds),
-        _check_ozon_perf(args.timeout_seconds),
-        _check_yandex_market(args.timeout_seconds),
-    ]
+    def configured(*keys: str) -> bool:
+        return all(configured_credential(os.getenv(key)) for key in keys)
 
-    failed_hard = False
+    marketplace_issues = collect_marketplace_issues(os.environ)
+    for issue in marketplace_issues:
+        print(f"[FAIL] {issue}")
+
+    results: list[CheckResult] = []
+    if configured("WB_TOKEN_STATISTICS"):
+        results.append(_check_wb_statistics(args.timeout_seconds))
+    if configured("WB_TOKEN_ANALYTICS"):
+        results.append(_check_wb_analytics(args.timeout_seconds))
+    if any(configured(key) for key in ("WB_TOKEN_STATISTICS", "WB_TOKEN_ANALYTICS")):
+        results.append(_check_wb_token_ttl())
+    if configured("OZON_CLIENT_ID", "OZON_API_KEY"):
+        results.extend(
+            [
+                _check_ozon_seller(args.timeout_seconds),
+                _check_ozon_finance(args.timeout_seconds),
+            ]
+        )
+    if configured("OZON_PERF_CLIENT_ID", "OZON_PERF_CLIENT_SECRET"):
+        results.append(_check_ozon_perf(args.timeout_seconds))
+    if configured("YM_API_KEY", "YM_BUSINESS_ID", "YM_CAMPAIGN_ID"):
+        results.append(_check_yandex_market(args.timeout_seconds))
+    if not results and not marketplace_issues:
+        print("No supported marketplace API smoke checks configured; skipped.")
+
+    failed_hard = bool(marketplace_issues)
     for result in results:
         if result.ok and result.warning:
             print(f"[WARN] {result.name}: {result.detail}")

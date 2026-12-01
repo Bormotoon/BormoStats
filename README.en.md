@@ -179,7 +179,7 @@ The UI is bilingual (Russian / English) and switches on the fly.
 
 ## 🚀 Quick start
 
-**You need:** Docker with Compose v2, `make`, and API tokens of a Wildberries, Ozon, and/or Yandex Market seller account.
+**You need:** Docker with Compose v2, `make`, and Python with project dependencies for bootstrap. Marketplace API tokens are not needed for installation.
 
 ```bash
 git clone https://github.com/Bormotoon/BormoStats.git
@@ -188,7 +188,7 @@ make init ENV=dev        # or ENV=stage / ENV=prod
 ```
 
 `make init` copies `.env.<env>.example` to `.env` and fills every secret (ClickHouse, Redis, admin key,
-webhook and metrics tokens) with strong random values. Add your marketplace tokens to `.env`:
+webhook and metrics tokens) with strong random values. Leave every marketplace field empty for a clean installation, or add only the credentials you need to `.env`:
 
 | Variable | Where to get it |
 |---|---|
@@ -197,10 +197,12 @@ webhook and metrics tokens) with strong random values. Add your marketplace toke
 | `OZON_PERF_CLIENT_ID`, `OZON_PERF_CLIENT_SECRET` | Ozon ad cabinet → Settings → API *(optional, for ads & SKU ad reports)* |
 | `YM_API_KEY`, `YM_BUSINESS_ID`, `YM_CAMPAIGN_ID` | Yandex Market Partner portal → Settings → API modules *(optional, for Yandex Market)* |
 
-Then start the stack:
+For the first start, install the Python dependencies and run full bootstrap (database users and migrations):
 
 ```bash
-make up
+python3.14 -m venv .venv
+.venv/bin/pip install -r requirements.txt
+make bootstrap
 ```
 
 | What | Where |
@@ -210,8 +212,10 @@ make up
 | 📈 Metabase | <http://localhost:13000> *(loopback only)* |
 
 > [!TIP]
-> The first build takes 3–5 minutes; later builds reuse the Docker layer cache. Data starts flowing on the
+> The first build takes 3–5 minutes; later builds reuse the Docker layer cache. After credentials are configured, data starts flowing on the
 > next scheduler tick — use **Admin → Backfill** (or `POST /api/v1/admin/backfill`) to load history right away.
+
+To connect a marketplace later, edit `.env` and run `make up` to recreate services with the new configuration. `make check-tokens` checks configured APIs only and reports incomplete credential pairs without blocking startup. Entering marketplace keys in the web UI is not supported yet.
 
 <details>
 <summary><b>Run without Docker (bare metal)</b></summary>
@@ -220,7 +224,7 @@ Requires **Python 3.14+**, **Node.js 22+**, **ClickHouse**, and **Redis** on the
 
 ```bash
 make init ENV=dev
-# set the marketplace tokens, point CH_HOST / REDIS_URL at your services
+# marketplace tokens are optional; point CH_HOST / REDIS_URL at your services
 # (clear REDIS_USERNAME if your Redis has no ACL user)
 make install   # venv, dependencies, frontend build, migrations
 make run       # backend + Celery worker + Celery beat in one terminal
@@ -369,7 +373,7 @@ All settings come from `.env`; the annotated templates are [`.env.example`](.env
 
 | Variable | Purpose |
 |---|---|
-| `WB_TOKEN_STATISTICS`, `WB_TOKEN_ANALYTICS` | WB sales, orders, stocks, funnel *(required for WB)* |
+| `WB_TOKEN_STATISTICS`, `WB_TOKEN_ANALYTICS` | WB sales, orders, stocks, funnel *(independent keys for the corresponding WB capabilities)* |
 | `WB_TOKEN_FINANCE` | WB balance and realization reports (defaults to the statistics token) |
 | `WB_TOKEN_MARKETPLACE`, `WB_TOKEN_PRICES`, `WB_TOKEN_PROMOTION` | WB write APIs: stocks, prices, ad bids |
 | `WB_TOKEN_CONTENT`, `WB_TOKEN_FEEDBACKS` | Product-card history & safety-document check; reviews and replies |

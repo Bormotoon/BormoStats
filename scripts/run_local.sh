@@ -2,7 +2,8 @@
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-ENV_FILE="${ENV_FILE:-$ROOT_DIR/.env}"
+ENV_FILE="$(realpath -m -- "${ENV_FILE:-$ROOT_DIR/.env}")"
+export ENV_FILE
 COMPOSE_FILE="$ROOT_DIR/infra/docker/docker-compose.yml"
 PYTHON_BIN="python3"
 if [[ -x "$ROOT_DIR/.venv/bin/python" ]]; then
@@ -11,16 +12,25 @@ fi
 
 # 1. Create .env from the selected environment template if missing
 if [[ ! -f "$ENV_FILE" ]]; then
-  "$PYTHON_BIN" "$ROOT_DIR/scripts/init_env.py" --env "${ENV:-dev}" --output "$ENV_FILE" || true
-  echo ">> Set WB_TOKEN_STATISTICS, WB_TOKEN_ANALYTICS, OZON_CLIENT_ID and OZON_API_KEY"
-  echo ">> in $ENV_FILE, then run 'make up' again."
-  exit 1
+  # A fresh stack needs database users and migrations, not just compose up.
+  exec bash "$ROOT_DIR/scripts/bootstrap.sh"
 fi
 
 set -a
 # shellcheck disable=SC1090
 source "$ENV_FILE"
 set +a
+export APP_ENV_FILE="$(realpath -- "$ENV_FILE")"
+
+"$PYTHON_BIN" "$ROOT_DIR/scripts/check_tokens.py" --skip-api
+
+# An initialized .env can still belong to a new stack (make init; make up).
+# Inspect only this project's database container; bootstrap is the first-run path.
+DB_CONTAINER="$(docker compose --project-name "${STACK_NAME:-bormostats}" \
+  --env-file "$ENV_FILE" -f "$COMPOSE_FILE" ps --all --quiet clickhouse)"
+if [[ -z "$DB_CONTAINER" ]]; then
+  exec bash "$ROOT_DIR/scripts/bootstrap.sh"
+fi
 
 # 2. Generate TLS certs for nginx (required for proxy)
 bash "$ROOT_DIR/scripts/gen_tls_cert.sh"

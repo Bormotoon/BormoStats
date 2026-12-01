@@ -109,7 +109,7 @@ jobs:
 
       - name: Compose config renders from the documented template
         run: |
-          python3 scripts/init_env.py --env dev || test $? -eq 2
+          python3 scripts/init_env.py --env dev
           docker compose --env-file .env -f infra/docker/docker-compose.yml config -q
 
   # Advisory: full reports (all severities) for the Security tab and artifacts.
@@ -267,7 +267,7 @@ jobs:
 
       - name: Prepare env from the documented template
         run: |
-          python scripts/init_env.py --env dev || test $? -eq 2
+          python scripts/init_env.py --env dev
           cat >> .env <<'EOF'
           STACK_NAME=bormostats-ci
           CH_HTTP_HOST_PORT=18123

@@ -14,7 +14,7 @@ Each environment must have:
 - its own `STACK_NAME`
 - its own published ports when environments share a host
 - its own ClickHouse/Redis/Metabase volumes and credentials
-- its own marketplace tokens and admin API key
+- its own admin API key and optional marketplace tokens (only for connected marketplaces)
 
 ## Templates
 

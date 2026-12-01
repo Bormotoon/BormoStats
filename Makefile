@@ -47,16 +47,16 @@ help:
 	@echo "  make check-frontend  npm ci + npm audit (high) + build"
 	@echo ""
 	@echo "=== Operations ==="
-	@echo "  make check-tokens  Validate WB/Ozon API tokens"
+	@echo "  make check-tokens  Validate configured marketplace API tokens"
 	@echo "  make perf-smoke    Load smoke test"
 	@echo "  make backup        Back up ClickHouse, Redis and Metabase (Docker stack)"
 	@echo "  make restore-check Restore the latest ClickHouse backup into a scratch DB and verify"
 
 init:
-	$(PYTHON_BIN) scripts/init_env.py --env $(ENV)
+	$(PYTHON_BIN) scripts/init_env.py --env $(ENV) --output "$(ENV_FILE)"
 
 up:
-	ENV=$(ENV) bash scripts/run_local.sh
+	ENV=$(ENV) ENV_FILE="$(ENV_FILE)" bash scripts/run_local.sh
 
 down:
 	$(COMPOSE_CMD) down
@@ -81,7 +81,7 @@ migrate-rollback:
 	$(PYTHON_BIN) warehouse/apply_migrations.py rollback --target $(TARGET)
 
 bootstrap:
-	./scripts/bootstrap.sh
+	ENV=$(ENV) ENV_FILE="$(ENV_FILE)" ./scripts/bootstrap.sh
 
 lint:
 	$(RUFF_BIN) check .
@@ -114,7 +114,7 @@ lock:
 	uv pip compile requirements-dev.in -o requirements-dev.txt --python-version 3.14 --no-header --generate-hashes
 
 check-tokens:
-	$(PYTHON_BIN) scripts/check_tokens.py
+	bash -c 'set -e; set -a; source "$$1"; set +a; exec "$$2" scripts/check_tokens.py' _ "$(ENV_FILE)" "$(PYTHON_BIN)"
 
 perf-smoke:
 	$(PYTHON_BIN) scripts/perf_smoke.py

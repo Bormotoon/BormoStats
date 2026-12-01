@@ -25,13 +25,25 @@ PLACEHOLDER_VALUES = frozenset(
 PLACEHOLDER_PREFIXES = ("replace-with-", "change-me", "changeme")
 INSECURE_CLICKHOUSE_USERS = frozenset({"admin", "default"})
 STRICT_ENVIRONMENTS = frozenset({"prod", "production", "stage", "staging"})
-REQUIRED_MARKETPLACE_KEYS = (
+# These are optional integrations, independent of infrastructure startup.
+MARKETPLACE_CREDENTIAL_GROUPS = {
+    "ozon_seller": ("OZON_CLIENT_ID", "OZON_API_KEY"),
+    "ozon_performance": ("OZON_PERF_CLIENT_ID", "OZON_PERF_CLIENT_SECRET"),
+    "yandex_market": ("YM_API_KEY", "YM_BUSINESS_ID", "YM_CAMPAIGN_ID"),
+}
+MARKETPLACE_CREDENTIAL_KEYS = (
     "WB_TOKEN_STATISTICS",
     "WB_TOKEN_ANALYTICS",
-    "OZON_CLIENT_ID",
-    "OZON_API_KEY",
+    "WB_TOKEN_FINANCE",
+    "WB_TOKEN_MARKETPLACE",
+    "WB_TOKEN_PRICES",
+    "WB_TOKEN_PROMOTION",
+    "WB_TOKEN_CONTENT",
+    "WB_TOKEN_FEEDBACKS",
+    "YM_API_KEY_PRICING",
+    "YM_API_KEY_REVIEWS",
+    *(key for keys in MARKETPLACE_CREDENTIAL_GROUPS.values() for key in keys),
 )
-OPTIONAL_MARKETPLACE_KEYS = ("YM_API_KEY", "YM_BUSINESS_ID", "YM_CAMPAIGN_ID")
 
 
 class InvalidConfigurationError(RuntimeError):
@@ -49,6 +61,22 @@ def is_placeholder(value: str | None) -> bool:
         or normalized in PLACEHOLDER_VALUES
         or normalized.startswith(PLACEHOLDER_PREFIXES)
     )
+
+
+def configured_credential(value: str | None) -> str:
+    """Treat blank and example credentials as absent, never as live API keys."""
+    return "" if is_placeholder(value) else _normalized(value)
+
+
+def collect_marketplace_issues(env: Mapping[str, str | None]) -> list[str]:
+    """Report incomplete optional integrations during explicit credential checks."""
+    issues: list[str] = []
+    for name, keys in MARKETPLACE_CREDENTIAL_GROUPS.items():
+        present = [key for key in keys if configured_credential(env.get(key))]
+        if present and len(present) != len(keys):
+            missing = ", ".join(key for key in keys if key not in present)
+            issues.append(f"{name}: incomplete credentials; missing {missing}")
+    return issues
 
 
 def is_strict_environment(env: Mapping[str, str | None]) -> bool:
@@ -115,20 +143,8 @@ def collect_worker_startup_issues(env: Mapping[str, str | None]) -> list[str]:
     issues = _collect_clickhouse_runtime_issues(env)
     issues.extend(_collect_shared_secret_issues(env))
 
-    for key in REQUIRED_MARKETPLACE_KEYS:
-        if is_placeholder(env.get(key)):
-            issues.append(
-                f"{key} must be set to a real marketplace credential before worker startup"
-            )
-
     if (env.get("YM_STOCK_MODE") or "grouped") not in {"grouped", "partner"}:
         issues.append("YM_STOCK_MODE must be grouped or partner")
-
-    ym_configured = any(not is_placeholder(env.get(key)) for key in OPTIONAL_MARKETPLACE_KEYS)
-    if ym_configured:
-        for key in OPTIONAL_MARKETPLACE_KEYS:
-            if is_placeholder(env.get(key)):
-                issues.append(f"{key} must be set when Yandex Market is configured")
 
     return issues
 
@@ -152,18 +168,9 @@ def collect_bootstrap_issues(env: Mapping[str, str | None]) -> list[str]:
     if is_placeholder(env.get("REDIS_PASSWORD")):
         issues.append("REDIS_PASSWORD must be set before bootstrap")
 
-    for key in REQUIRED_MARKETPLACE_KEYS:
-        if is_placeholder(env.get(key)):
-            issues.append(f"{key} must be set before bootstrap")
-
+    issues.extend(_collect_shared_secret_issues(env))
     if (env.get("YM_STOCK_MODE") or "grouped") not in {"grouped", "partner"}:
         issues.append("YM_STOCK_MODE must be grouped or partner")
-
-    ym_configured = any(not is_placeholder(env.get(key)) for key in OPTIONAL_MARKETPLACE_KEYS)
-    if ym_configured:
-        for key in OPTIONAL_MARKETPLACE_KEYS:
-            if is_placeholder(env.get(key)):
-                issues.append(f"{key} must be set when Yandex Market is configured")
 
     return issues
 

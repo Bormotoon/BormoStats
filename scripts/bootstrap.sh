@@ -2,7 +2,7 @@
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-ENV_FILE="${ENV_FILE:-$ROOT_DIR/.env}"
+ENV_FILE="$(realpath -m -- "${ENV_FILE:-$ROOT_DIR/.env}")"
 COMPOSE_FILE="$ROOT_DIR/infra/docker/docker-compose.yml"
 NGINX_CERT_DIR="$ROOT_DIR/infra/nginx/certs"
 PYTHON_BIN="python3"
@@ -93,14 +93,13 @@ check_host_port_conflict() {
 }
 
 if [[ ! -f "$ENV_FILE" ]]; then
-  "$PYTHON_BIN" "$ROOT_DIR/scripts/init_env.py" --env "${ENV:-dev}" --output "$ENV_FILE" || true
-  echo "Populate the remaining values in $ENV_FILE and rerun bootstrap."
-  exit 1
+  "$PYTHON_BIN" "$ROOT_DIR/scripts/init_env.py" --env "${ENV:-dev}" --output "$ENV_FILE"
 fi
 
 set -a
 source "$ENV_FILE"
 set +a
+export APP_ENV_FILE="$(realpath -- "$ENV_FILE")"
 
 STACK_NAME="${STACK_NAME:-bormostats}"
 BACKEND_HOST_PORT="${BACKEND_HOST_PORT:-18080}"
@@ -110,6 +109,13 @@ BOOTSTRAP_CH_HOST="${BOOTSTRAP_CH_HOST:-127.0.0.1}"
 BOOTSTRAP_CH_PORT="${BOOTSTRAP_CH_PORT:-${CH_HTTP_HOST_PORT:-18123}}"
 BOOTSTRAP_CH_ADMIN_USER="${BOOTSTRAP_CH_ADMIN_USER:-default}"
 BOOTSTRAP_CH_ADMIN_PASSWORD="${BOOTSTRAP_CH_ADMIN_PASSWORD:-}"
+
+echo "Validating required secrets and runtime config..."
+"$PYTHON_BIN" "$ROOT_DIR/scripts/check_tokens.py" --skip-api
+if ! "$PYTHON_BIN" -c 'import clickhouse_connect' >/dev/null 2>&1; then
+  echo "Bootstrap needs clickhouse-connect. Install the project requirements in .venv first." >&2
+  exit 1
+fi
 
 ensure_proxy_tls_certs
 
@@ -138,9 +144,6 @@ run_python_with_app_ch() {
   CH_PASSWORD="$CH_PASSWORD" \
   "$PYTHON_BIN" "$@"
 }
-
-echo "Validating required secrets and runtime config..."
-"$PYTHON_BIN" "$ROOT_DIR/scripts/check_tokens.py" --skip-api
 
 echo "Starting infrastructure services..."
 if ! compose_cmd up -d --build clickhouse redis; then
@@ -220,7 +223,9 @@ echo "Running API token smoke checks..."
 if [[ "${BOOTSTRAP_SKIP_TOKEN_CHECKS:-0}" == "1" ]]; then
   echo "Skipping outbound API smoke checks because BOOTSTRAP_SKIP_TOKEN_CHECKS=1."
 else
-  "$PYTHON_BIN" "$ROOT_DIR/scripts/check_tokens.py"
+  if ! "$PYTHON_BIN" "$ROOT_DIR/scripts/check_tokens.py"; then
+    echo "Warning: marketplace API checks failed; configure credentials and run make check-tokens."
+  fi
 fi
 
 echo "Running backend health checks..."
