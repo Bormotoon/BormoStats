@@ -18,6 +18,7 @@ from app.models.reviews import (
     ReviewTemplate,
     ReviewTemplateCreate,
 )
+from app.services.marketplace_credentials import scoped_settings
 from app.services.tenancy import account_scope_sql
 from clickhouse_connect.driver import Client
 
@@ -212,14 +213,15 @@ class ReviewService:
     def reply(self, marketplace: str, review_id: str, text: str, author: str) -> Review:
         review = self.get_review(marketplace, review_id)
         s = self._settings
-        ym_account = s.ym_account_id or s.ym_campaign_id or "default"
         error = (
             "Marketplace actions are disabled"
             if not self._settings.marketplace_actions_enabled
             else None
         )
-        if error is None and marketplace == "ym" and review.account_id != ym_account:
-            error = "Yandex Market account is not configured for this review"
+        if error is None:
+            s, snapshots = scoped_settings(self._ch, s, self._org)
+            if not snapshots[marketplace].permits(review.account_id, self._org):
+                error = "Marketplace account is not configured for this review"
         if error is None:
             error = send_reply(
                 marketplace,

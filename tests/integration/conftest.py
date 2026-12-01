@@ -35,6 +35,7 @@ CLICKHOUSE_IMAGE = (
 )
 REDIS_IMAGE = "redis:8.10.2@sha256:2c2dff791878316e3b083188be0d578423b24813cdda5de0e80ea4f7b3e6bfd6"
 TRUNCATE_TABLES = (
+    "sys_marketplace_connection",
     "raw_ym_delivered_snapshots",
     "raw_ym_tariff_quotes",
     "raw_ym_order_stats",
@@ -244,6 +245,10 @@ def integration_env() -> IntegrationEnv:
             "--rm",
             "--name",
             clickhouse_name,
+            "--memory",
+            "2g",
+            "--cpus",
+            "2",
             "-e",
             f"CLICKHOUSE_USER={admin_user}",
             "-e",
@@ -254,7 +259,7 @@ def integration_env() -> IntegrationEnv:
             "CLICKHOUSE_DEFAULT_ACCESS_MANAGEMENT=1",
             "-p",
             "127.0.0.1::8123",
-            CLICKHOUSE_IMAGE,
+            os.getenv("BORMOSTATS_IT_CLICKHOUSE_IMAGE", CLICKHOUSE_IMAGE),
         )
         _run_command(
             "docker",
@@ -263,9 +268,13 @@ def integration_env() -> IntegrationEnv:
             "--rm",
             "--name",
             redis_name,
+            "--memory",
+            "256m",
+            "--cpus",
+            "0.5",
             "-p",
             "127.0.0.1::6379",
-            REDIS_IMAGE,
+            os.getenv("BORMOSTATS_IT_REDIS_IMAGE", REDIS_IMAGE),
             "redis-server",
             "--appendonly",
             "no",

@@ -10,6 +10,7 @@ from typing import Any
 from zoneinfo import ZoneInfo
 
 import httpx
+from app.utils import marketplace_credentials as credentials
 from app.utils.celery_helpers import shared_task
 from app.utils.collection import collect_snapshot, insert_rows
 from app.utils.locking import LockNotAcquiredError, lock_scope
@@ -131,16 +132,16 @@ RAW_OZON_FINANCE_COLUMNS = [
 
 
 def _ozon_client() -> OzonApiClient | None:
-    client_id = os.getenv("OZON_CLIENT_ID", "")
-    api_key = os.getenv("OZON_API_KEY", "")
+    client_id = credentials.value("OZON_CLIENT_ID")
+    api_key = credentials.value("OZON_API_KEY")
     if not client_id or not api_key:
         return None
     return OzonApiClient(client_id=client_id, api_key=api_key)
 
 
 def _ozon_performance_client() -> OzonPerformanceClient | None:
-    client_id = os.getenv("OZON_PERF_CLIENT_ID", "").strip()
-    client_secret = os.getenv("OZON_PERF_CLIENT_SECRET", "").strip()
+    client_id = credentials.value("OZON_PERF_CLIENT_ID").strip()
+    client_secret = credentials.value("OZON_PERF_CLIENT_SECRET").strip()
     if not client_id or not client_secret:
         return None
     return OzonPerformanceClient(client_id=client_id, client_secret=client_secret)
@@ -254,6 +255,7 @@ def _collect_postings(account_id: str, from_ts: datetime | None = None) -> dict[
 
 
 @shared_task(name="tasks.ozon_collect.ozon_postings_incremental")
+@credentials.marketplace_task("ozon")
 def ozon_postings_incremental(account_id: str = OZON_ACCOUNT_ID) -> dict[str, Any]:
     try:
         return _collect_postings(account_id=account_id)
@@ -262,6 +264,7 @@ def ozon_postings_incremental(account_id: str = OZON_ACCOUNT_ID) -> dict[str, An
 
 
 @shared_task(name="tasks.ozon_collect.ozon_postings_backfill_days")
+@credentials.marketplace_task("ozon")
 def ozon_postings_backfill_days(
     days: int = 14, account_id: str = OZON_ACCOUNT_ID
 ) -> dict[str, Any]:
@@ -450,6 +453,7 @@ def _collect_finance_balance(account_id: str, from_day: date) -> dict[str, Any]:
 
 
 @shared_task(name="tasks.ozon_collect.ozon_finance_balance")
+@credentials.marketplace_task("ozon")
 def ozon_finance_balance(account_id: str = OZON_ACCOUNT_ID) -> dict[str, Any]:
     try:
         return _collect_finance_balance(
@@ -461,6 +465,7 @@ def ozon_finance_balance(account_id: str = OZON_ACCOUNT_ID) -> dict[str, Any]:
 
 
 @shared_task(name="tasks.ozon_collect.ozon_finance_balance_backfill_days")
+@credentials.marketplace_task("ozon")
 def ozon_finance_balance_backfill_days(
     days: int = 30, account_id: str = OZON_ACCOUNT_ID
 ) -> dict[str, Any]:
@@ -476,6 +481,7 @@ def ozon_finance_balance_backfill_days(
 
 
 @shared_task(name="tasks.ozon_collect.ozon_finance_incremental")
+@credentials.marketplace_task("ozon")
 def ozon_finance_incremental(account_id: str = OZON_ACCOUNT_ID) -> dict[str, Any]:
     try:
         return _collect_finance(account_id=account_id)
@@ -484,6 +490,7 @@ def ozon_finance_incremental(account_id: str = OZON_ACCOUNT_ID) -> dict[str, Any
 
 
 @shared_task(name="tasks.ozon_collect.ozon_finance_backfill_days")
+@credentials.marketplace_task("ozon")
 def ozon_finance_backfill_days(days: int = 30, account_id: str = OZON_ACCOUNT_ID) -> dict[str, Any]:
     safe_days = max(1, min(days, 730))
     try:
@@ -500,6 +507,7 @@ def ozon_finance_backfill_days(days: int = 30, account_id: str = OZON_ACCOUNT_ID
 
 
 @shared_task(name="tasks.ozon_collect.ozon_stocks_snapshot")
+@credentials.marketplace_task("ozon")
 def ozon_stocks_snapshot(account_id: str = OZON_ACCOUNT_ID) -> dict[str, Any]:
     ozon = _ozon_client()
     if ozon is None:
@@ -538,6 +546,7 @@ def ozon_stocks_snapshot(account_id: str = OZON_ACCOUNT_ID) -> dict[str, Any]:
 
 
 @shared_task(name="tasks.ozon_collect.ozon_ads_daily")
+@credentials.marketplace_task("ozon")
 def ozon_ads_daily(
     target_day: str | None = None, account_id: str = OZON_ACCOUNT_ID
 ) -> dict[str, Any]:
@@ -674,6 +683,7 @@ RAW_OZON_SKU_AD_REPORTS_COLUMNS = [
 
 
 @shared_task(name="tasks.ozon_collect.ozon_campaigns_snapshot")
+@credentials.marketplace_task("ozon")
 def ozon_campaigns_snapshot(account_id: str = OZON_ACCOUNT_ID) -> dict[str, Any]:
     task_name = "tasks.ozon_collect.ozon_campaigns_snapshot"
     run_id, started_at = new_run_context()
@@ -700,6 +710,7 @@ def ozon_campaigns_snapshot(account_id: str = OZON_ACCOUNT_ID) -> dict[str, Any]
 
 
 @shared_task(name="tasks.ozon_collect.ozon_realization_monthly")
+@credentials.marketplace_task("ozon")
 def ozon_realization_monthly(
     year_month: str | None = None, account_id: str = OZON_ACCOUNT_ID
 ) -> dict[str, Any]:
@@ -783,6 +794,7 @@ def ozon_realization_monthly(
 
 
 @shared_task(name="tasks.ozon_collect.ozon_cis_buyouts_daily")
+@credentials.marketplace_task("ozon")
 def ozon_cis_buyouts_daily(
     target_day: str | None = None, account_id: str = OZON_ACCOUNT_ID
 ) -> dict[str, Any]:
@@ -849,6 +861,7 @@ def ozon_cis_buyouts_daily(
 
 
 @shared_task(name="tasks.ozon_collect.ozon_sku_ad_reports_daily")
+@credentials.marketplace_task("ozon")
 def ozon_sku_ad_reports_daily(
     target_day: str | None = None, account_id: str = OZON_ACCOUNT_ID
 ) -> dict[str, Any]:

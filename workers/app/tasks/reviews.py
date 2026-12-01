@@ -16,6 +16,7 @@ from typing import Any
 
 import httpx
 import structlog
+from app.utils import marketplace_credentials as credentials
 from app.utils.celery_helpers import shared_task
 from app.utils.locking import LockNotAcquiredError, lock_scope
 from app.utils.marketplace_actions import actions_enabled
@@ -64,7 +65,10 @@ STATUS_NO_CREDENTIALS = "no_credentials"
 
 def wb_feedbacks_token() -> str:
     """A token with the "Вопросы и отзывы" category; WB content tokens often carry it."""
-    return os.getenv("WB_TOKEN_FEEDBACKS", "").strip() or os.getenv("WB_TOKEN_CONTENT", "").strip()
+    return (
+        credentials.value("WB_TOKEN_FEEDBACKS").strip()
+        or credentials.value("WB_TOKEN_CONTENT").strip()
+    )
 
 
 def auto_replies_per_run() -> int:
@@ -193,8 +197,8 @@ def _fill_ym_names(ch: Any, account_id: str, rows: list[dict[str, Any]]) -> None
 
 
 def collect_ym(ch: Any, account_id: str, now: datetime) -> tuple[str, str, int]:
-    key = os.getenv("YM_API_KEY_REVIEWS", "") or os.getenv("YM_API_KEY", "")
-    business = os.getenv("YM_BUSINESS_ID", "")
+    key = credentials.value("YM_API_KEY_REVIEWS") or credentials.value("YM_API_KEY")
+    business = credentials.value("YM_BUSINESS_ID")
     if not key or not business:
         return STATUS_NO_CREDENTIALS, "нет YM_API_KEY или YM_BUSINESS_ID", 0
     with YmReviewsClient(key, business) as client:
@@ -208,8 +212,8 @@ def collect_ym(ch: Any, account_id: str, now: datetime) -> tuple[str, str, int]:
 
 
 def collect_ozon(ch: Any, account_id: str, now: datetime) -> tuple[str, str, int]:
-    client_id = os.getenv("OZON_CLIENT_ID", "").strip()
-    api_key = os.getenv("OZON_API_KEY", "").strip()
+    client_id = credentials.value("OZON_CLIENT_ID").strip()
+    api_key = credentials.value("OZON_API_KEY").strip()
     if not client_id or not api_key:
         return STATUS_NO_CREDENTIALS, "нет ключа Ozon Seller API", 0
     with OzonReviewsClient(client_id, api_key) as ozon:
@@ -279,9 +283,10 @@ def auto_reply(ch: Any, organization_id: str, budget: int, stats: Counter[str]) 
         os.getenv("AI_API_URL", ""), os.getenv("AI_API_KEY", ""), os.getenv("AI_MODEL", "")
     ) as ai:
         for review in pending_auto_reviews(ch, organization_id, budget):
-            ym_account = os.getenv("YM_ACCOUNT_ID") or os.getenv("YM_CAMPAIGN_ID") or "default"
-            if review["marketplace"] == "ym" and review["account_id"] != ym_account:
-                stats["ym_account_mismatch"] += 1
+            if not credentials.permits(
+                review["marketplace"], review["account_id"], organization_id
+            ):
+                stats["marketplace_account_mismatch"] += 1
                 continue
             mode = settings.mode_for(int(review["rating"]))
             if mode == "off":
@@ -295,10 +300,11 @@ def auto_reply(ch: Any, organization_id: str, budget: int, stats: Counter[str]) 
                 review["review_id"],
                 text,
                 wb_token=wb_feedbacks_token(),
-                ozon_client_id=os.getenv("OZON_CLIENT_ID", ""),
-                ozon_api_key=os.getenv("OZON_API_KEY", ""),
-                ym_api_key=os.getenv("YM_API_KEY_REVIEWS", "") or os.getenv("YM_API_KEY", ""),
-                ym_business_id=os.getenv("YM_BUSINESS_ID", ""),
+                ozon_client_id=credentials.value("OZON_CLIENT_ID"),
+                ozon_api_key=credentials.value("OZON_API_KEY"),
+                ym_api_key=credentials.value("YM_API_KEY_REVIEWS")
+                or credentials.value("YM_API_KEY"),
+                ym_business_id=credentials.value("YM_BUSINESS_ID"),
             )
             record_reply(
                 ch,
@@ -323,6 +329,7 @@ def _auto_reply_actions_enabled() -> bool:
 
 
 @shared_task(name=TASK_NAME)
+@credentials.marketplace_task()
 def sync_reviews() -> dict[str, object]:
     """Collect reviews of every marketplace and send the auto replies that are due."""
     run_id, started_at = new_run_context()
@@ -332,14 +339,21 @@ def sync_reviews() -> dict[str, object]:
     try:
         with lock_scope(get_redis_client(), source="reviews", account_id="all", ttl_seconds=1800):
             for marketplace, account_id, collect in (
-                ("wb", WB_ACCOUNT_ID, collect_wb),
-                ("ozon", OZON_ACCOUNT_ID, collect_ozon),
+                ("wb", credentials.account_id("wb", WB_ACCOUNT_ID), collect_wb),
+                ("ozon", credentials.account_id("ozon", OZON_ACCOUNT_ID), collect_ozon),
                 (
                     "ym",
-                    os.getenv("YM_ACCOUNT_ID") or os.getenv("YM_CAMPAIGN_ID") or "default",
+                    credentials.account_id(
+                        "ym",
+                        credentials.value("YM_ACCOUNT_ID")
+                        or credentials.value("YM_CAMPAIGN_ID")
+                        or "default",
+                    ),
                     collect_ym,
                 ),
             ):
+                if not credentials.permits(marketplace, account_id):
+                    continue
                 try:
                     status, message, unanswered = collect(ch, account_id, now)
                 except (httpx.HTTPError, CircuitOpenError) as exc:

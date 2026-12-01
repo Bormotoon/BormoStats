@@ -6,6 +6,7 @@ import os
 from datetime import UTC, date, datetime, timedelta
 from typing import Any
 
+from app.utils import marketplace_credentials as credentials
 from app.utils.celery_helpers import shared_task
 from app.utils.collection import insert_rows
 from app.utils.locking import LockNotAcquiredError, lock_scope
@@ -32,14 +33,26 @@ YM_CAMPAIGN_ID = os.getenv("YM_CAMPAIGN_ID", "")
 YM_ACCOUNT_ID = os.getenv("YM_ACCOUNT_ID") or YM_CAMPAIGN_ID or "default"
 
 
+def _business_id() -> str:
+    return credentials.value("YM_BUSINESS_ID", YM_BUSINESS_ID)
+
+
+def _campaign_id() -> str:
+    return credentials.value("YM_CAMPAIGN_ID", YM_CAMPAIGN_ID)
+
+
+def _account_id() -> str:
+    return credentials.account_id("ym", YM_ACCOUNT_ID)
+
+
 def _client() -> YmClient | None:
-    key = os.getenv("YM_API_KEY", "")
-    return YmClient(key) if key and YM_BUSINESS_ID and YM_CAMPAIGN_ID else None
+    key = credentials.value("YM_API_KEY")
+    return YmClient(key) if key and _business_id() and _campaign_id() else None
 
 
 def _with_product_ids(client: YmClient, records: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """Campaign APIs identify offers, while the catalogue owns marketSku."""
-    catalogue = parse_offer_mappings(client.offer_mappings(YM_BUSINESS_ID), "", YM_ACCOUNT_ID)
+    catalogue = parse_offer_mappings(client.offer_mappings(_business_id()), "", _account_id())
     by_offer = {row["offer_id"]: row for row in catalogue}
 
     def enrich(row: dict[str, Any]) -> dict[str, Any]:
@@ -69,7 +82,7 @@ def _collect(
     account_id: str | None = None,
     watermark: bool = False,
 ) -> dict[str, Any]:
-    resolved_account = account_id or YM_ACCOUNT_ID
+    resolved_account = account_id or _account_id()
     task_name = f"tasks.ym_collect.{name}"
     run_id, started = new_run_context()
     client = _client()
@@ -285,33 +298,33 @@ def _orders(days: int, *, recent: bool = False) -> dict[str, Any]:
         with lock_scope(
             get_redis_client(),
             source=source,
-            account_id=YM_ACCOUNT_ID,
+            account_id=_account_id(),
             ttl_seconds=1800,
             auto_renew=True,
         ) as lock:
             now = datetime.now(UTC)
             start = (
-                get_watermark(ch, source, YM_ACCOUNT_ID).date()
+                get_watermark(ch, source, _account_id()).date()
                 if recent
                 else now.date() - timedelta(days=safe)
             )
             start = max(date(2022, 1, 1), min(start, now.date()))
             records = client.orders(
-                YM_BUSINESS_ID, start, now.date(), updated=recent, campaign_id=YM_CAMPAIGN_ID
+                _business_id(), start, now.date(), updated=recent, campaign_id=_campaign_id()
             )
             lock.ensure_held()
             records = [
-                r for r in records if str(r.get("campaignId", YM_CAMPAIGN_ID)) == YM_CAMPAIGN_ID
+                r for r in records if str(r.get("campaignId", _campaign_id())) == _campaign_id()
             ]
             records = _with_product_ids(client, records)
-            rows = parse_orders(records, run_id=run_id, account_id=YM_ACCOUNT_ID)
+            rows = parse_orders(records, run_id=run_id, account_id=_account_id())
             inserted = insert_rows(ch, "raw_ym_orders", ORDER_COLUMNS, rows)
             lock.ensure_held()
             delivered = [row for row in rows if row["status"] == "DELIVERED"]
             insert_rows(ch, "raw_ym_delivered_snapshots", ORDER_COLUMNS, delivered)
             lock.ensure_held()
             if recent:
-                set_watermark(ch, source, YM_ACCOUNT_ID, now)
+                set_watermark(ch, source, _account_id(), now)
         log_task_run(
             ch,
             task_name,
@@ -321,7 +334,7 @@ def _orders(days: int, *, recent: bool = False) -> dict[str, Any]:
             inserted,
             "ym orders collected",
             meta={
-                "account_id": YM_ACCOUNT_ID,
+                "account_id": _account_id(),
                 "from": start.isoformat(),
                 "to": now.date().isoformat(),
                 "published": False,
@@ -340,7 +353,7 @@ def _orders(days: int, *, recent: bool = False) -> dict[str, Any]:
             "failed",
             0,
             str(exc),
-            meta={"account_id": YM_ACCOUNT_ID, "source": source},
+            meta={"account_id": _account_id(), "source": source},
         )
         raise
     finally:
@@ -348,11 +361,13 @@ def _orders(days: int, *, recent: bool = False) -> dict[str, Any]:
 
 
 @shared_task(name="tasks.ym_collect.ym_orders_recent")
+@credentials.marketplace_task("ym")
 def ym_orders_recent() -> dict[str, Any]:
     return _orders(30, recent=True)
 
 
 @shared_task(name="tasks.ym_collect.ym_orders_backfill_days")
+@credentials.marketplace_task("ym")
 def ym_orders_backfill_days(days: int = 14) -> dict[str, Any]:
     orders = _orders(days)
     if orders.get("status") != "success":
@@ -368,7 +383,7 @@ def _order_stats(days: int, *, recent: bool) -> dict[str, Any]:
             get_watermark(
                 get_ch_client(),
                 "ym_order_stats",
-                YM_ACCOUNT_ID,
+                _account_id(),
                 initial_days=max(days, 30),
             )
             - timedelta(days=2)
@@ -378,7 +393,7 @@ def _order_stats(days: int, *, recent: bool) -> dict[str, Any]:
         start = min(start, now)
         while start <= now:
             end = min(start + timedelta(days=29), now)
-            records.extend(client.stats_orders(YM_CAMPAIGN_ID, start, end))
+            records.extend(client.stats_orders(_campaign_id(), start, end))
             start = end + timedelta(days=1)
         return records
 
@@ -394,20 +409,23 @@ def _order_stats(days: int, *, recent: bool) -> dict[str, Any]:
 
 
 @shared_task(name="tasks.ym_collect.ym_order_stats_recent")
+@credentials.marketplace_task("ym")
 def ym_order_stats_recent() -> dict[str, Any]:
     return _order_stats(60, recent=True)
 
 
 @shared_task(name="tasks.ym_collect.ym_order_stats_backfill_days")
+@credentials.marketplace_task("ym")
 def ym_order_stats_backfill_days(days: int = 14) -> dict[str, Any]:
     return _order_stats(days, recent=False)
 
 
 @shared_task(name="tasks.ym_collect.ym_tariff_quotes_snapshot")
+@credentials.marketplace_task("ym")
 def ym_tariff_quotes_snapshot() -> dict[str, Any]:
     def fetch(client: YmClient, now: datetime) -> list[dict[str, Any]]:
-        mappings = client.offer_mappings(YM_BUSINESS_ID)
-        prices = {str(row.get("offerId") or ""): row for row in client.offer_prices(YM_CAMPAIGN_ID)}
+        mappings = client.offer_mappings(_business_id())
+        prices = {str(row.get("offerId") or ""): row for row in client.offer_prices(_campaign_id())}
         requests: list[tuple[str, dict[str, Any]]] = []
         for mapping in mappings:
             offer = mapping.get("offer") or {}
@@ -434,7 +452,7 @@ def ym_tariff_quotes_snapshot() -> dict[str, Any]:
         result: list[dict[str, Any]] = []
         for offset in range(0, len(requests), 200):
             batch = requests[offset : offset + 200]
-            quotes = client.calculate_tariffs(YM_CAMPAIGN_ID, [entry for _, entry in batch])
+            quotes = client.calculate_tariffs(_campaign_id(), [entry for _, entry in batch])
             result.extend(
                 {**quote, "_offerId": offer_id, "_price": entry["price"]}
                 for (offer_id, entry), quote in zip(batch, quotes, strict=True)
@@ -462,6 +480,7 @@ def ym_tariff_quotes_snapshot() -> dict[str, Any]:
 
 
 @shared_task(name="tasks.ym_collect.ym_stocks_snapshot")
+@credentials.marketplace_task("ym")
 def ym_stocks_snapshot() -> dict[str, Any]:
     return _collect(
         "ym_stocks_snapshot",
@@ -469,7 +488,7 @@ def ym_stocks_snapshot() -> dict[str, Any]:
         "raw_ym_stocks",
         STOCK_COLUMNS,
         lambda c, _: (
-            c.partner_stocks(YM_BUSINESS_ID, YM_CAMPAIGN_ID)
+            c.partner_stocks(_business_id(), _campaign_id())
             if os.getenv("YM_STOCK_MODE", "grouped") == "partner"
             else _campaign_rows(c, lambda campaign_id: c.stocks(campaign_id))
         ),
@@ -478,38 +497,40 @@ def ym_stocks_snapshot() -> dict[str, Any]:
 
 
 @shared_task(name="tasks.ym_collect.ym_prices_snapshot")
+@credentials.marketplace_task("ym")
 def ym_prices_snapshot() -> dict[str, Any]:
     return _collect(
         "ym_prices_snapshot",
         "ym_prices",
         "raw_ym_prices",
         PRICE_COLUMNS,
-        lambda c, _: c.offer_prices(YM_CAMPAIGN_ID),
+        lambda c, _: c.offer_prices(_campaign_id()),
         lambda r, **kw: parse_prices(r, snapshot_ts=datetime.now(UTC), **kw),
     )
 
 
 @shared_task(name="tasks.ym_collect.ym_offer_mappings_snapshot")
+@credentials.marketplace_task("ym")
 def ym_offer_mappings_snapshot() -> dict[str, Any]:
     return _collect(
         "ym_offer_mappings_snapshot",
         "ym_catalog",
         "raw_ym_offer_mappings",
         OFFER_MAPPING_COLUMNS,
-        lambda c, _: c.offer_mappings(YM_BUSINESS_ID),
+        lambda c, _: c.offer_mappings(_business_id()),
         parse_offer_mappings,
     )
 
 
 def _campaign_rows(client: YmClient, fetch: Any) -> list[dict[str, Any]]:
-    if YM_CAMPAIGN_ID:
-        campaigns = [YM_CAMPAIGN_ID]
+    if _campaign_id():
+        campaigns = [_campaign_id()]
     else:
         campaigns = [
             str(row["id"])
             for row in client.campaigns()
             if row.get("id") is not None
-            and _campaign_business_id(row) in {None, int(YM_BUSINESS_ID)}
+            and _campaign_business_id(row) in {None, int(_business_id())}
         ]
     rows: list[dict[str, Any]] = []
     for campaign_id in campaigns:
@@ -525,16 +546,16 @@ def _collect_report(
     def fetch(client: YmClient, now: datetime) -> list[dict[str, Any]]:
         if report_type == "shows-boost":
             shops = [
-                r for r in client.campaigns() if _campaign_business_id(r) == int(YM_BUSINESS_ID)
+                r for r in client.campaigns() if _campaign_business_id(r) == int(_business_id())
             ]
-            if len(shops) != 1 or str(shops[0].get("id")) != YM_CAMPAIGN_ID:
+            if len(shops) != 1 or str(shops[0].get("id")) != _campaign_id():
                 raise ValueError(
                     "shows-boost report is business-wide; "
                     "cannot attribute it to one of multiple shops"
                 )
         source = f"ym_{name.split('_')[1]}"
         if name.endswith("recent"):
-            wm = get_watermark(get_ch_client(), source, YM_ACCOUNT_ID, initial_days=max(safe, 30))
+            wm = get_watermark(get_ch_client(), source, _account_id(), initial_days=max(safe, 30))
             start = (wm - timedelta(days=2)).date()
         else:
             start = (now - timedelta(days=safe)).date()
@@ -544,11 +565,11 @@ def _collect_report(
             end = min(start + timedelta(days=29), now.date())
             body: dict[str, Any] = {"dateFrom": start.isoformat(), "dateTo": end.isoformat()}
             if report_type in {"united-netting", "shows-boost"}:
-                body["businessId"] = int(YM_BUSINESS_ID)
+                body["businessId"] = int(_business_id())
             else:
-                body["campaignId"] = int(YM_CAMPAIGN_ID)
+                body["campaignId"] = int(_campaign_id())
             if report_type == "united-netting":
-                body["campaignIds"] = [int(YM_CAMPAIGN_ID)]
+                body["campaignIds"] = [int(_campaign_id())]
             if report_type == "shows-boost":
                 body["attributionType"] = "CLICKS"
             if report_type == "shows-sales":
@@ -557,10 +578,10 @@ def _collect_report(
                 normalize_report_row(r) for r in client.generate_and_fetch_report(report_type, body)
             ]
             result.extend(
-                {**row, "_campaignId": YM_CAMPAIGN_ID}
+                {**row, "_campaignId": _campaign_id()}
                 for row in report_rows
-                if str(row.get("partnerId") or row.get("campaignId", YM_CAMPAIGN_ID))
-                == YM_CAMPAIGN_ID
+                if str(row.get("partnerId") or row.get("campaignId", _campaign_id()))
+                == _campaign_id()
             )
             start = end + timedelta(days=1)
         return result
@@ -593,7 +614,7 @@ def _collect_report(
                     "run_id": run_id,
                     "account_id": account_id,
                     "day": row["day"],
-                    "campaign_id": str(row.get("_campaignId") or YM_CAMPAIGN_ID),
+                    "campaign_id": str(row.get("_campaignId") or _campaign_id()),
                     "offer_id": row.get("offer_id", ""),
                     "product_id": row.get("product_id", 0),
                     "impressions": row.get("shows", 0),
@@ -635,6 +656,7 @@ def _collect_report(
 
 
 @shared_task(name="tasks.ym_collect.ym_funnel_recent")
+@credentials.marketplace_task("ym")
 def ym_funnel_recent() -> dict[str, Any]:
     return _collect_report(
         "ym_funnel_recent", "shows-sales", 3, "raw_ym_funnel", FUNNEL_COLUMNS, parse_shows_sales
@@ -642,6 +664,7 @@ def ym_funnel_recent() -> dict[str, Any]:
 
 
 @shared_task(name="tasks.ym_collect.ym_funnel_backfill_days")
+@credentials.marketplace_task("ym")
 def ym_funnel_backfill_days(days: int = 14) -> dict[str, Any]:
     return _collect_report(
         "ym_funnel_backfill_days",
@@ -654,6 +677,7 @@ def ym_funnel_backfill_days(days: int = 14) -> dict[str, Any]:
 
 
 @shared_task(name="tasks.ym_collect.ym_ads_recent")
+@credentials.marketplace_task("ym")
 def ym_ads_recent() -> dict[str, Any]:
     return _collect_report(
         "ym_ads_recent", "shows-boost", 3, "raw_ym_ads", ADS_COLUMNS, parse_shows_boost
@@ -661,6 +685,7 @@ def ym_ads_recent() -> dict[str, Any]:
 
 
 @shared_task(name="tasks.ym_collect.ym_ads_backfill_days")
+@credentials.marketplace_task("ym")
 def ym_ads_backfill_days(days: int = 30) -> dict[str, Any]:
     return _collect_report(
         "ym_ads_backfill_days", "shows-boost", days, "raw_ym_ads", ADS_COLUMNS, parse_shows_boost
@@ -668,6 +693,7 @@ def ym_ads_backfill_days(days: int = 30) -> dict[str, Any]:
 
 
 @shared_task(name="tasks.ym_collect.ym_backfill_pipeline")
+@credentials.marketplace_task("ym")
 def ym_backfill_pipeline(dataset: str, days: int = 14) -> dict[str, Any]:
     """Collect, transform and publish one YM backfill sequentially for the same window."""
     safe_days = max(1, min(days, 730))
@@ -705,6 +731,7 @@ def ym_backfill_pipeline(dataset: str, days: int = 14) -> dict[str, Any]:
 
 
 @shared_task(name="tasks.ym_collect.ym_finance_recent")
+@credentials.marketplace_task("ym")
 def ym_finance_recent() -> dict[str, Any]:
     return _collect_report(
         "ym_finance_recent",
@@ -717,6 +744,7 @@ def ym_finance_recent() -> dict[str, Any]:
 
 
 @shared_task(name="tasks.ym_collect.ym_finance_backfill_days")
+@credentials.marketplace_task("ym")
 def ym_finance_backfill_days(days: int = 30) -> dict[str, Any]:
     return _collect_report(
         "ym_finance_backfill_days",
@@ -729,6 +757,7 @@ def ym_finance_backfill_days(days: int = 30) -> dict[str, Any]:
 
 
 @shared_task(name="tasks.ym_collect.ym_balance_snapshot")
+@credentials.marketplace_task("ym")
 def ym_balance_snapshot() -> dict[str, Any]:
     return {
         "status": "unsupported",
@@ -737,6 +766,7 @@ def ym_balance_snapshot() -> dict[str, Any]:
 
 
 @shared_task(name="tasks.ym_collect.ym_campaigns_snapshot")
+@credentials.marketplace_task("ym")
 def ym_campaigns_snapshot() -> dict[str, Any]:
     def parse(
         records: list[dict[str, Any]], *, run_id: str, account_id: str
@@ -747,7 +777,7 @@ def ym_campaigns_snapshot() -> dict[str, Any]:
             {
                 "run_id": run_id,
                 "account_id": account_id,
-                "business_id": YM_BUSINESS_ID,
+                "business_id": _business_id(),
                 "campaign_id": str(r["id"]),
                 "campaign_name": str(r.get("domain") or ""),
                 "business_name": str((r.get("business") or {}).get("name") or ""),
@@ -756,7 +786,7 @@ def ym_campaigns_snapshot() -> dict[str, Any]:
                 "payload": json.dumps(r),
             }
             for r in records
-            if str(r.get("id")) == YM_CAMPAIGN_ID
+            if str(r.get("id")) == _campaign_id()
         ]
 
     return _collect(
@@ -780,6 +810,7 @@ def ym_campaigns_snapshot() -> dict[str, Any]:
 
 
 @shared_task(name="tasks.ym_collect.ym_bids_snapshot")
+@credentials.marketplace_task("ym")
 def ym_bids_snapshot() -> dict[str, Any]:
     def parse(
         records: list[dict[str, Any]], *, run_id: str, account_id: str
@@ -810,6 +841,6 @@ def ym_bids_snapshot() -> dict[str, Any]:
             "current_cpm",
             "updated_at",
         ],
-        lambda c, _: c._paged(f"/v2/businesses/{YM_BUSINESS_ID}/bids/info", {}, 200),
+        lambda c, _: c._paged(f"/v2/businesses/{_business_id()}/bids/info", {}, 200),
         parse,
     )

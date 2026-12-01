@@ -194,7 +194,15 @@ def test_analytics_endpoint_reuses_cached_rows(
 
 def test_account_reassignment_invalidates_analytics(
     api: tuple[TestClient, FakeClickHouse, FakeRedis],
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    from unittest.mock import MagicMock
+
+    from app.api.v1 import organizations
+
+    redis = MagicMock()
+    redis.__enter__.return_value.lock.return_value.acquire.return_value = True
+    monkeypatch.setattr(organizations.Redis, "from_url", lambda *a, **kw: redis)
     client, _, redis_client = api
 
     response = client.post(

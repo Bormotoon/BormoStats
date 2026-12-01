@@ -43,6 +43,42 @@ A user without a membership row in its organization gets **403**.
   overwrites `X-Forwarded-For` and uvicorn runs with `--proxy-headers`).
 - Do not use it in the web UI day-to-day; create personal user keys instead.
 
+## First launch and password recovery
+
+On an empty installation, the login page requests the owner's name, e-mail and
+password. The installation key (`ADMIN_API_KEY`, generated in `.env`) proves
+control of the server. It is sent only for setup or recovery, never stored in the
+browser as a user session. Setup is closed permanently while any user exists;
+existing installations keep their users. Use HTTPS and keep the installation key
+private. Password recovery requires the account e-mail and this installation key;
+it does not require SMTP or expose the previous password. Recovery invalidates
+all existing browser sessions, including sessions created concurrently against
+the previous password generation. Personal API keys have their own revocation
+lifecycle. A password mutation interrupted during a database write may leave a
+Redis mutex; inspect the database and writer state before operator intervention.
+
+## Marketplace connections
+
+The organization owner manages marketplace credentials in Settings. Each
+marketplace has one seller account per installation under the current collector
+model. Ozon seller and Yandex business/campaign identifiers are fixed once bound;
+rotate credentials for the same seller only (including WB). UI-managed secrets
+are encrypted with AES-GCM using a domain-separated key derived from
+`WEBHOOK_SECRET_KEY`. Back up this key securely along with the database.
+Changing it without re-encrypting records makes saved connections unavailable.
+Secrets are never returned by the settings API; the API returns field presence
+and a revision for concurrent-update protection. Credentials from `.env` apply
+until a UI-managed record exists. Disconnect retains the account binding and
+disables credentials without falling back to `.env`. Saving validates required
+field groups, not marketplace authentication; the next collector execution uses
+the new snapshot. In-flight tasks may finish with their previous snapshot.
+
+Upgrade: apply migrations 0052 and 0053 before running the new backend and
+workers. Do not downgrade to legacy credential readers after saving or
+disconnecting a managed connection: they can reactivate old `.env` credentials.
+Do not remove the password generation columns after password recovery, because
+older binaries do not enforce the generation check.
+
 ## Audit
 
 All `POST/PUT/PATCH/DELETE` requests under `/api/` are written to `sys_audit_log`

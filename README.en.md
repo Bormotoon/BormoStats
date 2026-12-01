@@ -188,7 +188,7 @@ make init ENV=dev        # or ENV=stage / ENV=prod
 ```
 
 `make init` copies `.env.<env>.example` to `.env` and fills every secret (ClickHouse, Redis, admin key,
-webhook and metrics tokens) with strong random values. Leave every marketplace field empty for a clean installation, or add only the credentials you need to `.env`:
+webhook and metrics tokens) with strong random values. Leave every marketplace field empty for a clean installation. Connect only the marketplaces you need in the web UI afterwards; field names match the legacy environment variables:
 
 | Variable | Where to get it |
 |---|---|
@@ -215,7 +215,9 @@ make bootstrap
 > The first build takes 3–5 minutes; later builds reuse the Docker layer cache. After credentials are configured, data starts flowing on the
 > next scheduler tick — use **Admin → Backfill** (or `POST /api/v1/admin/backfill`) to load history right away.
 
-To connect a marketplace later, edit `.env` and run `make up` to recreate services with the new configuration. `make check-tokens` checks configured APIs only and reports incomplete credential pairs without blocking startup. Entering marketplace keys in the web UI is not supported yet.
+On first opening the web UI, create the owner account: enter a name, e-mail (login), your own password and the installation key `ADMIN_API_KEY` from `.env`. If you forget your password, use the recovery form and prove control of the installation with the same key. Keep it on the server; ordinary sign-in does not need it.
+
+Under **Settings → Marketplace connections**, the owner can enter, rotate or disconnect credentials without restarting services. Secrets are encrypted at rest and the UI displays only their presence. Legacy `.env` values apply until the corresponding connection is saved; disconnecting never restores old values. `make check-tokens` checks `.env` configuration, not UI-managed secrets. See [authentication documentation](docs/authentication.md) for limits and upgrade notes.
 
 <details>
 <summary><b>Run without Docker (bare metal)</b></summary>

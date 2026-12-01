@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from app.api.errors import API_ERROR_RESPONSES
 from app.core.auth import invalidate_auth_cache, require_platform_admin
-from app.core.deps import ChClientDependency, QueryCacheDependency
+from app.core.deps import ChClientDependency, QueryCacheDependency, SettingsDependency
 from app.models.organization import (
     Organization,
     OrganizationCreate,
@@ -16,6 +16,7 @@ from app.models.organization import (
 )
 from app.services.organization_service import OrganizationService
 from fastapi import APIRouter, Depends, HTTPException, status
+from redis import Redis
 
 router = APIRouter(
     prefix="/organizations",
@@ -157,8 +158,27 @@ def create_shop_account(
     body: ShopAccountCreate,
     ch: ChClientDependency,
     cache: QueryCacheDependency,
+    settings: SettingsDependency,
 ) -> ShopAccount:
-    account = _svc(ch).create_shop_account(body, organization_id=org_id)
+    # Serialize account binding against UI credential configuration. Existing
+    # managed records cannot be reassigned to another tenant, even disconnected.
+    with Redis.from_url(
+        settings.authenticated_redis_url, socket_timeout=5, socket_connect_timeout=5
+    ) as redis:
+        lock = redis.lock(f"bormostats:marketplace-connection:{body.marketplace}", blocking=False)
+        if not lock.acquire(blocking=False):
+            raise HTTPException(status_code=409, detail="connection update in progress")
+        try:
+            managed = ch.query(
+                "SELECT organization_id FROM sys_marketplace_connection FINAL"
+                " WHERE marketplace = {mp:String} AND account_id = {aid:String}",
+                parameters={"mp": body.marketplace, "aid": body.account_id},
+            ).result_rows
+            if managed and str(managed[0][0]) != org_id:
+                raise HTTPException(status_code=409, detail="managed account cannot be reassigned")
+            account = _svc(ch).create_shop_account(body, organization_id=org_id)
+        finally:
+            lock.release()
     _invalidate_analytics(cache)
     return account
 

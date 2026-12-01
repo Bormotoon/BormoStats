@@ -51,6 +51,7 @@ def ch(monkeypatch: pytest.MonkeyPatch) -> MemoryClickHouse:
     monkeypatch.setattr(history, "log_task_run", lambda *a, **k: None)
     monkeypatch.setattr(history, "WbCatalogClient", _WbClient)
     _WbClient.prices_error = None
+    monkeypatch.setenv("WB_ACCOUNT_ID", "acc")
     monkeypatch.setenv("WB_TOKEN_CONTENT", "c")
     monkeypatch.setenv("WB_TOKEN_PRICES", "p")
     return client

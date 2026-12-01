@@ -197,7 +197,9 @@ export async function request(path, options = {}) {
   if (requireKey && !state.apiKey) {
     throw new Error("API key not set. Set it in Settings.");
   }
-  if (state.apiKey) {
+  if (options.installationKey !== undefined) {
+    headers["X-API-Key"] = options.installationKey;
+  } else if (state.apiKey) {
     headers["X-API-Key"] = state.apiKey;
   }
   if (state.organizationId) {

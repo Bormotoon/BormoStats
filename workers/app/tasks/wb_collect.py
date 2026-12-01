@@ -8,6 +8,7 @@ from datetime import UTC, date, datetime, timedelta
 from typing import Any
 from zoneinfo import ZoneInfo
 
+from app.utils import marketplace_credentials as credentials
 from app.utils.celery_helpers import shared_task
 from app.utils.chunking import date_chunks
 from app.utils.collection import (
@@ -129,9 +130,9 @@ RAW_WB_FUNNEL_COLUMNS = [
 
 
 def _wb_client(capability: str) -> WbApiClient | None:
-    statistics_token = os.getenv("WB_TOKEN_STATISTICS", "")
-    analytics_token = os.getenv("WB_TOKEN_ANALYTICS", "")
-    finance_token = os.getenv("WB_TOKEN_FINANCE", "")
+    statistics_token = credentials.value("WB_TOKEN_STATISTICS")
+    analytics_token = credentials.value("WB_TOKEN_ANALYTICS")
+    finance_token = credentials.value("WB_TOKEN_FINANCE")
     required_token = {
         "statistics": statistics_token,
         "analytics": analytics_token,
@@ -150,6 +151,7 @@ def _wb_client(capability: str) -> WbApiClient | None:
 
 
 @shared_task(name="tasks.wb_collect.wb_sales_incremental")
+@credentials.marketplace_task("wb")
 def wb_sales_incremental(account_id: str = WB_ACCOUNT_ID) -> dict[str, Any]:
     wb = _wb_client("statistics")
     if wb is None:
@@ -171,6 +173,7 @@ def wb_sales_incremental(account_id: str = WB_ACCOUNT_ID) -> dict[str, Any]:
 
 
 @shared_task(name="tasks.wb_collect.wb_sales_backfill_days")
+@credentials.marketplace_task("wb")
 def wb_sales_backfill_days(days: int = 14, account_id: str = WB_ACCOUNT_ID) -> dict[str, Any]:
     wb = _wb_client("statistics")
     if wb is None:
@@ -196,6 +199,7 @@ def wb_sales_backfill_days(days: int = 14, account_id: str = WB_ACCOUNT_ID) -> d
 
 
 @shared_task(name="tasks.wb_collect.wb_orders_incremental")
+@credentials.marketplace_task("wb")
 def wb_orders_incremental(account_id: str = WB_ACCOUNT_ID) -> dict[str, Any]:
     wb = _wb_client("statistics")
     if wb is None:
@@ -217,6 +221,7 @@ def wb_orders_incremental(account_id: str = WB_ACCOUNT_ID) -> dict[str, Any]:
 
 
 @shared_task(name="tasks.wb_collect.wb_orders_backfill_days")
+@credentials.marketplace_task("wb")
 def wb_orders_backfill_days(days: int = 14, account_id: str = WB_ACCOUNT_ID) -> dict[str, Any]:
     wb = _wb_client("statistics")
     if wb is None:
@@ -242,6 +247,7 @@ def wb_orders_backfill_days(days: int = 14, account_id: str = WB_ACCOUNT_ID) -> 
 
 
 @shared_task(name="tasks.wb_collect.wb_stocks_snapshot")
+@credentials.marketplace_task("wb")
 def wb_stocks_snapshot(account_id: str = WB_ACCOUNT_ID) -> dict[str, Any]:
     wb = _wb_client("analytics")
     if wb is None:
@@ -265,6 +271,7 @@ def wb_stocks_snapshot(account_id: str = WB_ACCOUNT_ID) -> dict[str, Any]:
 
 
 @shared_task(name="tasks.wb_collect.wb_funnel_roll")
+@credentials.marketplace_task("wb")
 def wb_funnel_roll(account_id: str = WB_ACCOUNT_ID) -> dict[str, Any]:
     task_name = "tasks.wb_collect.wb_funnel_roll"
     run_id, started_at = new_run_context()
@@ -317,6 +324,7 @@ def wb_funnel_roll(account_id: str = WB_ACCOUNT_ID) -> dict[str, Any]:
 
 
 @shared_task(name="tasks.wb_collect.wb_funnel_backfill_days")
+@credentials.marketplace_task("wb")
 def wb_funnel_backfill_days(days: int = 14, account_id: str = WB_ACCOUNT_ID) -> dict[str, Any]:
     safe_days = max(1, min(days, 364))
     task_name = "tasks.wb_collect.wb_funnel_backfill_days"
@@ -432,6 +440,7 @@ def _collect_sales_report(account_id: str, from_day: date) -> dict[str, Any]:
 
 
 @shared_task(name="tasks.wb_collect.wb_finance_report")
+@credentials.marketplace_task("wb")
 def wb_finance_report(account_id: str = WB_ACCOUNT_ID) -> dict[str, Any]:
     return _collect_sales_report(
         account_id, _moscow_today() - timedelta(days=SALES_REPORT_LOOKBACK_DAYS)
@@ -439,6 +448,7 @@ def wb_finance_report(account_id: str = WB_ACCOUNT_ID) -> dict[str, Any]:
 
 
 @shared_task(name="tasks.wb_collect.wb_finance_report_backfill_days")
+@credentials.marketplace_task("wb")
 def wb_finance_report_backfill_days(
     days: int = 30, account_id: str = WB_ACCOUNT_ID
 ) -> dict[str, Any]:
@@ -449,6 +459,7 @@ def wb_finance_report_backfill_days(
 
 
 @shared_task(name="tasks.wb_collect.wb_balance_snapshot")
+@credentials.marketplace_task("wb")
 def wb_balance_snapshot(account_id: str = WB_ACCOUNT_ID) -> dict[str, Any]:
     """The balance widget of the seller cabinet: current balance and the amount to withdraw."""
     task_name = "tasks.wb_collect.wb_balance_snapshot"

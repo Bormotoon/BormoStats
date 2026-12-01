@@ -273,7 +273,7 @@ class TaxServiceTests(unittest.TestCase):
         }
         pnl_open = {
             **base_amounts,
-            "month": date(2026, 11, 1),
+            "month": date.today().replace(day=1),
             "organization_id": "default",
             "marketplace": "ym",
             "account_id": "default",

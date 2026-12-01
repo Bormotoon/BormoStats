@@ -30,6 +30,7 @@ from app.api.v1 import (
     integrations,
     kpis,
     login,
+    marketplace_credentials,
     organizations,
     pim,
     plugin,
@@ -77,6 +78,7 @@ API_ROUTERS = (
     finance,
     admin,
     login,
+    marketplace_credentials,
     costs,
     economics,
     plugin,
@@ -268,12 +270,6 @@ async def request_validation_exception_handler(
     request: Request,
     exc: RequestValidationError,
 ) -> JSONResponse:
-    LOGGER.info(
-        "api_request_validation_failed",
-        path=request.url.path,
-        method=request.method,
-        errors=exc.errors(),
-    )
     details = [
         {
             "loc": ".".join(str(part) for part in error["loc"]),
@@ -282,6 +278,12 @@ async def request_validation_exception_handler(
         }
         for error in exc.errors()
     ]
+    LOGGER.info(
+        "api_request_validation_failed",
+        path=request.url.path,
+        method=request.method,
+        errors=[{"type": item["type"]} for item in details],
+    )
     return JSONResponse(
         status_code=422,
         content=_error_payload(

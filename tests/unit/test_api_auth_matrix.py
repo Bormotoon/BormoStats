@@ -38,6 +38,8 @@ def _api_routes() -> list[tuple[str, str]]:
             and route.path not in PUBLIC_API_PATHS
         ):
             for method in sorted(route.methods - {"HEAD", "OPTIONS"}):
+                if route.path == "/api/v1/auth/setup" and method == "GET":
+                    continue
                 routes.append((method, re.sub(r"\{[^}]+\}", "x1", route.path)))
     return routes
 
