@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from typing import Annotated, Literal
 
+from app.api.errors import API_ERROR_RESPONSES
 from app.core.auth import AdminAuth
 from app.core.deps import ChClientDependency, SettingsDependency
 from app.models.organization import OrgMemberRole
@@ -19,7 +20,11 @@ from pydantic import BaseModel, ConfigDict, Field, SecretStr
 
 from common.marketplace_credentials import Connection
 
-router = APIRouter(prefix="/marketplace-credentials", tags=["marketplace-credentials"])
+router = APIRouter(
+    prefix="/marketplace-credentials",
+    tags=["marketplace-credentials"],
+    responses=API_ERROR_RESPONSES,
+)
 Marketplace = Literal["wb", "ozon", "ym"]
 
 

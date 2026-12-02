@@ -39,6 +39,8 @@ from app.models.organization import ORGANIZATION_ID_PATTERN, OrgMemberRole
 from app.services.session_service import SESSION_PREFIX, SessionService
 from app.services.user_service import StoredUser, UserService
 from fastapi import Depends, Header, HTTPException, Request, status
+from redis import Redis
+from redis.exceptions import RedisError
 
 LOGGER = structlog.get_logger(__name__)
 
@@ -189,11 +191,50 @@ class _AuthCache:
 
 
 _CACHE = _AuthCache()
+_AUTH_EPOCH_KEY = "bormostats:auth_epoch"
+_EPOCH_REDIS_LOCK = threading.Lock()
+_EPOCH_REDIS_CLIENTS: dict[str, Redis] = {}
+
+
+def _epoch_redis(settings: Settings | None = None) -> Redis | None:
+    cfg = settings or get_app_settings()
+    url = getattr(cfg, "authenticated_redis_url", "") or getattr(cfg, "redis_url", "")
+    if not url:
+        return None
+    with _EPOCH_REDIS_LOCK:
+        client = _EPOCH_REDIS_CLIENTS.get(url)
+        if client is None:
+            client = Redis.from_url(
+                url,
+                socket_timeout=0.5,
+                socket_connect_timeout=0.5,
+                decode_responses=True,
+            )
+            _EPOCH_REDIS_CLIENTS[url] = client
+        return client
+
+
+def _get_auth_epoch(settings: Settings | None = None) -> str:
+    client = _epoch_redis(settings)
+    if client is None:
+        return "0"
+    try:
+        val = client.get(_AUTH_EPOCH_KEY)
+        return str(val) if val is not None else "0"
+    except RedisError:
+        LOGGER.debug("auth_epoch_read_failed", exc_info=True)
+        return "0"
 
 
 def invalidate_auth_cache() -> None:
     """Drop cached principals, e.g. after a key rotation or revocation."""
     _CACHE.clear()
+    client = _epoch_redis()
+    if client is not None:
+        try:
+            client.incr(_AUTH_EPOCH_KEY)
+        except RedisError:
+            LOGGER.warning("auth_epoch_bump_failed", exc_info=True)
 
 
 # -- Resolution -----------------------------------------------------------------------
@@ -395,7 +436,8 @@ def resolve_auth_context(
         LOGGER.info("organization_header_ignored_for_user_key", path=request.url.path)
 
     digest = hashlib.sha256(key.encode("utf-8")).hexdigest()
-    cached = _CACHE.get(digest)
+    cache_key = f"{_get_auth_epoch(settings)}:{digest}"
+    cached = _CACHE.get(cache_key)
     if cached is not None:
         if key.startswith(SESSION_PREFIX) and not SessionService(ch).is_current(key):
             raise _unauthorized("session expired, sign in again")
@@ -404,7 +446,7 @@ def resolve_auth_context(
         ctx = _authenticate_session(request, ch, key)
     else:
         ctx = _authenticate_user_key(request, ch, key)
-    _CACHE.put(digest, ctx, settings.auth_cache_ttl_seconds)
+    _CACHE.put(cache_key, ctx, settings.auth_cache_ttl_seconds)
     return ctx
 
 

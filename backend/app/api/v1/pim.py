@@ -128,15 +128,25 @@ def update_product(
 @router.post("/products/generate-description")
 def generate_description(
     body: ProductPimUpdate,
+    ch: ChClientDependency,
     auth: CatalogWriteAuth,
     settings: SettingsDependency,
 ) -> dict[str, str]:
+    svc = _svc(ch, auth)
+    brand_name = body.brand_id or ""
+    if brand_name:
+        brand_map = {b.brand_id: b.name for b in svc.list_brands()}
+        brand_name = brand_map.get(brand_name, brand_name)
+    category_name = body.category_id or ""
+    if category_name:
+        category_map = {c.category_id: c.name for c in svc.list_categories()}
+        category_name = category_map.get(category_name, category_name)
     ai = AiService(settings.ai_api_url, settings.ai_api_key, settings.ai_model)
     try:
         desc = ai.generate_description(
             name=body.title or "",
-            brand=body.brand_id or "",
-            category=body.category_id or "",
+            brand=brand_name,
+            category=category_name,
         )
     finally:
         ai.close()

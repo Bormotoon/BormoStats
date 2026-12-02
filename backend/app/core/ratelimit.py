@@ -8,6 +8,7 @@ nginx applies an additional coarse limit in front of the backend.
 
 from __future__ import annotations
 
+import math
 import time
 from collections import OrderedDict
 from threading import Lock
@@ -18,12 +19,38 @@ from fastapi.responses import JSONResponse
 from starlette.middleware.base import BaseHTTPMiddleware, RequestResponseEndpoint
 
 _EXEMPT_PATHS = frozenset({"/", "/health", "/ready", "/metrics"})
-_ADMIN_PREFIXES = ("/api/v1/admin", "/api/v1/organizations", "/api/v1/integrations")
+_ADMIN_PREFIXES = (
+    "/api/v1/admin",
+    "/api/v1/organizations",
+    "/api/v1/integrations",
+    "/api/v1/auth/password",
+    "/api/v1/users",
+    "/api/v1/marketplace-credentials",
+    "/api/v1/bidder",
+    "/api/v1/repricer",
+)
 # password guessing: sign-in attempts get their own, much smaller bucket per client
 LOGIN_PATH = "/api/v1/auth/login"
 LOGIN_PATHS = frozenset({LOGIN_PATH, "/api/v1/auth/setup", "/api/v1/auth/recover"})
 LOGIN_RATE_LIMIT = "10/minute"
 MAX_TRACKED_CLIENTS = 10_000
+_PERIOD_SECONDS: dict[str, float] = {
+    "s": 1.0,
+    "sec": 1.0,
+    "second": 1.0,
+    "seconds": 1.0,
+    "m": 60.0,
+    "min": 60.0,
+    "minute": 60.0,
+    "minutes": 60.0,
+    "h": 3600.0,
+    "hr": 3600.0,
+    "hour": 3600.0,
+    "hours": 3600.0,
+    "d": 86400.0,
+    "day": 86400.0,
+    "days": 86400.0,
+}
 
 
 class TokenBucket:
@@ -34,7 +61,7 @@ class TokenBucket:
         self.last_refill = time.monotonic()
         self._lock = Lock()
 
-    def consume(self, tokens: float = 1.0) -> bool:
+    def consume_with_retry(self, tokens: float = 1.0) -> tuple[bool, int]:
         with self._lock:
             now = time.monotonic()
             elapsed = now - self.last_refill
@@ -42,8 +69,15 @@ class TokenBucket:
             self.last_refill = now
             if self.tokens >= tokens:
                 self.tokens -= tokens
-                return True
-            return False
+                return True, 0
+            if self.rate <= 0:
+                return False, 60
+            wait_seconds = math.ceil((tokens - self.tokens) / self.rate)
+            return False, max(1, wait_seconds)
+
+    def consume(self, tokens: float = 1.0) -> bool:
+        allowed, _ = self.consume_with_retry(tokens)
+        return allowed
 
 
 class ClientBuckets:
@@ -56,7 +90,7 @@ class ClientBuckets:
         self._buckets: OrderedDict[str, TokenBucket] = OrderedDict()
         self._lock = Lock()
 
-    def consume(self, client_key: str) -> bool:
+    def consume_with_retry(self, client_key: str) -> tuple[bool, int]:
         with self._lock:
             bucket = self._buckets.get(client_key)
             if bucket is None:
@@ -66,13 +100,19 @@ class ClientBuckets:
                     self._buckets.popitem(last=False)
             else:
                 self._buckets.move_to_end(client_key)
-        return bucket.consume()
+        return bucket.consume_with_retry()
+
+    def consume(self, client_key: str) -> bool:
+        allowed, _ = self.consume_with_retry(client_key)
+        return allowed
 
 
 def _parse_rate_limit(spec: str) -> tuple[float, int]:
-    parts = spec.split("/")
+    parts = spec.strip().split("/")
     burst = int(parts[0])
-    return burst / 60.0, burst
+    unit = parts[1].strip().lower() if len(parts) > 1 else "minute"
+    seconds = _PERIOD_SECONDS.get(unit, 60.0)
+    return burst / seconds, burst
 
 
 def setup_rate_limiter(app: FastAPI, settings: Settings) -> None:
@@ -94,7 +134,8 @@ def setup_rate_limiter(app: FastAPI, settings: Settings) -> None:
                 buckets, bucket_key = login_buckets, "login"
             client_key = request.client.host if request.client else "unknown"
 
-            if not buckets.consume(client_key):
+            allowed, retry_after = buckets.consume_with_retry(client_key)
+            if not allowed:
                 message = f"rate limit exceeded for {bucket_key} endpoint"
                 # Exceptions raised in BaseHTTPMiddleware bypass the app's exception
                 # handlers, so the standard error envelope is built here.
@@ -104,7 +145,7 @@ def setup_rate_limiter(app: FastAPI, settings: Settings) -> None:
                         "detail": message,
                         "error": {"code": "rate_limited", "message": message, "details": []},
                     },
-                    headers={"Retry-After": "60"},
+                    headers={"Retry-After": str(retry_after)},
                 )
 
             return await call_next(request)

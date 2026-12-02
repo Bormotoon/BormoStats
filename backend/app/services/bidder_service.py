@@ -127,10 +127,7 @@ class BidderService:
             return None
         changes = data.model_dump(exclude_none=True)
         rule = existing.model_copy(update={**changes, "updated_at": utc_now()})
-        try:
-            validate_rule_for_marketplace(rule)
-        except ValueError:
-            return None
+        validate_rule_for_marketplace(rule)
         if rule.created_at is None:
             rule = rule.model_copy(update={"created_at": rule.updated_at})
         self._write_rule(rule)
@@ -147,25 +144,31 @@ class BidderService:
         return True
 
     def sync_campaigns(self, campaigns: list[AdCampaign]) -> int:
+        if not campaigns:
+            return 0
         for account in {(c.marketplace, c.account_id) for c in campaigns}:
             ensure_account_access(self._ch, self._org, *account)
         now = utc_now()
-        for c in campaigns:
-            self._ch.command(
-                _CAMP_INSERT,
-                parameters={
-                    "campaign_id": c.campaign_id,
-                    "marketplace": c.marketplace,
-                    "account_id": c.account_id,
-                    "title": c.title,
-                    "status": c.status,
-                    "daily_budget": c.daily_budget,
-                    "current_cpm": c.current_cpm,
-                    "current_cpc": c.current_cpc,
-                    "created_at": c.created_at or now,
-                    "updated_at": now,
-                },
-            )
+        rows = [
+            [
+                c.campaign_id,
+                c.marketplace,
+                c.account_id,
+                c.title,
+                c.status,
+                c.daily_budget,
+                c.current_cpm,
+                c.current_cpc,
+                c.created_at or now,
+                now,
+            ]
+            for c in campaigns
+        ]
+        self._ch.insert(
+            "dim_ad_campaign",
+            rows,
+            column_names=[name for name, _ in _CAMP_COLUMNS],
+        )
         return len(campaigns)
 
     def list_actions(self, limit: int = 200) -> list[MarketplaceAction]:

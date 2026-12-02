@@ -4,7 +4,7 @@ from datetime import datetime
 from typing import Literal
 
 from app.models.bidder import ACCOUNT_ID_PATTERN, MARKETPLACE_PATTERN
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 
 # what a price rule keeps (see workers/app/tasks/repricer.py)
 PriceMode = Literal["buyer_price", "seller_price", "margin"]
@@ -72,6 +72,12 @@ class PriceRuleCreate(BaseModel):
         description="New rules only simulate price changes until explicitly switched off",
     )
 
+    @model_validator(mode="after")
+    def _validate_price_bounds(self) -> PriceRuleCreate:
+        if self.max_price > 0 and self.min_price > self.max_price:
+            raise ValueError("max_price must be >= min_price")
+        return self
+
 
 class PriceRuleUpdate(BaseModel):
     mode: PriceMode | None = None
@@ -83,6 +89,17 @@ class PriceRuleUpdate(BaseModel):
     target_margin_percent: float | None = Field(default=None, ge=0, le=100)
     is_active: bool | None = None
     dry_run: bool | None = None
+
+    @model_validator(mode="after")
+    def _validate_price_bounds(self) -> PriceRuleUpdate:
+        if (
+            self.min_price is not None
+            and self.max_price is not None
+            and self.max_price > 0
+            and self.min_price > self.max_price
+        ):
+            raise ValueError("max_price must be >= min_price")
+        return self
 
 
 class BreakevenRow(BaseModel):

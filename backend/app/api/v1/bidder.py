@@ -55,7 +55,12 @@ def create_rule(
         body = body.model_copy(update={"dry_run": True})
     if body.dry_run is False:
         ensure_scope(auth, Scope.execute_marketplace, "disable dry-run")
-    return _svc(ch, auth).create_rule(body)
+    try:
+        return _svc(ch, auth).create_rule(body)
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT, detail=str(exc)
+        ) from exc
 
 
 @router.patch("/rules/{rule_id}")
@@ -77,7 +82,12 @@ def update_rule(
         )
     if body.dry_run is False:
         ensure_scope(auth, Scope.execute_marketplace, "disable dry-run")
-    rule = _svc(ch, auth).update_rule(rule_id, body)
+    try:
+        rule = _svc(ch, auth).update_rule(rule_id, body)
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT, detail=str(exc)
+        ) from exc
     if rule is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="rule not found")
     return rule

@@ -71,3 +71,17 @@ def test_invalidate_auth_cache_clears_entries() -> None:
     with patch.object(auth_module._CACHE, "clear") as mock_clear:
         invalidate_auth_cache()
         assert mock_clear.called
+
+
+def test_invalidate_auth_cache_bumps_redis_epoch() -> None:
+    fake_redis = type("FakeRedis", (), {"incr": lambda self, k: 2})()
+    called: list[str] = []
+
+    def _incr(key: str) -> int:
+        called.append(key)
+        return 2
+
+    fake_redis.incr = _incr  # type: ignore[method-assign]
+    with patch.object(auth_module, "_epoch_redis", return_value=fake_redis):
+        invalidate_auth_cache()
+    assert called == [auth_module._AUTH_EPOCH_KEY]

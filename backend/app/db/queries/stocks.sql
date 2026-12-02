@@ -24,6 +24,7 @@ costs AS (
 legacy_costs AS (
   SELECT marketplace, toString(product_id) AS product_id, any(cost_price_rub) AS cost_price_rub
   FROM dim_product_cost FINAL
+  WHERE %(organization_id)s = 'default'
   GROUP BY marketplace, product_id
 ),
 warehouses AS (
