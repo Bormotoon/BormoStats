@@ -541,10 +541,11 @@ function Breakdown({ rows, setRows, onError, onReload, actionsEnabled, params, s
     );
   }, [rows, marketplace, query, onlyLoaded, loaded]);
 
-  const onImported = (offers) => {
-    setLoaded(new Set(offers));
+  const onImported = (offers = []) => {
+    const list = Array.isArray(offers) ? offers : [];
+    setLoaded(new Set(list));
     setOnlyLoaded(false);
-    if (offers.length) onReload();
+    onReload();
   };
 
   const seenAt = visible[0]?.price_seen_at;

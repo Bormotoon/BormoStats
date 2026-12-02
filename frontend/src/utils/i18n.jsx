@@ -83,6 +83,7 @@ const ru = {
     notFound: "Страница не найдена",
     navigateSidebar: "Используйте боковое меню для навигации",
     shop: "Магазин", shopName: "Название магазина",
+    rememberKey: "Запомнить ключ на этом устройстве (не спрашивать после закрытия вкладки)",
   },
   filters: {
     dateFrom: "Дата от", dateTo: "Дата до",
@@ -90,7 +91,6 @@ const ru = {
     limit: "Лимит", taskRunsLimit: "Лимит задач",
     all: "Все", reset: "Сбросить", period: "Период",
     presets: { days7: "7 дней", days30: "30 дней", days90: "90 дней", months6: "Полгода", year: "Год" },
-    rememberKey: "Запомнить ключ на этом устройстве (не спрашивать после закрытия вкладки)",
   },
   dashboard: {
     stockUnits: "Ед. остатков", stockItems: "Товаров",
@@ -375,6 +375,7 @@ const en = {
     notFound: "Page not found",
     navigateSidebar: "Navigate using the sidebar",
     shop: "Shop", shopName: "Shop name",
+    rememberKey: "Remember the key on this device (keep it after the tab is closed)",
   },
   filters: {
     dateFrom: "Date From", dateTo: "Date To",
@@ -382,7 +383,6 @@ const en = {
     limit: "Limit", taskRunsLimit: "Task Runs Limit",
     all: "All", reset: "Reset", period: "Period",
     presets: { days7: "7 days", days30: "30 days", days90: "90 days", months6: "6 months", year: "Year" },
-    rememberKey: "Remember the key on this device (keep it after the tab is closed)",
   },
   dashboard: {
     stockUnits: "Stock Units", stockItems: "Stock Items",

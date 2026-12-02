@@ -153,9 +153,9 @@ export default function Taxes() {
               { key: "month", label: "Месяц" },
               { key: "marketplace", label: "Площадка" },
               { key: "account_id", label: "Кабинет" },
-              { key: "tax_base_rub", label: "База налога", format: "money" },
+              { key: "tax_base_rub", label: "База налога", type: "money" },
               { key: "tax_rate_pct", label: "Ставка" },
-              { key: "tax_rub", label: "Сумма налога", format: "money" },
+              { key: "tax_rub", label: "Сумма налога", type: "money" },
               { key: "tax_status", label: "Статус" },
             ]}
             exportName={`Налоги ${period}`}

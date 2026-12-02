@@ -75,7 +75,7 @@ export default function Integrations() {
       const parts = line.split(",");
       return {
         sku: parts[0].trim(),
-        stock: Number(parts[1] || "0"),
+        stock: Number((parts[1] ?? "").trim() || stockInput || "0"),
         warehouse_id: marketplace === "ym" && stockConfig?.ym_stock_mode !== "partner" ? null : (parseInt(parts[2] || warehouseInput || "0", 10) || null),
       };
     });

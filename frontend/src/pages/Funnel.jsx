@@ -152,13 +152,13 @@ function WbFunnel({ query: propQuery }) {
         <DataTable
           rows={rows}
           columns={[
-            { key: "day", label: t("common.date"), format: "date" },
-            { key: "marketplace", label: t("common.marketplace"), format: "badge" },
+            { key: "day", label: t("common.date"), type: "date" },
+            { key: "marketplace", label: t("common.marketplace") },
             { key: "account_id", label: t("common.account") },
-            { key: "views", label: t("funnel.views"), format: "number" },
-            { key: "adds_to_cart", label: t("funnel.addsToCart"), format: "number" },
-            { key: "orders", label: t("funnel.orders"), format: "number" },
-            { key: "cr_cart_to_order", label: t("funnel.conversionRate"), format: "percent" },
+            { key: "views", label: t("funnel.views"), type: "number" },
+            { key: "adds_to_cart", label: t("funnel.addsToCart"), type: "number" },
+            { key: "orders", label: t("funnel.orders"), type: "number" },
+            { key: "cr_cart_to_order", label: t("funnel.conversionRate"), type: "percent" },
           ]}
         />
       </section>

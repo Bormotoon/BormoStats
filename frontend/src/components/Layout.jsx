@@ -10,7 +10,7 @@ export const SHOP_RENAMED_EVENT = "bormostats:shop-renamed";
 import {
   ChartLineUp, ShoppingCart, Warehouse, Funnel, Megaphone,
   Target, Drop, ListChecks, ShieldCheck, Monitor, CurrencyCircleDollar, CurrencyRub, Tag, ChartBar, ChartPie,
-  Gear, List, MoonStars, Sun, ArrowClockwise, Translate, Notepad, Plugs, Wallet, ClockCounterClockwise, Storefront, ChatCircleText,
+  Gear, List, ArrowClockwise, Translate, Notepad, Plugs, Wallet, ClockCounterClockwise, Storefront, ChatCircleText,
 } from "@phosphor-icons/react";
 
 const NAV_ITEMS = [

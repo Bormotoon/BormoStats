@@ -4,7 +4,6 @@ import { useI18n } from "../utils/i18n.jsx";
 import { request } from "../utils/api.js";
 import { moneyFmt, numberFmt } from "../utils/formats.js";
 import { Spinner } from "../components/StatusChip.jsx";
-import DataTable from "../components/DataTable.jsx";
 import { FloppyDisk, MagicWand, PencilSimple, Plus, Check } from "@phosphor-icons/react";
 
 export default function Pim() {
@@ -82,16 +81,6 @@ export default function Pim() {
 
   const brandMap = Object.fromEntries(brands.map((b) => [b.brand_id, b.name]));
   const categoryMap = Object.fromEntries(categories.map((c) => [c.category_id, c.name]));
-
-  const columns = [
-    { key: "marketplace", label: "MP" },
-    { key: "account_id", label: "Account" },
-    { key: "product_id", label: "Product ID" },
-    { key: "title", label: t("pim.title") },
-    { key: "brand_id", label: t("pim.brands"), render: (v) => brandMap[v] || v || "—" },
-    { key: "category_id", label: t("pim.categories"), render: (v) => categoryMap[v] || v || "—" },
-    { key: "updated_at", label: "Updated" },
-  ];
 
   if (loading) return <Spinner />;
 
