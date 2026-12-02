@@ -201,7 +201,7 @@ class DailyTests(unittest.TestCase):
                             ),
                         ]
                     )
-                if "FROM raw_wb_finance_report" in sql:
+                if "FROM raw_wb_sales_report" in sql:
                     return Result(
                         [
                             dict(

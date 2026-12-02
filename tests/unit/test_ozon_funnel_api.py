@@ -9,6 +9,7 @@ import pytest
 from app.api.v1.funnel import (
     OzonFunnelImport,
     OzonFunnelRow,
+    _safe_tax_rate,
     ozon_funnel,
     ozon_funnel_finance,
     ozon_funnel_related,
@@ -357,6 +358,15 @@ def test_funnel_finance_wb_and_ym() -> None:
                     "returns_raw": 0.0,
                 }
             ]
+        elif "stg_sales" in sql:
+            res.named_results.return_value = [
+                {
+                    "day": "2026-10-05",
+                    "account_id": "acc_wb",
+                    "sold": 5,
+                    "returned": 1,
+                }
+            ]
         elif "mrt_ad_performance_daily" in sql:
             res.named_results.return_value = [
                 {
@@ -421,7 +431,9 @@ def test_funnel_finance_wb_and_ym() -> None:
     assert len(viewer_out["daily"]) == 1
     assert viewer_out["daily"][0]["revenue"] == 0.0
     assert viewer_out["daily"][0]["mp_cost"] == 0.0
-    assert viewer_out["daily"][0]["sold"] == 1
+    assert viewer_out["daily"][0]["sold"] == 5
+    assert viewer_out["daily"][0]["returned"] == 1
+    assert all("СНГ" not in n for n in viewer_out["notes"])
     assert len(viewer_out["advertising"]) == 1
     assert viewer_out["advertising"][0]["amount"] == 0.0
     assert len(viewer_out["stocks"]) == 1
@@ -433,6 +445,59 @@ def test_funnel_finance_wb_and_ym() -> None:
     assert len(manager_out["daily"]) == 1
     assert manager_out["daily"][0]["revenue"] == 5000.0
     assert manager_out["daily"][0]["mp_cost"] == -1200.0
-    assert manager_out["daily"][0]["sold"] == 1
+    assert manager_out["daily"][0]["sold"] == 5
+    assert manager_out["daily"][0]["returned"] == 1
     assert len(manager_out["advertising"]) == 1
     assert manager_out["advertising"][0]["amount"] == 350.0
+
+
+def test_wb_ym_funnel_analytics_and_related_queries() -> None:
+    client = MagicMock()
+    client.query.return_value.named_results.return_value = []
+    auth = AuthContext(
+        principal_id="mgr1",
+        organization_id="org1",
+        role=OrgMemberRole.manager,
+        auth_method=AuthMethod.user_key,
+        scopes=ROLE_SCOPES[OrgMemberRole.manager],
+    )
+    for mp in ("wb", "ym"):
+        filters = DateRangeQueryParams(
+            date_from=date(2026, 10, 1),
+            date_to=date(2026, 10, 7),
+            marketplace=mp,
+            account_id="",
+            limit=10,
+            offset=0,
+        )
+        ozon_funnel(auth=auth, client=client, filters=filters)
+        analytics_sql = client.query.call_args[0][0]
+        assert "'API' AS scheme" not in analytics_sql
+        assert "'' AS scheme" in analytics_sql
+        assert "CAST(NULL AS Nullable(UInt64)) AS impressions" in analytics_sql
+        assert "NOT IN" in analytics_sql
+
+        ozon_funnel_related(auth=auth, client=client, filters=filters)
+        related_sql = client.query.call_args[0][0]
+        assert "(quantity - returned) AS qty, quantity AS amount" in related_sql
+
+
+def test_safe_tax_rate_percent_values(monkeypatch: pytest.MonkeyPatch) -> None:
+    auth = AuthContext(
+        principal_id="mgr1",
+        organization_id="org1",
+        role=OrgMemberRole.manager,
+        auth_method=AuthMethod.user_key,
+        scopes=ROLE_SCOPES[OrgMemberRole.manager],
+    )
+    filters = DateRangeQueryParams(
+        date_from=date(2026, 10, 1),
+        date_to=date(2026, 10, 7),
+        marketplace="ozon",
+        account_id="default",
+        limit=10,
+        offset=0,
+    )
+    for raw, expected in [("1", 0.01), ("6", 0.06), ("0", 0.0)]:
+        monkeypatch.setenv("PNL_TAX_RATE_PCT", raw)
+        assert _safe_tax_rate(auth, filters) == pytest.approx(expected)

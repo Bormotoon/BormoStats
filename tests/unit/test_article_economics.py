@@ -210,7 +210,7 @@ class ArticleEconomicsTests(unittest.TestCase):
                     return MockResult(result_rows=[("wb", "default", "WB-ITEM-1", 100.0)])
                 if "FROM dim_offer_cost" in sql or "FROM dim_product_cost" in sql:
                     return MockResult(result_rows=[])
-                if "FROM raw_wb_finance_report" in sql:
+                if "FROM raw_wb_sales_report" in sql:
                     payload = {
                         "nm_id": 12345,
                         "quantity": 2,
@@ -352,6 +352,144 @@ class ArticleEconomicsTests(unittest.TestCase):
         total_net = sum(r["net_accrued"] for r in items)
         self.assertAlmostEqual(total_net, 1500.0, places=2)
         self.assertAlmostEqual(res["total"]["net_accrued"], 1500.0, places=2)
+
+    def test_accrual_economics_wb_realization_row_camelcase(self):
+        e = AccrualEconomics()
+        e.add_wb_realization_row(
+            {
+                "nmId": 987654,
+                "quantity": 1,
+                "retailPriceWithDisc": 1000,
+                "retailAmount": 1100,
+                "forPay": 850,
+                "acquiringFee": 20,
+                "deliveryService": 70,
+                "paidStorage": 15,
+                "paidAcceptance": 5,
+                "penalty": 10,
+                "docTypeName": "Продажа",
+                "sellerOperName": "Продажа",
+            }
+        )
+        row = e.rows["987654"]
+        self.assertEqual(row["sales_qty"], D(1))
+        self.assertEqual(row["revenue"], D(1000))
+        self.assertEqual(row["buyer_revenue"], D(1100))
+        self.assertEqual(row["commission"], D(150))
+        self.assertEqual(row["acquiring"], D(20))
+        self.assertEqual(row["logistics"], D(70))
+        self.assertEqual(row["storage"], D(15))
+        self.assertEqual(row["cross_docking"], D(5))
+        self.assertEqual(row["other_services"], D(10))
+
+    def test_article_economics_multi_account_isolation_and_external_preserved(self):
+        class MockResult:
+            def __init__(self, rows=(), result_rows=()):
+                self._rows = rows
+                self.result_rows = result_rows or rows
+
+            def named_results(self):
+                return iter(self._rows)
+
+        class MockMultiCH:
+            def query(self, sql, **kwargs):
+                if "FROM dim_account" in sql:
+                    return MockResult(result_rows=[("wb", "acc1"), ("wb", "acc2")])
+                if "FROM dim_product" in sql:
+                    return MockResult(
+                        [
+                            {
+                                "marketplace": "wb",
+                                "account_id": "acc1",
+                                "product_id": 111,
+                                "offer_id": "OFF-1",
+                                "title": "Item 1",
+                                "image_url": None,
+                            },
+                            {
+                                "marketplace": "wb",
+                                "account_id": "acc2",
+                                "product_id": 111,
+                                "offer_id": "OFF-2",
+                                "title": "Item 2",
+                                "image_url": None,
+                            },
+                        ]
+                    )
+                if "FROM v_offer_cost" in sql:
+                    return MockResult(
+                        result_rows=[
+                            ("wb", "acc1", "OFF-1", 100.0),
+                            ("wb", "acc2", "OFF-2", 200.0),
+                        ]
+                    )
+                if "FROM dim_offer_cost" in sql or "FROM dim_product_cost" in sql:
+                    return MockResult(result_rows=[])
+                if "FROM raw_wb_sales_report" in sql:
+                    return MockResult(
+                        [
+                            {
+                                "day": date(2026, 9, 1),
+                                "account_id": "acc1",
+                                "payload": json.dumps(
+                                    {
+                                        "nmId": 111,
+                                        "quantity": 1,
+                                        "retailPriceWithDisc": 500,
+                                        "retailAmount": 500,
+                                        "forPay": 400,
+                                        "docTypeName": "Продажа",
+                                    }
+                                ),
+                            },
+                            {
+                                "day": date(2026, 9, 1),
+                                "account_id": "acc2",
+                                "payload": json.dumps(
+                                    {
+                                        "nmId": 111,
+                                        "quantity": 2,
+                                        "retailPriceWithDisc": 600,
+                                        "retailAmount": 600,
+                                        "forPay": 1000,
+                                        "docTypeName": "Продажа",
+                                    }
+                                ),
+                            },
+                        ]
+                    )
+                if "FROM stg_sales" in sql:
+                    return MockResult([])
+                if "FROM mrt_finance_daily" in sql:
+                    return MockResult(
+                        [
+                            {"account_id": "acc1", "total_net_accrued": 400.0},
+                            {"account_id": "acc2", "total_net_accrued": 1000.0},
+                        ]
+                    )
+                if "FROM mrt_ad_performance_daily" in sql:
+                    return MockResult([{"account_id": "acc1", "sku": "111", "cost": 50.0}])
+                if "FROM mrt_ads_daily" in sql:
+                    return MockResult([{"account_id": "acc1", "total_cost": 50.0}])
+                if "FROM dim_additional_expense" in sql:
+                    return MockResult(result_rows=[(date(2026, 9, 1), None, 300.0)])
+                raise AssertionError(f"Unexpected query: {sql}")
+
+        svc = ArticleEconomicsService(MockMultiCH(), "default")
+        # Partial month (Sep 1..15) -> external_period_incomplete=True, external=150.0
+        res = svc.build(date(2026, 9, 1), date(2026, 9, 15), marketplace="wb")
+        items = res["items"]
+        acc1_row = next(r for r in items if r["account_id"] == "acc1" and r["sku"] == "111")
+        acc2_row = next(r for r in items if r["account_id"] == "acc2" and r["sku"] == "111")
+        self.assertEqual(acc1_row["offer_id"], "OFF-1")
+        self.assertEqual(acc2_row["offer_id"], "OFF-2")
+        self.assertEqual(acc1_row["revenue"], 500.0)
+        self.assertEqual(acc2_row["revenue"], 1200.0)
+        self.assertTrue(res["external_period_incomplete"])
+        self.assertAlmostEqual(res["total"]["external"], 150.0, places=2)
+        # Marketing is not double-counted when mrt_finance_daily already reconciled net_accrued
+        self.assertEqual(acc1_row["marketing"], 50.0)
+        self.assertAlmostEqual(res["total"]["marketing"], 0.0, places=2)
 
 
 if __name__ == "__main__":

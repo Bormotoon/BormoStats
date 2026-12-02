@@ -197,7 +197,8 @@ def _query_funnel_analytics(
         sql = """
         WITH manual AS (
           SELECT day, account_id, sku, scheme, offer_id, title, position,
-                 impressions, search_impressions, clicks, carts, 1 AS priority
+                 toNullable(impressions) AS impressions, search_impressions, clicks, carts,
+                 1 AS priority
           FROM raw_ozon_funnel_import FINAL
           WHERE marketplace = %(marketplace)s
             AND day BETWEEN %(date_from)s AND %(date_to)s
@@ -211,11 +212,11 @@ def _query_funnel_analytics(
             f.day AS day,
             f.account_id AS account_id,
             f.product_id AS sku,
-            'API' AS scheme,
+            '' AS scheme,
             anyLast(p.offer_id) AS offer_id,
             anyLast(p.title) AS title,
             0.0 AS position,
-            sum(f.views) AS impressions,
+            CAST(NULL AS Nullable(UInt64)) AS impressions,
             0 AS search_impressions,
             sum(f.views) AS clicks,
             sum(f.adds_to_cart) AS carts,
@@ -231,6 +232,9 @@ def _query_funnel_analytics(
             AND f.account_id IN (
               SELECT account_id FROM dim_account FINAL
               WHERE marketplace = %(marketplace)s AND organization_id = %(organization_id)s
+            )
+            AND (f.day, f.account_id, f.product_id) NOT IN (
+              SELECT day, account_id, sku FROM manual
             )
           GROUP BY f.day, f.account_id, f.product_id
         ), combined AS (
@@ -479,7 +483,7 @@ def _query_funnel_related(
             AND day BETWEEN %(date_from)s AND %(date_to)s
           UNION ALL
           SELECT 'cohort_delivered' AS kind, day, account_id, sku,
-            (quantity - returned) AS qty, (quantity * price) AS amount
+            (quantity - returned) AS qty, quantity AS amount
           FROM joined WHERE status = 'delivered' AND day BETWEEN %(date_from)s AND %(date_to)s
           UNION ALL
           SELECT 'history' AS kind, toDate(%(date_from)s) AS day, account_id, sku,
@@ -555,7 +559,7 @@ def _safe_tax_rate(auth: AnalyticsReadAuth, filters: DateRangeQueryParams) -> fl
         return None
     if not math.isfinite(rate) or rate < 0.0 or rate > 100.0:
         return None
-    return rate / 100.0 if rate > 1.0 else rate
+    return rate / 100.0
 
 
 def _query_funnel_finance(
@@ -690,18 +694,34 @@ def _query_funnel_finance(
           AND day BETWEEN %(start)s AND %(stop)s
         ORDER BY day ASC, account_id ASC"""
         fin_rows = client.query(fin_sql, parameters=params).named_results()
+        qty_sql = f"""SELECT
+          day, account_id,
+          sumIf(qty, qty > 0) AS sold,
+          -sumIf(qty, qty < 0) AS returned
+        FROM stg_sales FINAL
+        WHERE marketplace = %(marketplace)s AND account_id IN ({scoped})
+          AND day BETWEEN %(start)s AND %(stop)s
+        GROUP BY day, account_id"""
+        qty_by_day_acc: dict[tuple[str, str], tuple[int, int]] = {}
+        for qrow in client.query(qty_sql, parameters=params).named_results():
+            qty_by_day_acc[(str(qrow["day"]), str(qrow["account_id"]))] = (
+                round(float(qrow.get("sold") or 0)),
+                round(float(qrow.get("returned") or 0)),
+            )
         daily = []
         for r in fin_rows:
-            sales_r = float(r.get("sales_raw") or 0.0)
+            day_str = str(r["day"])
+            acc_str = str(r["account_id"])
+            sold_qty, returned_qty = qty_by_day_acc.get((day_str, acc_str), (0, 0))
             daily.append(
                 {
-                    "day": str(r["day"]),
-                    "account_id": str(r["account_id"]),
+                    "day": day_str,
+                    "account_id": acc_str,
                     "revenue": float(r["revenue"]) if can_view_finance else 0.0,
                     "buyer": float(r["buyer"]) if can_view_finance else 0.0,
                     "mp_cost": float(r["mp_cost"]) if can_view_finance else 0.0,
-                    "sold": 1 if sales_r > 0 else 0,
-                    "returned": 0,
+                    "sold": sold_qty,
+                    "returned": returned_qty,
                 }
             )
 
@@ -782,6 +802,23 @@ def _query_funnel_finance(
         external = int(external_res[0][0]) if external_res else 0
         tax_rate = _safe_tax_rate(auth, filters)
 
+    notes = (
+        [
+            "Выкупы и возвраты — по дате финансового события; отчёт СНГ учитывается без повторов.",
+            "Цена покупателя и расходы для прогноза — оценки по истории SKU за 90 дней.",
+            "Исторические остатки доступны только с начала записи снимков.",
+        ]
+        if mp == "ozon"
+        else [
+            (
+                "Финансовые показатели и возвраты — по данным витрины "
+                "mrt_finance_daily и продаж stg_sales."
+            ),
+            "Рекламные расходы — по данным витрины mrt_ad_performance_daily.",
+            "Исторические остатки доступны только с начала записи снимков.",
+        ]
+    )
+
     return {
         "daily": daily,
         "stocks": stock_rows,
@@ -789,11 +826,7 @@ def _query_funnel_finance(
         "advertising": advertising,
         "external": external,
         "tax_rate": tax_rate,
-        "notes": [
-            "Выкупы и возвраты — по дате финансового события; отчёт СНГ учитывается без повторов.",
-            "Цена покупателя и расходы для прогноза — оценки по истории SKU за 90 дней.",
-            "Исторические остатки доступны только с начала записи снимков.",
-        ],
+        "notes": notes,
     }
 
 

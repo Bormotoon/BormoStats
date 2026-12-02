@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import calendar
-import contextlib
 import json
 import os
 from collections import defaultdict
@@ -12,6 +11,7 @@ from decimal import Decimal
 from pathlib import Path
 from typing import Any
 
+import structlog
 from app.services.daily_pnl_service import DailyPnlService, allocate
 from clickhouse_connect.driver import Client
 
@@ -24,6 +24,8 @@ from common.article_economics import (
 )
 from common.ozon_buyouts import parse_buyouts
 from common.pnl_tax import is_tax_applicable
+
+LOGGER = structlog.get_logger(__name__)
 
 _REF_IMG_PATH = Path(__file__).resolve().parents[3] / "common" / "economics_reference_images.json"
 REFERENCE_IMAGES: dict[str, str] = (
@@ -71,9 +73,11 @@ class ArticleEconomicsService:
         params["account_ids"] = account_ids
         params["marketplaces"] = marketplaces
 
+        warnings: list[str] = []
+
         # 1. Product cards keyed by composite (marketplace, account_id, product_id)
         catalogue: list[dict[str, Any]] = []
-        with contextlib.suppress(Exception):
+        try:
             catalogue = list(
                 self.ch.query(
                     "SELECT marketplace, account_id, product_id, offer_id, title, image_url"
@@ -82,6 +86,9 @@ class ArticleEconomicsService:
                     parameters=params,
                 ).named_results()
             )
+        except Exception:
+            LOGGER.exception("article_economics_catalogue_failed", organization_id=self.org)
+            warnings.append("Не удалось загрузить каталог товаров из ClickHouse.")
         cards: dict[tuple[str, str, str], dict[str, Any]] = {
             (r["marketplace"], r["account_id"], str(r["product_id"])): r for r in catalogue
         }
@@ -92,7 +99,7 @@ class ArticleEconomicsService:
 
         # 2. Costs: offer-level and product-level
         offer_costs: dict[tuple[str, str, str], Decimal] = {}
-        with contextlib.suppress(Exception):
+        try:
             for r in self.ch.query(
                 "SELECT marketplace, account_id, offer_id, cost_price_rub FROM v_offer_cost"
                 " WHERE (marketplace, account_id) IN {accounts:Array(Tuple(String, String))}",
@@ -100,9 +107,12 @@ class ArticleEconomicsService:
             ).result_rows:
                 if r[3] is not None:
                     offer_costs[(str(r[0]), str(r[1]), str(r[2]))] = number(r[3])
+        except Exception:
+            LOGGER.exception("article_economics_offer_costs_failed", organization_id=self.org)
+            warnings.append("Не удалось загрузить себестоимость по кабинетам из ClickHouse.")
 
         dim_offer_costs: dict[str, Decimal] = {}
-        with contextlib.suppress(Exception):
+        try:
             for r in self.ch.query(
                 "SELECT offer_id, cost_price_rub FROM dim_offer_cost FINAL"
                 " WHERE organization_id = {oid:String}",
@@ -110,17 +120,24 @@ class ArticleEconomicsService:
             ).result_rows:
                 if r[1] is not None:
                     dim_offer_costs[str(r[0])] = number(r[1])
+        except Exception:
+            LOGGER.exception("article_economics_dim_offer_costs_failed", organization_id=self.org)
+            warnings.append("Не удалось загрузить себестоимость артикулов из ClickHouse.")
 
         sku_costs: dict[tuple[str, str], Decimal] = {}
-        with contextlib.suppress(Exception):
-            for r in self.ch.query(
-                "SELECT marketplace, toString(product_id), cost_price_rub"
-                " FROM dim_product_cost FINAL"
-                " WHERE marketplace IN {marketplaces:Array(String)}",
-                parameters=params,
-            ).result_rows:
-                if r[2] is not None:
-                    sku_costs[(str(r[0]), str(r[1]))] = number(r[2])
+        if self.org == "default":
+            try:
+                for r in self.ch.query(
+                    "SELECT marketplace, toString(product_id), cost_price_rub"
+                    " FROM dim_product_cost FINAL"
+                    " WHERE marketplace IN {marketplaces:Array(String)}",
+                    parameters=params,
+                ).result_rows:
+                    if r[2] is not None:
+                        sku_costs[(str(r[0]), str(r[1]))] = number(r[2])
+            except Exception:
+                LOGGER.exception("article_economics_sku_costs_failed", organization_id=self.org)
+                warnings.append("Не удалось загрузить глобальную себестоимость из ClickHouse.")
 
         def resolve_cost(mp: str, acc: str, offer: str, sku: str) -> Decimal | None:
             if (mp, acc, offer) in offer_costs:
@@ -131,11 +148,13 @@ class ArticleEconomicsService:
                 return sku_costs[(mp, sku)]
             return None
 
-        # 3. Engines per marketplace
-        engines: dict[str, AccrualEconomics] = {mp: AccrualEconomics() for mp in marketplaces}
-        allocated_by_mp: dict[str, dict[str, Decimal]] = {}
-        linked_ads_by_mp: dict[str, Decimal] = defaultdict(lambda: ZERO)
-        matched_campaigns_by_mp: dict[str, int] = defaultdict(int)
+        # 3. Engines per (marketplace, account_id)
+        engines: dict[tuple[str, str], AccrualEconomics] = {
+            (mp, aid): AccrualEconomics() for mp, aid in accounts
+        }
+        allocated_by_key: dict[tuple[str, str], dict[str, Decimal]] = {}
+        linked_ads_by_key: dict[tuple[str, str], Decimal] = defaultdict(lambda: ZERO)
+        matched_campaigns_by_key: dict[tuple[str, str], int] = defaultdict(int)
         covered_cis: set[tuple[str, date]] = set()
         cis_missing_days: list[str] = []
         cis_complete = True
@@ -143,20 +162,26 @@ class ArticleEconomicsService:
         # Ozon branch
         ozon_accounts = [aid for mp, aid in accounts if mp == "ozon"]
         if ozon_accounts:
-            engine_ozon = engines["ozon"]
             ozon_params = {**params, "ozon_accounts": ozon_accounts}
-            ops_sql = """SELECT payload FROM raw_ozon_finance_ops FINAL
+            ops_sql = """SELECT account_id, payload FROM raw_ozon_finance_ops FINAL
               WHERE account_id IN {ozon_accounts:Array(String)} AND source='accrual_by_day'
               AND operation_ts >= toDateTime({start:Date}, 'Europe/Moscow')
               AND operation_ts < toDateTime(addDays({stop:Date},1), 'Europe/Moscow')"""
-            with contextlib.suppress(Exception):
+            try:
                 stream = self.ch.query_row_block_stream(
                     ops_sql, parameters=ozon_params, settings={"max_block_size": 1024}
                 )
                 with stream:
                     for block in stream:
-                        for (raw,) in block:
-                            engine_ozon.add(json.loads(raw, parse_float=Decimal))
+                        for acc_id, raw in block:
+                            engines[("ozon", str(acc_id))].add(json.loads(raw, parse_float=Decimal))
+            except Exception:
+                LOGGER.exception(
+                    "article_economics_ozon_ops_failed",
+                    organization_id=self.org,
+                    accounts=ozon_accounts,
+                )
+                warnings.append("Не удалось загрузить финансовые операции Ozon из ClickHouse.")
 
             # CIS Buyouts
             snapshots: list[tuple[Any, ...]] = []
@@ -166,17 +191,30 @@ class ArticleEconomicsService:
                 " WHERE account_id IN {ozon_accounts:Array(String)}"
                 " AND day >= {start:Date} AND day <= {stop:Date}"
             )
-            with contextlib.suppress(Exception):
+            try:
                 snapshots = list(self.ch.query(cis_sql, parameters=ozon_params).result_rows)
+            except Exception:
+                LOGGER.exception(
+                    "article_economics_ozon_cis_failed",
+                    organization_id=self.org,
+                    accounts=ozon_accounts,
+                )
+                warnings.append("Не удалось загрузить СНГ-выкупы Ozon из ClickHouse.")
             if not snapshots:
                 cis_fallback_sql = (
                     "SELECT account_id, day, payload FROM raw_ozon_cis_buyouts FINAL"
                     " WHERE account_id IN {ozon_accounts:Array(String)}"
                     " AND day >= {start:Date} AND day <= {stop:Date}"
                 )
-                with contextlib.suppress(Exception):
+                try:
                     snapshots = list(
                         self.ch.query(cis_fallback_sql, parameters=ozon_params).result_rows
+                    )
+                except Exception:
+                    LOGGER.exception(
+                        "article_economics_ozon_cis_fallback_failed",
+                        organization_id=self.org,
+                        accounts=ozon_accounts,
                     )
 
             for row in snapshots:
@@ -192,10 +230,11 @@ class ArticleEconomicsService:
                         amt_col,
                         raw,
                     ) = row[:9]
+                    acc_str = str(account)
                     day_val = (
                         date.fromisoformat(str(day)[:10]) if not isinstance(day, date) else day
                     )
-                    covered_cis.add((str(account), day_val))
+                    covered_cis.add((acc_str, day_val))
                     if (sku_col or offer_col or qty_col or amt_col) and not (
                         raw and isinstance(raw, str) and raw.strip().startswith("{")
                     ):
@@ -215,7 +254,7 @@ class ArticleEconomicsService:
                                 }
                             ]
                         }
-                        engine_ozon.add_buyouts(day_val, p_line)
+                        engines[("ozon", acc_str)].add_buyouts(day_val, p_line)
                         sku_cards_fallback.setdefault(
                             ("ozon", str(sku_col).strip()),
                             {"offer_id": str(offer_col or ""), "title": str(title_col or "")},
@@ -223,16 +262,17 @@ class ArticleEconomicsService:
                         continue
                 else:
                     account, day, raw = row[0], row[1], row[2]
+                    acc_str = str(account)
                     day_val = (
                         date.fromisoformat(str(day)[:10]) if not isinstance(day, date) else day
                     )
-                    covered_cis.add((str(account), day_val))
+                    covered_cis.add((acc_str, day_val))
 
                 payload = (
                     json.loads(raw, parse_float=Decimal) if isinstance(raw, str) else (raw or {})
                 )
                 if isinstance(payload, dict):
-                    engine_ozon.add_buyouts(day_val, payload)
+                    engines[("ozon", acc_str)].add_buyouts(day_val, payload)
                     for record in parse_buyouts(payload):
                         sku_str = str(record["sku"])
                         sku_cards_fallback.setdefault(
@@ -252,53 +292,73 @@ class ArticleEconomicsService:
                 }
             )
             cis_complete = not cis_missing_days
-            allocated_by_mp["ozon"] = engine_ozon.allocate()
 
-            sku_ads: list[tuple[Any, ...]] = []
+            sku_ads_by_acc: dict[str, list[tuple[Any, ...]]] = defaultdict(list)
             ad_sql = (
-                "SELECT day, campaign_id, toString(sku) AS sku, cost"
+                "SELECT account_id, day, campaign_id, toString(sku) AS sku, cost"
                 " FROM raw_ozon_sku_ad_reports FINAL"
                 " WHERE account_id IN {ozon_accounts:Array(String)}"
                 " AND day >= {start:Date} AND day <= {stop:Date}"
             )
-            with contextlib.suppress(Exception):
-                sku_ads = list(self.ch.query(ad_sql, parameters=ozon_params).result_rows)
-            linked_ads, matched_campaigns = engine_ozon.bind_ad_costs(sku_ads)
-            if linked_ads:
-                allocated_by_mp["ozon"]["marketing"] = (
-                    allocated_by_mp["ozon"].get("marketing", ZERO) - linked_ads
+            try:
+                for row in self.ch.query(ad_sql, parameters=ozon_params).result_rows:
+                    sku_ads_by_acc[str(row[0])].append(row[1:])
+            except Exception:
+                LOGGER.exception(
+                    "article_economics_ozon_ads_failed",
+                    organization_id=self.org,
+                    accounts=ozon_accounts,
                 )
-            linked_ads_by_mp["ozon"] = linked_ads
-            matched_campaigns_by_mp["ozon"] = matched_campaigns
+                warnings.append("Не удалось загрузить рекламные отчёты Ozon из ClickHouse.")
+
+            for aid in ozon_accounts:
+                eng = engines[("ozon", aid)]
+                allocated_by_key[("ozon", aid)] = eng.allocate()
+                linked_ads, matched_campaigns = eng.bind_ad_costs(sku_ads_by_acc.get(aid, []))
+                if linked_ads:
+                    allocated_by_key[("ozon", aid)]["marketing"] = (
+                        allocated_by_key[("ozon", aid)].get("marketing", ZERO) - linked_ads
+                    )
+                linked_ads_by_key[("ozon", aid)] = linked_ads
+                matched_campaigns_by_key[("ozon", aid)] = matched_campaigns
 
         # WB branch
         wb_accounts = [aid for mp, aid in accounts if mp == "wb"]
         if wb_accounts:
-            engine_wb = engines["wb"]
             wb_params = {**params, "wb_accounts": wb_accounts}
-            wb_report_days: set[date] = set()
+            wb_report_days: dict[str, set[date]] = defaultdict(set)
 
             wb_sql = (
-                "SELECT day, account_id, payload FROM raw_wb_finance_report FINAL"
+                "SELECT day, account_id, payload FROM raw_wb_sales_report FINAL"
                 " WHERE account_id IN {wb_accounts:Array(String)}"
                 " AND day BETWEEN {start:Date} AND {stop:Date}"
             )
-            with contextlib.suppress(Exception):
+            try:
                 for r in self.ch.query(wb_sql, parameters=wb_params).named_results():
                     day_val = r["day"]
                     if isinstance(day_val, str):
                         day_val = date.fromisoformat(day_val[:10])
-                    wb_report_days.add(day_val)
+                    aid_val = str(r["account_id"])
+                    wb_report_days[aid_val].add(day_val)
                     raw_p = r["payload"]
                     p = json.loads(raw_p, parse_float=Decimal) if isinstance(raw_p, str) else raw_p
                     if isinstance(p, dict):
-                        engine_wb.add_wb_realization_row(p)
+                        engines[("wb", aid_val)].add_wb_realization_row(p)
+            except Exception:
+                LOGGER.exception(
+                    "article_economics_wb_sales_report_failed",
+                    organization_id=self.org,
+                    accounts=wb_accounts,
+                )
+                warnings.append("Не удалось загрузить отчёт реализации WB из ClickHouse.")
 
             # Check missing days for fallback from stg_sales + mrt_price_current
             all_days = [
                 date_from + timedelta(days=i) for i in range((date_to - date_from).days + 1)
             ]
-            missing_wb_days = [d for d in all_days if d not in wb_report_days]
+            missing_wb_days = sorted(
+                {d for aid in wb_accounts for d in all_days if d not in wb_report_days[aid]}
+            )
             if missing_wb_days:
                 wb_sales_sql = """SELECT
                   s.day AS day,
@@ -318,18 +378,24 @@ class ArticleEconomicsService:
                   AND s.account_id IN {wb_accounts:Array(String)}
                   AND s.day IN {missing_days:Array(Date)}
                 GROUP BY s.day, s.account_id, s.product_id"""
-                with contextlib.suppress(Exception):
+                try:
                     for r in self.ch.query(
                         wb_sales_sql,
                         parameters={**wb_params, "missing_days": missing_wb_days},
                     ).named_results():
+                        aid_val = str(r["account_id"])
+                        day_val = r["day"]
+                        if isinstance(day_val, str):
+                            day_val = date.fromisoformat(day_val[:10])
+                        if day_val in wb_report_days[aid_val]:
+                            continue
                         q = Decimal(str(r["qty"]))
                         rev = Decimal(str(r["sales_rub"]))
                         comm_p = Decimal(str(r.get("commission_pct") or 0))
                         comm = rev * comm_p / Decimal(100)
                         acq = Decimal(str(r.get("acquiring_rub") or 0)) * abs(q)
                         logist = Decimal(str(r.get("logistics_rub") or 0)) * abs(q)
-                        engine_wb.add_standardized_sale(
+                        engines[("wb", aid_val)].add_standardized_sale(
                             sku=str(r["product_id"]),
                             qty=q,
                             revenue=rev,
@@ -338,61 +404,96 @@ class ArticleEconomicsService:
                             acquiring=acq,
                             logistics=logist,
                         )
+                except Exception:
+                    LOGGER.exception(
+                        "article_economics_wb_fallback_failed",
+                        organization_id=self.org,
+                        accounts=wb_accounts,
+                    )
+                    warnings.append("Не удалось загрузить продажи WB (fallback) из ClickHouse.")
 
-            # Reconcile with mrt_finance_daily.net_accrued
+            # Reconcile with mrt_finance_daily.net_accrued per account
+            reconciled_wb: set[str] = set()
             wb_fin_sql = (
-                "SELECT sum(net_accrued) AS total_net_accrued "
+                "SELECT account_id, sum(net_accrued) AS total_net_accrued "
                 "FROM mrt_finance_daily FINAL "
                 "WHERE marketplace = 'wb' AND account_id IN {wb_accounts:Array(String)} "
-                "AND day BETWEEN {start:Date} AND {stop:Date}"
+                "AND day BETWEEN {start:Date} AND {stop:Date} "
+                "GROUP BY account_id"
             )
-            with contextlib.suppress(Exception):
-                fin_res = list(self.ch.query(wb_fin_sql, parameters=wb_params).named_results())
-                if fin_res and fin_res[0].get("total_net_accrued") is not None:
-                    target_net = Decimal(str(fin_res[0]["total_net_accrued"]))
-                    delta = target_net - engine_wb.raw_total
+            try:
+                for fin_row in self.ch.query(wb_fin_sql, parameters=wb_params).named_results():
+                    if fin_row.get("total_net_accrued") is None:
+                        continue
+                    aid_val = str(fin_row.get("account_id") or wb_accounts[0])
+                    eng = engines[("wb", aid_val)]
+                    target_net = Decimal(str(fin_row["total_net_accrued"]))
+                    delta = target_net - eng.raw_total
                     if abs(delta) > ZERO:
-                        engine_wb.rows["unallocated"]["other_accruals"] -= delta
-                        engine_wb.raw_total += delta
+                        eng.rows["unallocated"]["other_accruals"] -= delta
+                        eng.raw_total += delta
+                    reconciled_wb.add(aid_val)
+            except Exception:
+                LOGGER.exception(
+                    "article_economics_wb_finance_reconcile_failed",
+                    organization_id=self.org,
+                    accounts=wb_accounts,
+                )
+                warnings.append("Не удалось сверить начисления WB с mrt_finance_daily.")
 
-            allocated_by_mp["wb"] = engine_wb.allocate()
+            for aid in wb_accounts:
+                allocated_by_key[("wb", aid)] = engines[("wb", aid)].allocate()
 
-            # WB Ads linking
-            wb_ads_linked = ZERO
-            with contextlib.suppress(Exception):
+            # WB Ads linking (avoid double-counting when net_accrued already includes ad charges)
+            wb_ads_linked_by_acc: dict[str, Decimal] = defaultdict(lambda: ZERO)
+            try:
                 wb_perf_sql = (
-                    "SELECT toString(product_id) AS sku, sum(cost) AS cost "
+                    "SELECT account_id, toString(product_id) AS sku, sum(cost) AS cost "
                     "FROM mrt_ad_performance_daily FINAL "
                     "WHERE marketplace = 'wb' AND account_id IN {wb_accounts:Array(String)} "
                     "AND day BETWEEN {start:Date} AND {stop:Date} "
-                    "GROUP BY product_id"
+                    "GROUP BY account_id, product_id"
                 )
                 for r in self.ch.query(wb_perf_sql, parameters=wb_params).named_results():
+                    aid_val = str(r.get("account_id") or wb_accounts[0])
                     amt = number(r["cost"])
                     if amt:
-                        engine_wb.rows[str(r["sku"])]["marketing"] += amt
-                        wb_ads_linked += amt
+                        engines[("wb", aid_val)].rows[str(r["sku"])]["marketing"] += amt
+                        wb_ads_linked_by_acc[aid_val] += amt
 
                 wb_total_ads_sql = (
-                    "SELECT sum(cost) AS total_cost FROM mrt_ads_daily FINAL "
+                    "SELECT account_id, sum(cost) AS total_cost FROM mrt_ads_daily FINAL "
                     "WHERE marketplace = 'wb' AND account_id IN {wb_accounts:Array(String)} "
-                    "AND day BETWEEN {start:Date} AND {stop:Date}"
+                    "AND day BETWEEN {start:Date} AND {stop:Date} "
+                    "GROUP BY account_id"
                 )
-                tot_ads_res = list(
-                    self.ch.query(wb_total_ads_sql, parameters=wb_params).named_results()
+                for r in self.ch.query(wb_total_ads_sql, parameters=wb_params).named_results():
+                    if r.get("total_cost") is None:
+                        continue
+                    aid_val = str(r.get("account_id") or wb_accounts[0])
+                    tot_ads = number(r["total_cost"])
+                    linked = wb_ads_linked_by_acc[aid_val]
+                    if aid_val in reconciled_wb:
+                        if linked:
+                            engines[("wb", aid_val)].rows["unallocated"]["marketing"] -= linked
+                    else:
+                        unalloc_ads = max(ZERO, tot_ads - linked)
+                        if unalloc_ads:
+                            engines[("wb", aid_val)].rows["unallocated"]["marketing"] += unalloc_ads
+            except Exception:
+                LOGGER.exception(
+                    "article_economics_wb_ads_failed",
+                    organization_id=self.org,
+                    accounts=wb_accounts,
                 )
-                if tot_ads_res and tot_ads_res[0].get("total_cost") is not None:
-                    tot_ads = number(tot_ads_res[0]["total_cost"])
-                    unalloc_ads = max(ZERO, tot_ads - wb_ads_linked)
-                    if unalloc_ads:
-                        engine_wb.rows["unallocated"]["marketing"] += unalloc_ads
+                warnings.append("Не удалось загрузить расходы на рекламу WB из ClickHouse.")
 
-            linked_ads_by_mp["wb"] = wb_ads_linked
+            for aid in wb_accounts:
+                linked_ads_by_key[("wb", aid)] = wb_ads_linked_by_acc[aid]
 
         # YM branch
         ym_accounts = [aid for mp, aid in accounts if mp == "ym"]
         if ym_accounts:
-            engine_ym = engines["ym"]
             ym_params = {**params, "ym_accounts": ym_accounts}
 
             ym_sales_sql = """SELECT
@@ -413,15 +514,16 @@ class ArticleEconomicsService:
               AND s.account_id IN {ym_accounts:Array(String)}
               AND s.day BETWEEN {start:Date} AND {stop:Date}
             GROUP BY s.day, s.account_id, s.product_id"""
-            with contextlib.suppress(Exception):
+            try:
                 for r in self.ch.query(ym_sales_sql, parameters=ym_params).named_results():
+                    aid_val = str(r["account_id"])
                     q = Decimal(str(r["qty"]))
                     rev = Decimal(str(r["sales_rub"]))
                     comm_p = Decimal(str(r.get("commission_pct") or 0))
                     comm = rev * comm_p / Decimal(100)
                     acq = Decimal(str(r.get("acquiring_rub") or 0)) * abs(q)
                     logist = Decimal(str(r.get("logistics_rub") or 0)) * abs(q)
-                    engine_ym.add_standardized_sale(
+                    engines[("ym", aid_val)].add_standardized_sale(
                         sku=str(r["product_id"]),
                         qty=q,
                         revenue=rev,
@@ -430,74 +532,110 @@ class ArticleEconomicsService:
                         acquiring=acq,
                         logistics=logist,
                     )
+            except Exception:
+                LOGGER.exception(
+                    "article_economics_ym_sales_failed",
+                    organization_id=self.org,
+                    accounts=ym_accounts,
+                )
+                warnings.append("Не удалось загрузить продажи Яндекс Маркета из ClickHouse.")
 
-            # Reconcile with mrt_finance_daily.net_accrued
+            # Reconcile with mrt_finance_daily.net_accrued per account
+            reconciled_ym: set[str] = set()
             ym_fin_sql = (
-                "SELECT sum(net_accrued) AS total_net_accrued "
+                "SELECT account_id, sum(net_accrued) AS total_net_accrued "
                 "FROM mrt_finance_daily FINAL "
                 "WHERE marketplace = 'ym' AND account_id IN {ym_accounts:Array(String)} "
-                "AND day BETWEEN {start:Date} AND {stop:Date}"
+                "AND day BETWEEN {start:Date} AND {stop:Date} "
+                "GROUP BY account_id"
             )
-            with contextlib.suppress(Exception):
-                fin_res = list(self.ch.query(ym_fin_sql, parameters=ym_params).named_results())
-                if fin_res and fin_res[0].get("total_net_accrued") is not None:
-                    target_net = Decimal(str(fin_res[0]["total_net_accrued"]))
-                    delta = target_net - engine_ym.raw_total
+            try:
+                for fin_row in self.ch.query(ym_fin_sql, parameters=ym_params).named_results():
+                    if fin_row.get("total_net_accrued") is None:
+                        continue
+                    aid_val = str(fin_row.get("account_id") or ym_accounts[0])
+                    eng = engines[("ym", aid_val)]
+                    target_net = Decimal(str(fin_row["total_net_accrued"]))
+                    delta = target_net - eng.raw_total
                     if abs(delta) > ZERO:
-                        engine_ym.rows["unallocated"]["other_accruals"] -= delta
-                        engine_ym.raw_total += delta
+                        eng.rows["unallocated"]["other_accruals"] -= delta
+                        eng.raw_total += delta
+                    reconciled_ym.add(aid_val)
+            except Exception:
+                LOGGER.exception(
+                    "article_economics_ym_finance_reconcile_failed",
+                    organization_id=self.org,
+                    accounts=ym_accounts,
+                )
+                warnings.append("Не удалось сверить начисления Яндекс Маркета с mrt_finance_daily.")
 
-            allocated_by_mp["ym"] = engine_ym.allocate()
+            for aid in ym_accounts:
+                allocated_by_key[("ym", aid)] = engines[("ym", aid)].allocate()
 
-            # YM Ads linking
-            ym_ads_linked = ZERO
-            with contextlib.suppress(Exception):
+            # YM Ads linking (avoid double-counting when net_accrued already includes ad charges)
+            ym_ads_linked_by_acc: dict[str, Decimal] = defaultdict(lambda: ZERO)
+            try:
                 ym_perf_sql = (
-                    "SELECT toString(product_id) AS sku, sum(cost) AS cost "
+                    "SELECT account_id, toString(product_id) AS sku, sum(cost) AS cost "
                     "FROM mrt_ad_performance_daily FINAL "
                     "WHERE marketplace = 'ym' AND account_id IN {ym_accounts:Array(String)} "
                     "AND day BETWEEN {start:Date} AND {stop:Date} "
-                    "GROUP BY product_id"
+                    "GROUP BY account_id, product_id"
                 )
                 for r in self.ch.query(ym_perf_sql, parameters=ym_params).named_results():
+                    aid_val = str(r.get("account_id") or ym_accounts[0])
                     amt = number(r["cost"])
                     if amt:
-                        engine_ym.rows[str(r["sku"])]["marketing"] += amt
-                        ym_ads_linked += amt
+                        engines[("ym", aid_val)].rows[str(r["sku"])]["marketing"] += amt
+                        ym_ads_linked_by_acc[aid_val] += amt
 
                 ym_total_ads_sql = (
-                    "SELECT sum(cost) AS total_cost FROM mrt_ads_daily FINAL "
+                    "SELECT account_id, sum(cost) AS total_cost FROM mrt_ads_daily FINAL "
                     "WHERE marketplace = 'ym' AND account_id IN {ym_accounts:Array(String)} "
-                    "AND day BETWEEN {start:Date} AND {stop:Date}"
+                    "AND day BETWEEN {start:Date} AND {stop:Date} "
+                    "GROUP BY account_id"
                 )
-                tot_ads_res = list(
-                    self.ch.query(ym_total_ads_sql, parameters=ym_params).named_results()
+                for r in self.ch.query(ym_total_ads_sql, parameters=ym_params).named_results():
+                    if r.get("total_cost") is None:
+                        continue
+                    aid_val = str(r.get("account_id") or ym_accounts[0])
+                    tot_ads = number(r["total_cost"])
+                    linked = ym_ads_linked_by_acc[aid_val]
+                    if aid_val in reconciled_ym:
+                        if linked:
+                            engines[("ym", aid_val)].rows["unallocated"]["marketing"] -= linked
+                    else:
+                        unalloc_ads = max(ZERO, tot_ads - linked)
+                        if unalloc_ads:
+                            engines[("ym", aid_val)].rows["unallocated"]["marketing"] += unalloc_ads
+            except Exception:
+                LOGGER.exception(
+                    "article_economics_ym_ads_failed",
+                    organization_id=self.org,
+                    accounts=ym_accounts,
                 )
-                if tot_ads_res and tot_ads_res[0].get("total_cost") is not None:
-                    tot_ads = number(tot_ads_res[0]["total_cost"])
-                    unalloc_ads = max(ZERO, tot_ads - ym_ads_linked)
-                    if unalloc_ads:
-                        engine_ym.rows["unallocated"]["marketing"] += unalloc_ads
+                warnings.append("Не удалось загрузить расходы на рекламу ЯМ из ClickHouse.")
 
-            linked_ads_by_mp["ym"] = ym_ads_linked
+            for aid in ym_accounts:
+                linked_ads_by_key[("ym", aid)] = ym_ads_linked_by_acc[aid]
 
         # 6. Taxes: scoped per marketplace/account
         rate = number(os.getenv("PNL_TAX_RATE_PCT", "8"))
-        taxes: dict[tuple[str, str], Decimal] = {}
+        taxes: dict[tuple[str, str, str], Decimal] = {}
         tax_estimate = False
         any_tax_enabled = False
 
         for mp, aid in accounts:
             if is_tax_applicable(self.org, mp, aid):
                 any_tax_enabled = True
-                with contextlib.suppress(Exception):
+                try:
                     daily_res = DailyPnlService(self.ch, self.org).build(
                         date_from, date_to, mp, aid
                     )
                     target_tax = sum((number(r["tax"]) for r in daily_res["items"]), ZERO)
                     if any(r.get("tax_status") == "estimated" for r in daily_res["items"]):
                         tax_estimate = True
-                    mp_engine = engines[mp]
+                    mp_engine = engines[(mp, aid)]
                     sku_weights = {
                         sku: row["buyer_revenue"]
                         for sku, row in mp_engine.rows.items()
@@ -505,13 +643,21 @@ class ArticleEconomicsService:
                     }
                     skus = list(sku_weights)
                     if not skus and target_tax > ZERO:
-                        taxes[(mp, "unallocated")] = (
-                            taxes.get((mp, "unallocated"), ZERO) + target_tax
+                        taxes[(mp, aid, "unallocated")] = (
+                            taxes.get((mp, aid, "unallocated"), ZERO) + target_tax
                         )
                     elif skus:
                         allocated_taxes = allocate(target_tax, [sku_weights[s] for s in skus])
                         for s, t in zip(skus, allocated_taxes, strict=True):
-                            taxes[(mp, s)] = taxes.get((mp, s), ZERO) + t
+                            taxes[(mp, aid, s)] = taxes.get((mp, aid, s), ZERO) + t
+                except Exception:
+                    LOGGER.exception(
+                        "article_economics_tax_failed",
+                        organization_id=self.org,
+                        marketplace=mp,
+                        account_id=aid,
+                    )
+                    warnings.append(f"Не удалось рассчитать налог для {mp.upper()} ({aid}).")
 
         # 7. Additional external expenses
         external = ZERO
@@ -521,7 +667,7 @@ class ArticleEconomicsService:
             " WHERE organization_id={oid:String}"
             " AND month >= toStartOfMonth({start:Date}) AND month <= toStartOfMonth({stop:Date})"
         )
-        with contextlib.suppress(Exception):
+        try:
             for month, expense_date, amount in self.ch.query(
                 expense_sql, parameters=params
             ).result_rows:
@@ -541,6 +687,7 @@ class ArticleEconomicsService:
                 if date_from <= m_date and date_to >= last:
                     external += number(amount)
                 elif number(amount):
+                    external_unknown = True
                     count = calendar.monthrange(m_date.year, m_date.month)[1]
                     portions = allocate(number(amount), [Decimal(1)] * count)
                     external += sum(
@@ -551,6 +698,10 @@ class ArticleEconomicsService:
                         ),
                         ZERO,
                     )
+        except Exception:
+            LOGGER.exception("article_economics_external_failed", organization_id=self.org)
+            external_unknown = True
+            warnings.append("Не удалось загрузить внешние расходы из ClickHouse.")
 
         # 8. Assemble result rows
         items: list[dict[str, Any]] = []
@@ -561,10 +712,19 @@ class ArticleEconomicsService:
             else f"{date_from:%d.%m.%Y} - {date_to:%d.%m.%Y}"
         )
 
-        for mp in marketplaces:
-            mp_accounts = [aid for m, aid in accounts if m == mp]
-            primary_acc = mp_accounts[0] if len(mp_accounts) == 1 else (account_id or "default")
-            mp_engine = engines[mp]
+        ext_parts = (
+            allocate(external, [Decimal(1)] * len(accounts))
+            if external != ZERO and accounts
+            else [ZERO] * len(accounts)
+        )
+        mp_account_counts: dict[str, int] = defaultdict(int)
+        for m, _ in accounts:
+            mp_account_counts[m] += 1
+
+        for (mp, aid), ext_part in zip(accounts, ext_parts, strict=True):
+            mp_engine = engines[(mp, aid)]
+            if ext_part != ZERO and "unallocated" not in mp_engine.rows:
+                _ = mp_engine.rows["unallocated"]
 
             for sku, source in mp_engine.rows.items():
                 r = {
@@ -588,31 +748,28 @@ class ArticleEconomicsService:
                 }
                 r["cis_qty"] = r["sales_cis"]
                 card = (
-                    cards.get((mp, primary_acc, sku))
+                    cards.get((mp, aid, sku))
                     or sku_cards_fallback.get((mp, sku))
                     or all_cards_fallback.get(sku, {})
                 )
                 if sku == "unallocated":
-                    offer = (
-                        "Расходы без привязки"
-                        if len(marketplaces) == 1
-                        else f"Расходы без привязки ({mp.upper()})"
-                    )
+                    if len(accounts) == 1:
+                        offer = "Расходы без привязки"
+                    elif mp_account_counts[mp] == 1:
+                        offer = f"Расходы без привязки ({mp.upper()})"
+                    else:
+                        offer = f"Расходы без привязки ({mp.upper()} / {aid})"
                 else:
                     offer = card.get("offer_id") or f"SKU {sku}"
 
-                cost = resolve_cost(mp, primary_acc, offer, sku)
+                cost = resolve_cost(mp, aid, offer, sku)
                 units = r["sales_qty"] + r["returns_qty"] + r["cis_qty"]
                 r["cogs"] = cost * units if cost is not None else (ZERO if not units else None)
                 if r["cogs"] is None:
                     missing.append(offer)
 
-                if sku == "unallocated":
-                    r["external"] = external / Decimal(len(marketplaces)) if marketplaces else ZERO
-                else:
-                    r["external"] = ZERO
-
-                r["tax"] = taxes.get((mp, sku), ZERO) if any_tax_enabled else ZERO
+                r["external"] = ext_part if sku == "unallocated" else ZERO
+                r["tax"] = taxes.get((mp, aid, sku), ZERO) if any_tax_enabled else ZERO
                 r["tax_main"] = r["tax"]
                 r = metric_row(r)
                 r.update(
@@ -622,7 +779,7 @@ class ArticleEconomicsService:
                     image_url=card.get("image_url") or REFERENCE_IMAGES.get(offer),
                     period=period,
                     marketplace=mp,
-                    account_id=primary_acc,
+                    account_id=aid,
                 )
                 if mp == "ozon" and not cis_complete:
                     for key in ("revenue_cis", "buyer_cis", "commission_cis", "sales_cis"):
@@ -708,9 +865,9 @@ class ArticleEconomicsService:
 
         total_operations = sum(e.operations for e in engines.values())
         total_raw_net = sum(e.raw_total for e in engines.values())
-        total_linked_ads = sum(linked_ads_by_mp.values())
+        total_linked_ads = sum(linked_ads_by_key.values())
         combined_unattributed: dict[str, float] = {}
-        for alloc in allocated_by_mp.values():
+        for alloc in allocated_by_key.values():
             for k, v in alloc.items():
                 combined_unattributed[k] = combined_unattributed.get(k, 0.0) + float(v)
 
@@ -725,21 +882,21 @@ class ArticleEconomicsService:
             "missing_costs": missing,
             "operations": total_operations,
             "source_net_accrued": float(total_raw_net),
-            "source_finance_accruals": (
-                float(engines["ozon"].raw_total) if "ozon" in engines else 0.0
+            "source_finance_accruals": float(
+                sum((e.raw_total for (m, _), e in engines.items() if m == "ozon"), ZERO)
             ),
-            "cis_buyout_receipts": (
-                float(engines["ozon"].buyout_receipts) if "ozon" in engines else 0.0
+            "cis_buyout_receipts": float(
+                sum((e.buyout_receipts for (m, _), e in engines.items() if m == "ozon"), ZERO)
             ),
             "cis_coverage_complete": cis_complete,
             "cis_missing_days": cis_missing_days,
             "cis_days_loaded": len(covered_cis),
-            "cis_overlap_prevented": (
-                engines["ozon"].buyout_overlap_count if "ozon" in engines else 0
+            "cis_overlap_prevented": sum(
+                e.buyout_overlap_count for (m, _), e in engines.items() if m == "ozon"
             ),
             "unattributed_costs": combined_unattributed,
             "ads_sku_linked": float(total_linked_ads),
-            "ads_campaign_days_linked": sum(matched_campaigns_by_mp.values()),
+            "ads_campaign_days_linked": sum(matched_campaigns_by_key.values()),
             "external_period_incomplete": external_unknown,
             "notes": [
                 "Расходы без подтверждённого SKU сохранены в строке «Расходы без привязки». "
@@ -762,5 +919,6 @@ class ArticleEconomicsService:
                 "Налог за полный закрытый месяц — по реализации; за отдельные дни "
                 "используется календарное распределение месячного налога, как в P&L; "
                 "открытые месяцы предварительные.",
+                *dict.fromkeys(warnings),
             ],
         }

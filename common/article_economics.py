@@ -345,26 +345,50 @@ class AccrualEconomics:
         return linked, len(matched)
 
     def add_wb_realization_row(self, payload: dict[str, Any]) -> None:
-        """Process one line from raw_wb_finance_report (reportDetailByPeriod) in O(1)."""
+        """Process one line from raw_wb_sales_report (camelCase or snake_case) in O(1)."""
         self.operations += 1
-        nm_id = str(payload.get("nm_id") or payload.get("nmId") or "").strip()
-        sku = nm_id if (nm_id and nm_id != "0") else "unallocated"
-        doc_type = str(payload.get("doc_type_name") or "").strip().lower()
-        oper_name = str(payload.get("supplier_oper_name") or "").strip().lower()
 
-        qty = number(payload.get("quantity") or 0)
-        seller_amount = number(payload.get("retail_price_withdisc_rub") or 0) * (qty or Decimal(1))
-        buyer_amount = number(payload.get("retail_amount") or 0)
-        for_pay = number(payload.get("ppvz_for_pay") or 0)
-        delivery = abs(
-            number(payload.get("delivery_rub") or payload.get("rebill_logistic_cost") or 0)
+        def _pick(*keys: str, default: Any = 0) -> Any:
+            for key in keys:
+                val = payload.get(key)
+                if val is not None:
+                    return val
+            return default
+
+        nm_id = str(_pick("nm_id", "nmId", default="")).strip()
+        sku = nm_id if (nm_id and nm_id != "0") else "unallocated"
+        doc_type = (
+            str(_pick("doc_type_name", "docTypeName", "doc_type", default="")).strip().lower()
         )
-        storage = abs(number(payload.get("storage_fee") or 0))
-        penalty = abs(number(payload.get("penalty") or 0))
-        deduction = abs(number(payload.get("deduction") or 0))
-        acceptance = abs(number(payload.get("acceptance") or 0))
-        additional = number(payload.get("additional_payment") or 0)
-        acquiring = abs(number(payload.get("acquiring_fee") or 0))
+        oper_name = (
+            str(_pick("supplier_oper_name", "sellerOperName", "oper_name", default=""))
+            .strip()
+            .lower()
+        )
+
+        qty = number(_pick("quantity", default=0))
+        seller_amount = number(
+            _pick("retail_price_withdisc_rub", "retailPriceWithDisc", default=0)
+        ) * (qty or Decimal(1))
+        buyer_amount = number(_pick("retail_amount", "retailAmount", default=0))
+        for_pay = number(_pick("ppvz_for_pay", "forPay", default=0))
+        delivery = abs(
+            number(
+                _pick(
+                    "delivery_rub",
+                    "rebill_logistic_cost",
+                    "deliveryService",
+                    "rebillLogisticCost",
+                    default=0,
+                )
+            )
+        )
+        storage = abs(number(_pick("storage_fee", "paidStorage", default=0)))
+        penalty = abs(number(_pick("penalty", default=0)))
+        deduction = abs(number(_pick("deduction", default=0)))
+        acceptance = abs(number(_pick("acceptance", "paidAcceptance", default=0)))
+        additional = number(_pick("additional_payment", "additionalPayment", default=0))
+        acquiring = abs(number(_pick("acquiring_fee", "acquiringFee", default=0)))
 
         is_return = "возврат" in doc_type or "возврат" in oper_name
         is_sale = ("продаж" in doc_type or "продаж" in oper_name) and not is_return

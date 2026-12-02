@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import calendar
-import contextlib
 import json
 import os
 from collections import defaultdict
@@ -11,10 +10,13 @@ from datetime import date, timedelta
 from decimal import ROUND_HALF_UP, Decimal
 from typing import Any
 
+import structlog
 from app.services.pnl_service import PnlService
 
 from common.article_economics import AccrualEconomics
 from common.pnl_tax import is_tax_applicable, tax_amount
+
+LOGGER = structlog.get_logger(__name__)
 
 CENT = Decimal("0.01")
 
@@ -89,6 +91,7 @@ class DailyPnlService:
             target["ads"] += Decimal(str(r.get("ads") or 0))
             target["net_accrued"] += Decimal(str(r.get("financing") or 0))
 
+        warnings: list[str] = []
         wb_ym_accounts = [(mp, aid) for mp, aid in accounts if mp in ("wb", "ym")]
         if wb_ym_accounts:
             ads_sql = (
@@ -99,7 +102,7 @@ class DailyPnlService:
                 "AND (marketplace, account_id) IN {wb_ym_accounts:Array(Tuple(String, String))} "
                 "GROUP BY day, marketplace, account_id"
             )
-            with contextlib.suppress(Exception):
+            try:
                 for r in self.ch.query(
                     ads_sql,
                     parameters={
@@ -110,15 +113,23 @@ class DailyPnlService:
                 ).named_results():
                     target = rows[(str(r["day"]), r["marketplace"], r["account_id"])]
                     target["ads"] += Decimal(str(r["ads_cost"]))
+            except Exception:
+                LOGGER.exception(
+                    "daily_pnl_ads_query_failed",
+                    organization_id=self.org,
+                    accounts=wb_ym_accounts,
+                )
+                warnings.append("Не удалось загрузить расходы на рекламу WB/ЯМ из ClickHouse.")
 
         # Same COGS fallback as monthly P&L; never silently hide missing costs.
         sql = """SELECT s.day AS day,s.marketplace AS marketplace,s.account_id AS account_id,
             sum(s.qty) AS qty,
             sum(s.qty * if(ifNull(oc.cost_price_rub,0)>0,
                            oc.cost_price_rub,
-                           ifNull(c.cost_price_rub,0))) AS cogs,
+                           if({oid:String}='default', ifNull(c.cost_price_rub,0), 0))) AS cogs,
             countIf(s.qty!=0 AND ifNull(oc.cost_price_rub,0)<=0
-                    AND ifNull(c.cost_price_rub,0)<=0) AS missing_costs
+                    AND if({oid:String}='default',
+                           ifNull(c.cost_price_rub,0), 0)<=0) AS missing_costs
             FROM stg_sales AS s FINAL
             LEFT JOIN dim_product_cost AS c FINAL
               ON s.marketplace=c.marketplace AND s.product_id=toString(c.product_id)
@@ -163,17 +174,30 @@ class DailyPnlService:
                 " WHERE account_id={account:String}"
                 " AND day BETWEEN {start:Date} AND {stop:Date} ORDER BY day"
             )
-            with contextlib.suppress(Exception):
+            try:
                 buyout_records = list(self.ch.query(cis_sql, parameters=p).named_results())
+            except Exception:
+                LOGGER.exception(
+                    "daily_pnl_cis_query_failed",
+                    organization_id=self.org,
+                    account_id=aid,
+                )
+                warnings.append("Не удалось загрузить данные СНГ-выкупов Ozon из ClickHouse.")
             if not buyout_records:
                 cis_fallback_sql = (
                     "SELECT day, payload FROM raw_ozon_cis_buyouts FINAL"
                     " WHERE account_id={account:String}"
                     " AND day BETWEEN {start:Date} AND {stop:Date} ORDER BY day"
                 )
-                with contextlib.suppress(Exception):
+                try:
                     buyout_records = list(
                         self.ch.query(cis_fallback_sql, parameters=p).named_results()
+                    )
+                except Exception:
+                    LOGGER.exception(
+                        "daily_pnl_cis_fallback_query_failed",
+                        organization_id=self.org,
+                        account_id=aid,
                     )
 
             domestic = {
@@ -234,18 +258,26 @@ class DailyPnlService:
         if wb_accounts:
             wb_report_sql = (
                 "SELECT day, account_id, sum(multiIf("
-                "lowerUTF8(JSONExtractString(payload, 'doc_type_name')) LIKE 'продаж%', "
-                "toDecimal64OrZero(toString(JSONExtractRaw(payload, 'retail_amount')), 2), "
-                "lowerUTF8(JSONExtractString(payload, 'doc_type_name')) LIKE 'возврат%', "
-                "-abs(toDecimal64OrZero(toString(JSONExtractRaw(payload, 'retail_amount')), 2)), "
+                "lowerUTF8(if(doc_type != '', doc_type, "
+                "if(JSONHas(payload, 'docTypeName'), JSONExtractString(payload, 'docTypeName'), "
+                "JSONExtractString(payload, 'doc_type_name')))) LIKE 'продаж%', "
+                "if(JSONHas(payload, 'retailAmount'), "
+                "toDecimal64OrZero(toString(JSONExtractRaw(payload, 'retailAmount')), 2), "
+                "toDecimal64OrZero(toString(JSONExtractRaw(payload, 'retail_amount')), 2)), "
+                "lowerUTF8(if(doc_type != '', doc_type, "
+                "if(JSONHas(payload, 'docTypeName'), JSONExtractString(payload, 'docTypeName'), "
+                "JSONExtractString(payload, 'doc_type_name')))) LIKE 'возврат%', "
+                "-abs(if(JSONHas(payload, 'retailAmount'), "
+                "toDecimal64OrZero(toString(JSONExtractRaw(payload, 'retailAmount')), 2), "
+                "toDecimal64OrZero(toString(JSONExtractRaw(payload, 'retail_amount')), 2))), "
                 "toDecimal64(0, 2)"
                 ")) AS retail_base "
-                "FROM raw_wb_finance_report FINAL "
+                "FROM raw_wb_sales_report FINAL "
                 "WHERE account_id IN {wb_aids:Array(String)} "
                 "AND day BETWEEN {start:Date} AND {stop:Date} "
                 "GROUP BY day, account_id"
             )
-            with contextlib.suppress(Exception):
+            try:
                 for r in self.ch.query(
                     wb_report_sql,
                     parameters={"wb_aids": wb_accounts, "start": first, "stop": last},
@@ -253,6 +285,13 @@ class DailyPnlService:
                     rows[(str(r["day"]), "wb", r["account_id"])]["buyer"] = Decimal(
                         str(r["retail_base"])
                     )
+            except Exception:
+                LOGGER.exception(
+                    "daily_pnl_wb_sales_report_query_failed",
+                    organization_id=self.org,
+                    wb_accounts=wb_accounts,
+                )
+                warnings.append("Не удалось загрузить отчёт реализации WB из ClickHouse.")
 
         monthly = {
             (r.month[:7], r.marketplace, r.account_id): r
@@ -316,7 +355,8 @@ class DailyPnlService:
         stock_sql = """SELECT s.day AS day, sum(s.stock_end) AS stock,
             sum(s.stock_end * if(ifNull(oc.cost_price_rub,0)>0,
                                  oc.cost_price_rub,
-                                 ifNull(c.cost_price_rub,0))) AS stock_cost
+                                 if({oid:String}='default',
+                                    ifNull(c.cost_price_rub,0), 0))) AS stock_cost
             FROM mrt_stock_daily AS s FINAL
             LEFT JOIN dim_product_cost AS c FINAL
               ON s.marketplace=c.marketplace AND s.product_id=toString(c.product_id)
@@ -394,5 +434,6 @@ class DailyPnlService:
                     "месячный налог распределяется по дневной базе. "
                     "Остатки — последний снимок на выбранную дату."
                 ),
+                *dict.fromkeys(warnings),
             ],
         )
