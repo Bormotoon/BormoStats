@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import structlog
 from app.api.errors import API_ERROR_RESPONSES
 from app.core.auth import invalidate_auth_cache, require_platform_admin
 from app.core.deps import ChClientDependency, QueryCacheDependency, SettingsDependency
@@ -17,6 +18,9 @@ from app.models.organization import (
 from app.services.organization_service import OrganizationService
 from fastapi import APIRouter, Depends, HTTPException, status
 from redis import Redis
+from redis.exceptions import LockError
+
+LOGGER = structlog.get_logger(__name__)
 
 router = APIRouter(
     prefix="/organizations",
@@ -165,7 +169,11 @@ def create_shop_account(
     with Redis.from_url(
         settings.authenticated_redis_url, socket_timeout=5, socket_connect_timeout=5
     ) as redis:
-        lock = redis.lock(f"bormostats:marketplace-connection:{body.marketplace}", blocking=False)
+        lock = redis.lock(
+            f"bormostats:marketplace-connection:{body.marketplace}",
+            timeout=30,
+            blocking=False,
+        )
         if not lock.acquire(blocking=False):
             raise HTTPException(status_code=409, detail="connection update in progress")
         try:
@@ -178,7 +186,14 @@ def create_shop_account(
                 raise HTTPException(status_code=409, detail="managed account cannot be reassigned")
             account = _svc(ch).create_shop_account(body, organization_id=org_id)
         finally:
-            lock.release()
+            try:
+                lock.release()
+            except LockError:
+                LOGGER.warning(
+                    "marketplace_connection_lock_release_failed",
+                    marketplace=body.marketplace,
+                    exc_info=True,
+                )
     _invalidate_analytics(cache)
     return account
 

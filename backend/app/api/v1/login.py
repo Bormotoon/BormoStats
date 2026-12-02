@@ -81,12 +81,10 @@ def setup_status(ch: ChClientDependency) -> dict[str, bool]:
 
 @contextmanager
 def _password_mutation(settings: Settings) -> Iterator[None]:
-    # An abandoned lock intentionally requires operator inspection; do not expire
-    # it during an uncertain ClickHouse write and admit a second password writer.
     with Redis.from_url(
         settings.authenticated_redis_url, socket_timeout=5, socket_connect_timeout=5
     ) as redis:
-        lock = redis.lock("bormostats:password-mutation", blocking=False)
+        lock = redis.lock("bormostats:password-mutation", timeout=30, blocking=False)
         if not lock.acquire(blocking=False):
             raise HTTPException(status_code=409, detail="password operation in progress")
         try:

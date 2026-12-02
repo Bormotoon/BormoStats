@@ -98,6 +98,11 @@ def keep_prices(
 ) -> KeepPricesResult:
     """Keep every desired price of the marketplace on the marketplace, or only simulate."""
     if body.keep:
+        if not settings.marketplace_actions_enabled:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="marketplace actions are disabled; rule must remain dry-run",
+            )
         ensure_scope(auth, Scope.execute_marketplace, "disable dry-run")
     rules = _svc(ch, auth).keep_prices(body.marketplace, body.keep)
     return KeepPricesResult(

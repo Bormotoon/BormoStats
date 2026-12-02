@@ -27,4 +27,4 @@ USER app
 
 EXPOSE 9101 9102
 
-CMD ["celery", "-A", "app.celery_app:celery_app", "worker", "--loglevel=INFO", "--concurrency=4", "--queues=etl,wb,ozon,competitor,automation,marketplace_actions,webhooks"]
+CMD ["celery", "-A", "app.celery_app:celery_app", "worker", "--loglevel=INFO", "--concurrency=4", "--queues=etl,wb,ozon,ym,competitor,automation,marketplace_actions,webhooks"]
