@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 from typing import Any
 
+import structlog
 from app.sql.loader import load_sql
 from app.utils.celery_helpers import shared_task
 from app.utils.collection import insert_rows
@@ -15,6 +16,8 @@ from collectors.competitor.client import WbPublicApiClient
 from collectors.competitor.ozon_client import OzonPublicApiClient
 from collectors.competitor.ozon_parser import parse_ozon_product_cards
 from collectors.competitor.parsers import parse_wb_product_cards, parse_wb_search_results
+
+LOGGER = structlog.get_logger(__name__)
 
 RAW_COMPETITOR_PRODUCTS_COLUMNS = [
     "run_id",
@@ -57,61 +60,51 @@ RAW_COMPETITOR_SEARCH_COLUMNS = [
 ]
 
 
-def _load_tracked_nm_ids(ch_client: Any) -> list[int]:
-    """Load tracked product nm_ids from dim_product and env override."""
+def _load_tracked_ids(ch_client: Any, marketplace: str, env_var: str) -> list[int]:
+    """Load positive integer product IDs from dim_product (String) and env override."""
     seen: set[int] = set()
 
     try:
         rows = ch_client.query(
-            "SELECT DISTINCT product_id FROM dim_product FINAL WHERE marketplace = 'wb'"
+            "SELECT DISTINCT product_id FROM dim_product FINAL WHERE marketplace = {mp:String}",
+            parameters={"mp": marketplace},
         )
         for row in rows.result_rows:
             val = row[0]
-            if val is not None and val > 0:
-                seen.add(int(val))
+            if val is None:
+                continue
+            val_str = str(val).strip()
+            if val_str.isdigit():
+                pid = int(val_str)
+                if pid > 0:
+                    seen.add(pid)
     except Exception:
-        pass
+        LOGGER.warning(
+            "competitor_load_tracked_ids_failed",
+            marketplace=marketplace,
+            exc_info=True,
+        )
 
-    override = os.getenv("COMPETITOR_TRACKED_NM_IDS", "")
+    override = os.getenv(env_var, "")
     if override:
         for part in override.split(","):
             part = part.strip()
-            if part:
-                try:
-                    nm_id = int(part)
-                    if nm_id > 0:
-                        seen.add(nm_id)
-                except TypeError, ValueError:
-                    pass
+            if part.isdigit():
+                pid = int(part)
+                if pid > 0:
+                    seen.add(pid)
 
     return sorted(seen)
+
+
+def _load_tracked_nm_ids(ch_client: Any) -> list[int]:
+    """Load tracked product nm_ids from dim_product and env override."""
+    return _load_tracked_ids(ch_client, "wb", "COMPETITOR_TRACKED_NM_IDS")
 
 
 def _load_tracked_ozon_ids(ch_client: Any) -> list[int]:
     """Load tracked Ozon product IDs from dim_product and env override."""
-    seen: set[int] = set()
-    try:
-        rows = ch_client.query(
-            "SELECT DISTINCT product_id FROM dim_product FINAL WHERE marketplace = 'ozon'"
-        )
-        for row in rows.result_rows:
-            val = row[0]
-            if val is not None and val > 0:
-                seen.add(int(val))
-    except Exception:
-        pass
-    override = os.getenv("COMPETITOR_TRACKED_OZON_IDS", "")
-    if override:
-        for part in override.split(","):
-            part = part.strip()
-            if part:
-                try:
-                    pid = int(part)
-                    if pid > 0:
-                        seen.add(pid)
-                except TypeError, ValueError:
-                    pass
-    return sorted(seen)
+    return _load_tracked_ids(ch_client, "ozon", "COMPETITOR_TRACKED_OZON_IDS")
 
 
 def _load_tracked_keywords() -> list[str]:
@@ -266,12 +259,15 @@ def build_marts() -> dict[str, object]:
     try:
         ch_client.command(
             "ALTER TABLE mrt_competitor_daily DELETE WHERE day = yesterday()",
+            settings={"mutations_sync": 2},
         )
         ch_client.command(
             "ALTER TABLE mrt_competitor_category_daily DELETE WHERE day = yesterday()",
+            settings={"mutations_sync": 2},
         )
         ch_client.command(
             "ALTER TABLE mrt_competitor_keyword_daily DELETE WHERE day = yesterday()",
+            settings={"mutations_sync": 2},
         )
 
         ch_client.command(_load("mrt_competitor_daily.sql"), parameters={"days": 2})

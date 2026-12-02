@@ -64,3 +64,34 @@ def test_run_rules_triggers_action(tmp_path: Path) -> None:
 def test_safe_eval_rejects_unsafe_expression() -> None:
     with pytest.raises(ValueError):
         _safe_eval_condition('__import__("os").system("echo hacked")', row={}, params={})
+
+
+def test_safe_eval_rejects_pow_operator() -> None:
+    with pytest.raises(ValueError):
+        _safe_eval_condition("2 ** 100", row={}, params={})
+
+
+def test_run_rules_merges_row_and_params_without_type_error(tmp_path: Path) -> None:
+    rules_dir = tmp_path / "rules"
+    rules_dir.mkdir(parents=True, exist_ok=True)
+    (rules_dir / "overlap.yml").write_text(
+        "\n".join(
+            [
+                "name: overlap_test",
+                "query: |",
+                "  SELECT product_id, stock_end FROM mrt_stock_daily",
+                "condition: True",
+                "params:",
+                "  stock_end: 99",
+                "actions:",
+                "  - type: telegram",
+                '    template: "{product_id}: {stock_end}"',
+            ]
+        ),
+        encoding="utf-8",
+    )
+    fake_client = FakeClient(rows=[("sku-1", 2)])
+    fake_action = FakeAction()
+    report = run_rules(client=fake_client, rules_dir=rules_dir, actions={"telegram": fake_action})
+    assert report["triggered"] == 1
+    assert fake_action.calls[0]["message"] == "sku-1: 2"

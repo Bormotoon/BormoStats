@@ -182,7 +182,7 @@ def _check_duplicate_grains(client: clickhouse_connect.driver.Client) -> DataQua
             client,
             f"""
             SELECT {group_by}, count() AS duplicate_count
-            FROM {table_name}
+            FROM {table_name} FINAL
             GROUP BY {group_by}
             HAVING duplicate_count > 1
             ORDER BY duplicate_count DESC

@@ -237,7 +237,8 @@ class JsonHttpClient:
                     sanitized_headers,
                     safe_params,
                 )
-                self._record_failure()
+                if retry_reason is not None:
+                    self._record_failure()
                 response.raise_for_status()
             except CircuitOpenError:
                 self._logger.warning(

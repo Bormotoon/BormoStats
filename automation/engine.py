@@ -53,7 +53,6 @@ _ALLOWED_BIN_OPS: dict[type[ast.operator], Any] = {
     ast.Div: operator.truediv,
     ast.FloorDiv: operator.floordiv,
     ast.Mod: operator.mod,
-    ast.Pow: operator.pow,
 }
 
 _ALLOWED_UNARY_OPS: dict[type[ast.unaryop], Any] = {
@@ -220,7 +219,8 @@ def run_rules(
                 action_impl = actions.get(action.type)
                 if action_impl is None:
                     continue
-                message = action.template.format(**row, **rule.params)
+                format_ctx = {**rule.params, **row}
+                message = action.template.format(**format_ctx)
                 action_impl.execute(rule_name=rule.name, payload=row, message=message)
 
         report["rules"].append(

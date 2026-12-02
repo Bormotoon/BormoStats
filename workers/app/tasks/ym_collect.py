@@ -50,10 +50,36 @@ def _client() -> YmClient | None:
     return YmClient(key) if key and _business_id() and _campaign_id() else None
 
 
-def _with_product_ids(client: YmClient, records: list[dict[str, Any]]) -> list[dict[str, Any]]:
+def _with_product_ids(
+    client: YmClient,
+    records: list[dict[str, Any]],
+    *,
+    ch_client: Any = None,
+    account_id: str | None = None,
+) -> list[dict[str, Any]]:
     """Campaign APIs identify offers, while the catalogue owns marketSku."""
-    catalogue = parse_offer_mappings(client.offer_mappings(_business_id()), "", _account_id())
-    by_offer = {row["offer_id"]: row for row in catalogue}
+    resolved_account = account_id or _account_id()
+    by_offer: dict[str, dict[str, Any]] = {}
+    if ch_client is not None:
+        rows = ch_client.query(
+            "SELECT offer_id, market_sku, purchase_price FROM raw_ym_offer_mappings FINAL"
+            " WHERE account_id = {aid:String}",
+            parameters={"aid": resolved_account},
+        ).result_rows
+        by_offer = {
+            str(r[0]): {
+                "offer_id": str(r[0]),
+                "market_sku": int(r[1] or 0),
+                "purchase_price": float(r[2] or 0.0),
+            }
+            for r in rows
+            if r[0]
+        }
+    if not by_offer:
+        catalogue = parse_offer_mappings(
+            client.offer_mappings(_business_id()), "", resolved_account
+        )
+        by_offer = {row["offer_id"]: row for row in catalogue}
 
     def enrich(row: dict[str, Any]) -> dict[str, Any]:
         row = dict(row)
@@ -106,7 +132,9 @@ def _collect(
                 "raw_ym_offer_mappings",
                 "raw_ym_tariff_quotes",
             }:
-                records = _with_product_ids(client, records)
+                records = _with_product_ids(
+                    client, records, ch_client=ch, account_id=resolved_account
+                )
             rows = parse(records, run_id=run_id, account_id=resolved_account)
             if not rows:
                 observe_empty_payload(source)
@@ -316,7 +344,7 @@ def _orders(days: int, *, recent: bool = False) -> dict[str, Any]:
             records = [
                 r for r in records if str(r.get("campaignId", _campaign_id())) == _campaign_id()
             ]
-            records = _with_product_ids(client, records)
+            records = _with_product_ids(client, records, ch_client=ch, account_id=_account_id())
             rows = parse_orders(records, run_id=run_id, account_id=_account_id())
             inserted = insert_rows(ch, "raw_ym_orders", ORDER_COLUMNS, rows)
             lock.ensure_held()

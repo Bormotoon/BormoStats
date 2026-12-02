@@ -29,7 +29,7 @@ FBO_STOCKS_RATE_WINDOW_SECONDS = 60.0
 # /v3/finance/transaction/list and /totals were switched off on 2026-09-08
 FINANCE_ACCRUAL_BY_DAY_PATH = "/v1/finance/accrual/by-day"
 FINANCE_ACCRUAL_TYPES_PATH = "/v1/finance/accrual/types"
-FINANCE_ACCRUAL_EARLIEST_DAY = date(2022, 1, 1)
+FINANCE_ACCRUAL_EARLIEST_DAY = date(2024, 12, 19)
 # safety bound for last_id pagination within a single day
 FINANCE_ACCRUAL_MAX_PAGES_PER_DAY = 500
 # the seller's balance for a period: opening/closing balance, accrued, payouts and the

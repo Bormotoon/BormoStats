@@ -1,15 +1,36 @@
 name: stagnant_stock
 query: |
+  WITH
+    abc AS (
+      SELECT
+        marketplace,
+        account_id,
+        product_id,
+        revenue_60d,
+        abc_class
+      FROM mrt_abc_xyz_analysis FINAL
+      WHERE day = (SELECT max(day) FROM mrt_abc_xyz_analysis FINAL)
+        AND abc_class = 'C'
+    ),
+    stock AS (
+      SELECT
+        marketplace,
+        account_id,
+        product_id,
+        sum(stock_end) AS stock_end
+      FROM mrt_stock_daily FINAL
+      WHERE day = (SELECT max(day) FROM mrt_stock_daily FINAL)
+      GROUP BY marketplace, account_id, product_id
+    )
   SELECT
-    a.marketplace,
-    a.account_id,
-    a.product_id,
-    a.revenue_60d,
-    s.stock_end,
-    a.abc_class
-  FROM mrt_abc_xyz_analysis a
-  JOIN mrt_stock_daily s ON a.marketplace = s.marketplace AND a.account_id = s.account_id AND a.product_id = s.product_id AND s.day = today() - 1
-  WHERE a.abc_class = 'C'
+    a.marketplace AS marketplace,
+    a.account_id AS account_id,
+    a.product_id AS product_id,
+    a.revenue_60d AS revenue_60d,
+    st.stock_end AS stock_end,
+    a.abc_class AS abc_class
+  FROM abc AS a
+  INNER JOIN stock AS st USING (marketplace, account_id, product_id)
 condition: row.get("stock_end", 0) > params.get("threshold", 100)
 params:
   threshold: 100

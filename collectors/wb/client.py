@@ -5,9 +5,12 @@ from __future__ import annotations
 from contextlib import suppress
 from datetime import UTC, date, datetime, time, timedelta
 from typing import Any
+from zoneinfo import ZoneInfo
 
 from collectors.common.http_client import JsonHttpClient
 from collectors.wb import endpoints
+
+MOSCOW_TZ = ZoneInfo("Europe/Moscow")
 
 
 class WbApiClient:
@@ -89,9 +92,11 @@ class WbApiClient:
         )
 
     def _format_date_from(self, date_from: datetime, flag: int) -> str:
+        aware = date_from if date_from.tzinfo is not None else date_from.replace(tzinfo=UTC)
+        msk = aware.astimezone(MOSCOW_TZ)
         if flag == 1:
-            return date_from.astimezone(UTC).strftime("%Y-%m-%d")
-        return date_from.astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%S")
+            return msk.strftime("%Y-%m-%d")
+        return msk.strftime("%Y-%m-%dT%H:%M:%S")
 
     def sales_since(self, date_from: datetime, flag: int = 0) -> list[dict[str, Any]]:
         payload = self.statistics.get(

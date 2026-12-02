@@ -38,3 +38,46 @@ def test_telegram_action_sends_message(monkeypatch: Any) -> None:
     assert url == "https://api.telegram.org/botbot-token/sendMessage"
     assert body["chat_id"] == "chat-id"
     assert body["text"] == "[low_stock] Stock is low"
+    assert body["link_preview_options"] == {"is_disabled": True}
+
+
+def test_telegram_action_retries_429_and_supports_parse_mode(monkeypatch: Any) -> None:
+    import time as time_mod
+
+    responses = [
+        type(
+            "Resp429",
+            (),
+            {
+                "status_code": 429,
+                "headers": {"Retry-After": "0"},
+                "raise_for_status": lambda s: None,
+            },
+        )(),
+        type(
+            "Resp200",
+            (),
+            {"status_code": 200, "headers": {}, "raise_for_status": lambda s: None},
+        )(),
+    ]
+    calls: list[dict[str, Any]] = []
+
+    class FakeClient:
+        def __init__(self, timeout: float) -> None:
+            self.timeout = timeout
+
+        def post(self, url: str, json: dict[str, Any]) -> Any:
+            calls.append(json)
+            return responses.pop(0)
+
+        def close(self) -> None:
+            return None
+
+    monkeypatch.setattr(httpx, "Client", FakeClient)
+    monkeypatch.setattr(time_mod, "sleep", lambda _s: None)
+
+    action = TelegramAction(bot_token="t", chat_id="c", parse_mode="HTML")
+    action.execute(rule_name="r", payload={}, message="<b>hi</b>")
+    assert len(calls) == 2
+    assert calls[0]["parse_mode"] == "HTML"
+    action.close()

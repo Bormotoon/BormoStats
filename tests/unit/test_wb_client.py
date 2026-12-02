@@ -1,10 +1,23 @@
 from __future__ import annotations
 
-from datetime import date
+import sys
+import time
+from datetime import UTC, date, datetime
+from pathlib import Path
 from typing import Any
+from unittest.mock import MagicMock
+from zoneinfo import ZoneInfo
+
+import pytest
 
 from collectors.wb import endpoints
 from collectors.wb.client import WbApiClient
+
+_WORKERS_DIR = str(Path(__file__).resolve().parents[2] / "workers")
+if _WORKERS_DIR not in sys.path:
+    sys.path.insert(0, _WORKERS_DIR)
+
+from app.utils import watermarks  # noqa: E402
 
 
 class _FakeAnalytics:
@@ -76,3 +89,47 @@ def test_stocks_use_analytics_report_and_paginate(monkeypatch: Any) -> None:
 
     assert [r["chrtId"] for r in records] == [0, 1, 2]
     assert [c["offset"] for c in fake.calls] == [0, 2]
+
+
+def test_wb_format_date_from_uses_moscow_tz_regardless_of_local_tz(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("TZ", "Europe/Warsaw")
+    if hasattr(time, "tzset"):
+        time.tzset()
+    try:
+        client = WbApiClient(statistics_token="s", analytics_token="a")
+        dt_utc = datetime(2026, 10, 5, 22, 30, 0, tzinfo=UTC)
+        # 22:30 UTC == 01:30 MSK on 2026-10-06
+        assert client._format_date_from(dt_utc, flag=0) == "2026-10-06T01:30:00"
+        assert client._format_date_from(dt_utc, flag=1) == "2026-10-06"
+        client.close()
+    finally:
+        monkeypatch.delenv("TZ", raising=False)
+        if hasattr(time, "tzset"):
+            time.tzset()
+
+
+def test_set_watermark_passes_utc_aware_datetime(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("TZ", "Europe/Warsaw")
+    if hasattr(time, "tzset"):
+        time.tzset()
+    try:
+        ch = MagicMock()
+        ch.query.return_value.result_rows = [(datetime(2026, 10, 1, 0, 0, tzinfo=UTC),)]
+        monkeypatch.setattr(watermarks, "observe_watermark", lambda **_kw: None)
+
+        warsaw_dt = datetime(2026, 10, 5, 12, 0, tzinfo=ZoneInfo("Europe/Warsaw"))
+        ok = watermarks.set_watermark(ch, "wb_sales", "acc1", warsaw_dt)
+
+        assert ok is True
+        ch.command.assert_called_once()
+        written_ts = ch.command.call_args.kwargs["parameters"]["watermark_ts"]
+        assert written_ts.tzinfo == UTC
+        assert written_ts == warsaw_dt.astimezone(UTC)
+    finally:
+        monkeypatch.delenv("TZ", raising=False)
+        if hasattr(time, "tzset"):
+            time.tzset()

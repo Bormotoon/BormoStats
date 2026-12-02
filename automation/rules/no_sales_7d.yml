@@ -1,13 +1,36 @@
 name: no_sales_7d
 query: |
+  WITH
+    stock AS (
+      SELECT
+        marketplace,
+        account_id,
+        product_id,
+        sum(stock_end) AS stock_end
+      FROM mrt_stock_daily FINAL
+      WHERE day = (SELECT max(day) FROM mrt_stock_daily FINAL)
+      GROUP BY marketplace, account_id, product_id
+      HAVING stock_end > 0
+    ),
+    sales AS (
+      SELECT
+        marketplace,
+        account_id,
+        product_id,
+        sum(qty) AS qty_7d
+      FROM mrt_sales_daily FINAL
+      WHERE day >= toDate(now(), 'Europe/Moscow') - 7
+        AND day < toDate(now(), 'Europe/Moscow')
+      GROUP BY marketplace, account_id, product_id
+    )
   SELECT
-    marketplace,
-    account_id,
-    product_id,
-    sum(qty) AS qty_7d
-  FROM mrt_sales_daily
-  WHERE day >= today() - 7
-  GROUP BY marketplace, account_id, product_id
+    st.marketplace AS marketplace,
+    st.account_id AS account_id,
+    st.product_id AS product_id,
+    st.stock_end AS stock_end,
+    coalesce(s.qty_7d, 0) AS qty_7d
+  FROM stock AS st
+  LEFT JOIN sales AS s USING (marketplace, account_id, product_id)
 condition: row.get("qty_7d", 0) <= params.get("max_qty", 0)
 params:
   max_qty: 0

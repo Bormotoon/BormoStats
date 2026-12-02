@@ -693,7 +693,16 @@ def ozon_campaigns_snapshot(account_id: str = OZON_ACCOUNT_ID) -> dict[str, Any]
         log_task_run(ch_client, task_name, run_id, started_at, "skipped", 0, "missing credentials")
         return {"status": "skipped", "reason": "missing_performance_credentials"}
     try:
-        with performance:
+        with (
+            lock_scope(
+                redis_client=get_redis_client(),
+                source="ozon_campaigns_snapshot",
+                account_id=account_id,
+                ttl_seconds=600,
+                auto_renew=True,
+            ),
+            performance,
+        ):
             records = performance.campaigns()
         from common.funnel_economics import campaign_metadata_rows
 
@@ -704,6 +713,8 @@ def ozon_campaigns_snapshot(account_id: str = OZON_ACCOUNT_ID) -> dict[str, Any]
             ch_client, task_name, run_id, started_at, "success", inserted, "ozon campaigns snapshot"
         )
         return {"status": "success", "rows": inserted}
+    except LockNotAcquiredError:
+        return {"status": "skipped", "reason": "lock_not_acquired"}
     except Exception as exc:
         log_task_run(ch_client, task_name, run_id, started_at, "failed", 0, str(exc))
         raise
@@ -729,7 +740,16 @@ def ozon_realization_monthly(
         y, m = prev.year, prev.month
     month_date = date(y, m, 1)
     try:
-        with ozon:
+        with (
+            lock_scope(
+                redis_client=get_redis_client(),
+                source="ozon_realization_monthly",
+                account_id=account_id,
+                ttl_seconds=600,
+                auto_renew=True,
+            ),
+            ozon,
+        ):
             payload = ozon.finance_realization(y, m)
         raw_rows = payload.get("rows") if isinstance(payload, dict) else []
         if not raw_rows and isinstance(payload.get("result"), dict):
@@ -788,6 +808,8 @@ def ozon_realization_monthly(
             f"realization {y}-{m:02d}",
         )
         return {"status": "success", "rows": inserted, "year_month": f"{y}-{m:02d}"}
+    except LockNotAcquiredError:
+        return {"status": "skipped", "reason": "lock_not_acquired"}
     except Exception as exc:
         log_task_run(ch_client, task_name, run_id, started_at, "failed", 0, str(exc))
         raise
@@ -811,7 +833,16 @@ def ozon_cis_buyouts_daily(
         to_day = _ozon_today() - timedelta(days=1)
         from_day = to_day - timedelta(days=14)
     try:
-        with ozon:
+        with (
+            lock_scope(
+                redis_client=get_redis_client(),
+                source="ozon_cis_buyouts_daily",
+                account_id=account_id,
+                ttl_seconds=600,
+                auto_renew=True,
+            ),
+            ozon,
+        ):
             payload = ozon.finance_buyouts(from_day, to_day)
         items = payload.get("products") or [] if isinstance(payload, dict) else []
         rows = []
@@ -855,6 +886,8 @@ def ozon_cis_buyouts_daily(
             ch_client, task_name, run_id, started_at, "success", inserted, "ozon cis buyouts"
         )
         return {"status": "success", "rows": inserted}
+    except LockNotAcquiredError:
+        return {"status": "skipped", "reason": "lock_not_acquired"}
     except Exception as exc:
         log_task_run(ch_client, task_name, run_id, started_at, "failed", 0, str(exc))
         raise
@@ -879,31 +912,61 @@ def ozon_sku_ad_reports_daily(
         from_day = to_day - timedelta(days=ADS_LOOKBACK_DAYS - 1)
     try:
         total_inserted = 0
-        with performance:
+        with (
+            lock_scope(
+                redis_client=get_redis_client(),
+                source="ozon_sku_ad_reports_daily",
+                account_id=account_id,
+                ttl_seconds=1800,
+                auto_renew=True,
+            ) as lock,
+            performance,
+        ):
             c_list = performance.campaigns()
             c_ids = [str(c["id"]) for c in c_list if c.get("id")]
             if c_ids:
                 from collectors.ozon.sku_ad_reports import (
+                    cache_key,
                     fetch_report,
+                    group_campaigns_into_batches,
+                    load_active_job,
                     parse_sku_report_payload,
                     rows_to_clickhouse_tuples,
                 )
 
-                _, _job_uuid, data = fetch_report(
-                    performance,
-                    c_ids,
-                    from_day,
-                    to_day,
-                    ch=ch_client,
-                    account_id=account_id,
-                    timeout=180.0,
-                )
-                parsed = parse_sku_report_payload(data)
-                tuples = rows_to_clickhouse_tuples(parsed, run_id=run_id, account_id=account_id)
-                rows = [dict(zip(RAW_OZON_SKU_AD_REPORTS_COLUMNS, t, strict=False)) for t in tuples]
-                total_inserted = insert_rows(
-                    ch_client, "raw_ozon_sku_ad_reports", RAW_OZON_SKU_AD_REPORTS_COLUMNS, rows
-                )
+                all_rows: list[dict[str, Any]] = []
+                for batch in group_campaigns_into_batches(c_ids, batch_size=10):
+                    lock.ensure_held()
+                    pkey = cache_key(account_id, batch, from_day, to_day)
+                    active_job = load_active_job(ch_client, account_id, "sku_ads", pkey)
+                    existing_uuid = (
+                        str(active_job["job_uuid"])
+                        if active_job and active_job.get("job_uuid")
+                        else None
+                    )
+                    _, _job_uuid, data = fetch_report(
+                        performance,
+                        batch,
+                        from_day,
+                        to_day,
+                        job_uuid=existing_uuid,
+                        ch=ch_client,
+                        account_id=account_id,
+                        period_key=pkey,
+                        timeout=180.0,
+                    )
+                    parsed = parse_sku_report_payload(data)
+                    tuples = rows_to_clickhouse_tuples(parsed, run_id=run_id, account_id=account_id)
+                    all_rows.extend(
+                        dict(zip(RAW_OZON_SKU_AD_REPORTS_COLUMNS, t, strict=False)) for t in tuples
+                    )
+                if all_rows:
+                    total_inserted = insert_rows(
+                        ch_client,
+                        "raw_ozon_sku_ad_reports",
+                        RAW_OZON_SKU_AD_REPORTS_COLUMNS,
+                        all_rows,
+                    )
         log_task_run(
             ch_client,
             task_name,
@@ -914,6 +977,8 @@ def ozon_sku_ad_reports_daily(
             "ozon sku ad reports",
         )
         return {"status": "success", "rows": total_inserted}
+    except LockNotAcquiredError:
+        return {"status": "skipped", "reason": "lock_not_acquired"}
     except Exception as exc:
         log_task_run(ch_client, task_name, run_id, started_at, "failed", 0, str(exc))
         raise
