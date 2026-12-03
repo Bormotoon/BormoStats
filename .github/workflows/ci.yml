@@ -130,7 +130,7 @@ jobs:
         run: docker build -t bormostats-worker:ci -f workers/Dockerfile .
 
       - name: Source SBOM
-        uses: anchore/sbom-action@66cbf4bc1f1c0d2edc94016e65bc221b6bb0ad6c # v0.24.3
+        uses: anchore/sbom-action@dfcb83b97731532d72be422cbc51ee64adb6fd56 # v0.24.4
         with:
           path: .
           format: spdx-json
@@ -138,7 +138,7 @@ jobs:
           artifact-name: bormostats-source-sbom
 
       - name: Backend image SBOM
-        uses: anchore/sbom-action@66cbf4bc1f1c0d2edc94016e65bc221b6bb0ad6c # v0.24.3
+        uses: anchore/sbom-action@dfcb83b97731532d72be422cbc51ee64adb6fd56 # v0.24.4
         with:
           image: bormostats-backend:ci
           format: spdx-json
@@ -146,7 +146,7 @@ jobs:
           artifact-name: bormostats-backend-image-sbom
 
       - name: Worker image SBOM
-        uses: anchore/sbom-action@66cbf4bc1f1c0d2edc94016e65bc221b6bb0ad6c # v0.24.3
+        uses: anchore/sbom-action@dfcb83b97731532d72be422cbc51ee64adb6fd56 # v0.24.4
         with:
           image: bormostats-worker:ci
           format: spdx-json
@@ -155,7 +155,7 @@ jobs:
 
       - name: Scan backend image (report)
         id: report-backend
-        uses: anchore/scan-action@27805bf3b4e84b4a5c980df22ed233c00390a439 # v7.4.2
+        uses: anchore/scan-action@11983a512817154c80a9db660c1a184be7513ed6 # v7.4.3
         with:
           image: bormostats-backend:ci
           fail-build: false
@@ -168,14 +168,14 @@ jobs:
           cache-db: true
 
       - name: Upload backend SARIF
-        uses: github/codeql-action/upload-sarif@33d7b85da1a04171e211befe2c739303b9a4c066 # v4.39.3
+        uses: github/codeql-action/upload-sarif@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
         with:
           sarif_file: ${{ steps.report-backend.outputs.sarif }}
           category: grype-backend
 
       - name: Scan worker image (report)
         id: report-worker
-        uses: anchore/scan-action@27805bf3b4e84b4a5c980df22ed233c00390a439 # v7.4.2
+        uses: anchore/scan-action@11983a512817154c80a9db660c1a184be7513ed6 # v7.4.3
         with:
           image: bormostats-worker:ci
           fail-build: false
@@ -188,7 +188,7 @@ jobs:
           cache-db: true
 
       - name: Upload worker SARIF
-        uses: github/codeql-action/upload-sarif@33d7b85da1a04171e211befe2c739303b9a4c066 # v4.39.3
+        uses: github/codeql-action/upload-sarif@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
         with:
           sarif_file: ${{ steps.report-worker.outputs.sarif }}
           category: grype-worker
@@ -229,7 +229,7 @@ jobs:
         run: docker build -t bormostats-worker:gate -f workers/Dockerfile .
 
       - name: Gate backend image
-        uses: anchore/scan-action@27805bf3b4e84b4a5c980df22ed233c00390a439 # v7.4.2
+        uses: anchore/scan-action@11983a512817154c80a9db660c1a184be7513ed6 # v7.4.3
         with:
           image: bormostats-backend:gate
           fail-build: true
@@ -239,7 +239,7 @@ jobs:
           cache-db: true
 
       - name: Gate worker image
-        uses: anchore/scan-action@27805bf3b4e84b4a5c980df22ed233c00390a439 # v7.4.2
+        uses: anchore/scan-action@11983a512817154c80a9db660c1a184be7513ed6 # v7.4.3
         with:
           image: bormostats-worker:gate
           fail-build: true
