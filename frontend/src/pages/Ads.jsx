@@ -51,12 +51,24 @@ export default function Ads() {
   const adsMart = freshness?.marts?.find((m) => m.table === "mrt_ads_daily");
   const lastAdsUpdate = adsMart?.updated_at ? String(adsMart.updated_at).slice(0, 16).replace("T", " ") : null;
 
+  const mp = filters.marketplace;
+  const noticeTitle =
+    mp === "wb"
+      ? "Справка по рекламе Wildberries (Продвижение)"
+      : mp === "ozon"
+        ? "Справка по рекламе Ozon Performance"
+        : "Справка по отчётам продвижения маркетплейсов";
+  const noticeBody =
+    mp === "wb"
+      ? "Расходы на продвижение Wildberries учитываются по данным кабинета продвижения (fullstats / upd) и отчёта реализации; денежные списания (cost_cash_rub) отражаются отдельно от бонусов."
+      : mp === "ozon"
+        ? "Расходы на продвижение Ozon учитываются по отчётам Ozon Performance; денежные списания (cost_cash_rub) отражаются в полном объёме отдельно от бонусов."
+        : "Показатель «Буст продаж» на дашборде ЯМ (например, «2 071») отражает агрегированную метрику виджета без разделения на денежные списания и бонусы. В BormoStats денежные расходы (cost_cash_rub) и бонусы (cost_bonuses) учитываются раздельно по отчётам shows-boost и united-netting для ЯМ, а также по Ozon Performance и WB Продвижению; бонусы не вычитаются из денежной прибыли.";
+
   const boostNotice = (
     <div className="rounded-xl border border-slate-200 bg-slate-50 p-3 text-xs text-[var(--color-on-surface-variant)] space-y-1">
-      <p className="font-semibold text-[var(--color-on-surface)]">Справка по отчётам продвижения Яндекс Маркета</p>
-      <p>
-        Показатель «Буст продаж» на дашборде кабинета ЯМ (например, «2 071») отражает агрегированную метрику виджета без разделения на денежные списания и бонусы. В BormoStats денежные расходы (<code>cost_cash_rub</code>) и списанные бонусы (<code>cost_bonuses</code>) учитываются раздельно по отчётам <code>shows-boost</code> и <code>united-netting</code>; бонусы не вычитаются из денежной прибыли.
-      </p>
+      <p className="font-semibold text-[var(--color-on-surface)]">{noticeTitle}</p>
+      <p>{noticeBody}</p>
       <p>
         Покрытие рекламы: {rows.length > 0 ? `загружено (${rows.length} строк)` : "Нет данных за выбранный период"}{lastAdsUpdate ? ` · последнее обновление витрины: ${lastAdsUpdate}` : ""}.
       </p>
@@ -77,9 +89,11 @@ export default function Ads() {
     );
   }
 
-  const totalCashCost = rows.some((r) => r.cost_cash_rub != null)
-    ? sum(rows, "cost_cash_rub")
-    : sum(rows, "cost");
+  const totalCashCost = rows.reduce((acc, r) => {
+    const cash = Number(r.cost_cash_rub || 0);
+    const bonuses = Number(r.cost_bonuses || 0);
+    return acc + (cash > 0 || bonuses > 0 ? cash : Number(r.cost || 0));
+  }, 0);
   const totalBonusesSpent = sum(rows, "cost_bonuses");
   const totalBonusesAccrued = sum(rows, "bonus_accrued") + sum(rows, "bonus_compensated");
 

@@ -305,7 +305,7 @@ export default function Dashboard() {
               <span className="block mt-1">
                 {!financeComplete
                   ? state.pnl?.finance_error_message ||
-                    "Финансовый отчёт Я.Маркета ожидает лимита API (HTTP 420), расчёт прибыли отложен до дозагрузки"
+                    "Финансовый отчёт ожидает лимита API, расчёт прибыли отложен до дозагрузки"
                   : !profit.available
                   ? "Нет данных P&L или доступа к ним"
                   : profit.estimated

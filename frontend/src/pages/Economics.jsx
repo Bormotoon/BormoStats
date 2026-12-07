@@ -102,8 +102,12 @@ export default function Economics() {
     return format(row[col.key],col);
   };
   const hasOzon = marketplace === 'ozon' || (!marketplace && (data?.marketplaces?.includes('ozon') || data?.items?.some(r => r.marketplace === 'ozon')));
-  const hasYm = marketplace === 'ym' || (!marketplace && (data?.marketplaces?.includes('ym') || Boolean(data?.ym_sources)));
-  const ymStatusLabel = (s) => s === 'loaded' || s === 'complete' ? 'загружено' : s === 'rate_limited' ? 'лимит API (HTTP 420)' : s === 'partial' ? 'частично' : 'нет данных';
+  const hasWb = marketplace === 'wb' || (!marketplace && (data?.marketplaces?.includes('wb') || Boolean(data?.source_coverage?.wb)));
+  const hasYm = marketplace === 'ym' || (!marketplace && (data?.marketplaces?.includes('ym') || Boolean(data?.ym_sources || data?.source_coverage?.ym)));
+  const sourceStatusLabel = (s, mp) => s === 'loaded' || s === 'complete' ? 'загружено' : s === 'rate_limited' ? `лимит API (${mp === 'ym' ? 'HTTP 420' : 'HTTP 429'})` : s === 'partial' ? 'частично' : 'нет данных';
+  const ymSources = data?.source_coverage?.ym || data?.ym_sources;
+  const wbSources = data?.source_coverage?.wb;
+  const ozonSources = data?.source_coverage?.ozon;
   if(loading)return <Spinner/>;
   if(error)return <p role="alert" className="p-4 text-red-700">{error.includes('403') ? 'Для просмотра юнит-экономики по артикулам и себестоимости требуется роль менеджера или администратора.' : `Не удалось загрузить экономику: ${error}`}</p>;
   return <div className="space-y-3 min-w-0">
@@ -126,7 +130,9 @@ export default function Economics() {
       <span>Нажмите + / − в заголовке группы, чтобы раскрыть детали</span>
       <span>Без распределения между артикулами · реклама по SKU: {(data.ads_sku_linked||0).toLocaleString('ru-RU',{maximumFractionDigits:2})} ₽</span>
       {hasOzon&&<span>СНГ: {data.cis_coverage_complete?`${data.total?.sales_cis??0} шт. · отчёты за весь период`:'период загружен не полностью'}</span>}
-      {hasYm&&data.ym_sources&&<span>Источники ЯМ: Заказы ({ymStatusLabel(data.ym_sources.orders)}) · Финансы ({ymStatusLabel(data.ym_sources.finance)}) · Реклама ({ymStatusLabel(data.ym_sources.ads)}) · Себестоимость ({ymStatusLabel(data.ym_sources.costs)})</span>}
+      {hasYm&&ymSources&&<span>Источники ЯМ: Заказы ({sourceStatusLabel(ymSources.orders,'ym')}) · Финансы ({sourceStatusLabel(ymSources.finance,'ym')}) · Реклама ({sourceStatusLabel(ymSources.ads,'ym')}) · Себестоимость ({sourceStatusLabel(ymSources.costs,'ym')})</span>}
+      {hasWb&&wbSources&&<span>Источники WB: Продажи ({sourceStatusLabel(wbSources.orders,'wb')}) · Отчёт реализации ({sourceStatusLabel(wbSources.finance,'wb')}) · Реклама ({sourceStatusLabel(wbSources.ads,'wb')}) · Себестоимость ({sourceStatusLabel(wbSources.costs,'wb')})</span>}
+      {hasOzon&&ozonSources&&<span>Источники Ozon: Продажи ({sourceStatusLabel(ozonSources.orders,'ozon')}) · Финансы ({sourceStatusLabel(ozonSources.finance,'ozon')}) · Реклама ({sourceStatusLabel(ozonSources.ads,'ozon')}) · Себестоимость ({sourceStatusLabel(ozonSources.costs,'ozon')})</span>}
     </div>
     {data.errors?.length>0&&<p role="alert" className="rounded-lg bg-red-50 border border-red-300 p-3 text-sm text-red-800">Ошибка загрузки витрины: {data.errors.join(' ')}</p>}
     {data.finance_status&&data.finance_status!=='complete'&&<p className="rounded-lg bg-amber-50 border border-amber-300 p-3 text-sm text-amber-900">{data.finance_error_message||'Финансовый отчёт за период загружен не полностью.'}{data.last_finance_report_at?` Последний успешный отчёт: ${data.last_finance_report_at}.`:''}</p>}

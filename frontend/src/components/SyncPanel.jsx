@@ -1,7 +1,14 @@
 import { useEffect, useState } from "react";
+import { useSearchParams } from "react-router-dom";
 import { request, safeCall } from "../utils/api.js";
 import { isoDay } from "../utils/formats.js";
 import { ArrowsClockwise, CheckCircle, Warning, Clock } from "@phosphor-icons/react";
+
+const MARKETPLACE_TABS = [
+  { id: "ym", label: "Яндекс Маркет" },
+  { id: "wb", label: "Wildberries" },
+  { id: "ozon", label: "Ozon" },
+];
 
 const STATUS_BADGE = {
   completed: "bg-green-100 text-green-800",
@@ -14,25 +21,39 @@ const STATUS_BADGE = {
 };
 
 export default function SyncPanel() {
+  const [searchParams] = useSearchParams();
+  const initialMp = searchParams.get("marketplace");
+  const [marketplace, setMarketplace] = useState(
+    ["ym", "wb", "ozon"].includes(initialMp) ? initialMp : "ym"
+  );
   const [statusData, setStatusData] = useState(null);
   const [settingsList, setSettingsList] = useState([]);
   const [dateFrom, setDateFrom] = useState(isoDay(-30));
   const [dateTo, setDateTo] = useState(isoDay(0));
-  const [selected, setSelected] = useState(["catalog", "prices", "stocks", "orders", "finance", "ads", "funnel"]);
+  const [selected, setSelected] = useState([]);
   const [busy, setBusy] = useState(false);
   const [notice, setNotice] = useState("");
   const [error, setError] = useState("");
 
-  const load = async () => {
+  const load = async (mp = marketplace, resetSelection = false) => {
     const [stRes, cfgRes] = await Promise.all([
-      safeCall(() => request("/api/v1/sync/status")),
-      safeCall(() => request("/api/v1/sync/settings")),
+      safeCall(() => request(`/api/v1/sync/status?marketplace=${encodeURIComponent(mp)}`)),
+      safeCall(() => request(`/api/v1/sync/settings?marketplace=${encodeURIComponent(mp)}`)),
     ]);
-    if (stRes.ok) setStatusData(stRes.data);
+    if (stRes.ok) {
+      setStatusData(stRes.data);
+      if (resetSelection || selected.length === 0) {
+        setSelected((stRes.data?.datasets || []).map((d) => d.dataset));
+      }
+    }
     if (cfgRes.ok) setSettingsList(cfgRes.data?.items || []);
   };
 
-  useEffect(() => { load(); }, []);
+  useEffect(() => {
+    setError("");
+    setNotice("");
+    load(marketplace, true);
+  }, [marketplace]);
 
   const toggleDataset = (ds) => {
     setSelected((old) => (old.includes(ds) ? old.filter((k) => k !== ds) : [...old, ds]));
@@ -50,7 +71,7 @@ export default function SyncPanel() {
     const res = await safeCall(() =>
       request("/api/v1/sync/run", {
         method: "POST",
-        body: { marketplace: "ym", datasets: selected, date_from: dateFrom, date_to: dateTo },
+        body: { marketplace, datasets: selected, date_from: dateFrom, date_to: dateTo },
       })
     );
     setBusy(false);
@@ -74,7 +95,7 @@ export default function SyncPanel() {
     const res = await safeCall(() =>
       request("/api/v1/sync/settings", {
         method: "PUT",
-        body: { items: settingsList },
+        body: { marketplace, items: settingsList },
       })
     );
     if (!res.ok) {
@@ -95,23 +116,43 @@ export default function SyncPanel() {
     <section className="md3-card-elevated p-4 space-y-4">
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div>
-          <h3 className="text-base font-semibold">Синхронизация данных Яндекс Маркета</h3>
+          <h3 className="text-base font-semibold">
+            Синхронизация данных ({MARKETPLACE_TABS.find((m) => m.id === marketplace)?.label || "Маркетплейс"})
+          </h3>
           <p className="text-xs text-[var(--color-on-surface-variant)]">
             Ручная загрузка с выбором периода, статусы по наборам данных и настройки автоматического цикла.
           </p>
         </div>
-        {statusData && (
-          <span
-            className={`px-3 py-1 rounded-full text-xs font-semibold inline-flex items-center gap-1.5 ${
-              statusData.overall_status === "complete"
-                ? "bg-green-100 text-green-800"
-                : "bg-amber-100 text-amber-900"
-            }`}
-          >
-            {statusData.overall_status === "complete" ? <CheckCircle size={14} /> : <Warning size={14} />}
-            {statusData.overall_label}
-          </span>
-        )}
+        <div className="flex flex-wrap items-center gap-2">
+          <div className="inline-flex rounded-lg border border-[var(--color-outline-variant)] p-0.5 bg-slate-50">
+            {MARKETPLACE_TABS.map((tab) => (
+              <button
+                key={tab.id}
+                type="button"
+                onClick={() => setMarketplace(tab.id)}
+                className={`px-3 py-1 rounded-md text-xs font-medium transition ${
+                  marketplace === tab.id
+                    ? "bg-[var(--color-primary)] text-white"
+                    : "text-[var(--color-on-surface-variant)] hover:text-[var(--color-on-surface)]"
+                }`}
+              >
+                {tab.label}
+              </button>
+            ))}
+          </div>
+          {statusData && (
+            <span
+              className={`px-3 py-1 rounded-full text-xs font-semibold inline-flex items-center gap-1.5 ${
+                statusData.overall_status === "complete"
+                  ? "bg-green-100 text-green-800"
+                  : "bg-amber-100 text-amber-900"
+              }`}
+            >
+              {statusData.overall_status === "complete" ? <CheckCircle size={14} /> : <Warning size={14} />}
+              {statusData.overall_label}
+            </span>
+          )}
+        </div>
       </div>
 
       {error && <p role="alert" className="rounded-lg bg-red-50 border border-red-200 p-3 text-sm text-red-800">{error}</p>}

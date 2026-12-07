@@ -223,8 +223,26 @@ class PnlService:
                 )
         except Exception:
             sales_by_key = {}
+        task_prefixes = {
+            "ym": "tasks.ym_collect.ym_finance",
+            "wb": "tasks.wb_collect.wb_finance",
+            "ozon": "tasks.ozon_collect.ozon_finance",
+        }
+        mp_run_status: dict[str, str] = {}
+        for mp_code in {r.marketplace for r in incomplete_rows if r.marketplace in task_prefixes}:
+            try:
+                run_rows = self._ch.query(
+                    "SELECT status FROM sys_task_runs"
+                    " WHERE startsWith(task_name, {prefix:String})"
+                    " ORDER BY finished_at DESC LIMIT 1",
+                    parameters={"prefix": task_prefixes[mp_code]},
+                ).result_rows
+                if run_rows and str(run_rows[0][0]) in {"rate_limited", "partial"}:
+                    mp_run_status[mp_code] = str(run_rows[0][0])
+            except Exception:
+                pass
         for row in incomplete_rows:
-            row.finance_status = "missing"
+            row.finance_status = mp_run_status.get(row.marketplace, "missing")
             row.sales_revenue_rub = sales_by_key.get(
                 (row.month[:7], row.marketplace, row.account_id)
             )

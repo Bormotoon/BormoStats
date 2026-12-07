@@ -101,7 +101,7 @@ export default function PnL() {
     const res = await safeCall(() =>
       request("/api/v1/sync/run", {
         method: "POST",
-        body: { marketplace: marketplace || "ym", datasets: ["finance"], date_from: dateFrom, date_to: dateTo },
+        body: { marketplace: marketplace || "all", datasets: ["finance"], date_from: dateFrom, date_to: dateTo },
       })
     );
     setSyncNotice(res.ok ? "Задача дозагрузки финансового отчёта поставлена в очередь." : `Ошибка запуска: ${res.error}`);
@@ -124,7 +124,7 @@ export default function PnL() {
         <div className="rounded-xl border border-amber-300 bg-amber-50 p-4 text-sm text-amber-900 space-y-2">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <p className="font-semibold">
-              Статус финансовых данных: {financeStatus === "rate_limited" ? "Ожидание лимита API (HTTP 420)" : financeStatus === "partial" ? "Загружены частично" : "Не загружены за период"}
+              Статус финансовых данных: {financeStatus === "rate_limited" ? (marketplace === "ym" ? "Ожидание лимита API (HTTP 420)" : marketplace ? "Ожидание лимита API (HTTP 429)" : "Ожидание лимита API") : financeStatus === "partial" ? "Загружены частично" : "Не загружены за период"}
             </p>
             <button
               type="button"

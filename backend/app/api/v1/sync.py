@@ -24,6 +24,7 @@ class SyncRunRequest(BaseModel):
 
 
 class SyncSettingItem(BaseModel):
+    marketplace: str | None = None
     dataset: str
     enabled: bool = True
     interval_minutes: int = 60
@@ -32,6 +33,7 @@ class SyncSettingItem(BaseModel):
 
 
 class SyncSettingsUpdateRequest(BaseModel):
+    marketplace: str = "ym"
     items: list[SyncSettingItem]
 
 
@@ -45,8 +47,11 @@ def sync_status(
     settings: SettingsDependency,
     auth: ViewerAuth,
     request: Request,
+    marketplace: str = "ym",
 ) -> dict[str, Any]:
-    return SyncService(ch, settings, auth.organization_id, _redis_from_request(request)).status()
+    return SyncService(ch, settings, auth.organization_id, _redis_from_request(request)).status(
+        marketplace=marketplace
+    )
 
 
 @router.post("/run")
@@ -72,11 +77,12 @@ def get_sync_settings(
     settings: SettingsDependency,
     auth: AdminAuth,
     request: Request,
+    marketplace: str = "ym",
 ) -> dict[str, Any]:
     return {
         "items": SyncService(
             ch, settings, auth.organization_id, _redis_from_request(request)
-        ).get_settings()
+        ).get_settings(marketplace=marketplace)
     }
 
 
@@ -91,5 +97,8 @@ def update_sync_settings(
     return {
         "items": SyncService(
             ch, settings, auth.organization_id, _redis_from_request(request)
-        ).update_settings([item.model_dump() for item in payload.items])
+        ).update_settings(
+            [item.model_dump() for item in payload.items],
+            marketplace=payload.marketplace,
+        )
     }

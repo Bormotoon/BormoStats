@@ -277,10 +277,14 @@ class ArticleEconomicsTests(unittest.TestCase):
         self.assertEqual(sku_row["cogs"], 300.0)
         self.assertEqual(sku_row["marketing"], 25.0)
 
-        # Unallocated delta reconciliation: total net accrued across items must match 1300.0
+        # Fallback sales are preserved without dumping delta into unallocated.other_accruals;
+        # residual reconciliation difference on closed days is tracked in unreconciled_delta.
         total_net = sum(r["net_accrued"] for r in items)
-        self.assertAlmostEqual(total_net, 1300.0, places=2)
-        self.assertAlmostEqual(res["total"]["net_accrued"], 1300.0, places=2)
+        self.assertAlmostEqual(total_net, 1270.0, places=2)
+        self.assertAlmostEqual(res["total"]["net_accrued"], 1270.0, places=2)
+        self.assertAlmostEqual(unallocated_row["other_accruals"], 0.0, places=2)
+        self.assertAlmostEqual(res["unreconciled_delta"], 530.0, places=2)
+        self.assertEqual(res["finance_status"], "partial")
 
     def test_article_economics_ym_reconciliation(self):
         class MockResult:

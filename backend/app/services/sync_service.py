@@ -11,6 +11,7 @@ from typing import Any
 import structlog
 from app.core.config import Settings
 from app.services.task_queue import get_producer
+from app.services.tenancy import filter_active_accounts
 from clickhouse_connect.driver import Client
 from redis import Redis
 
@@ -75,6 +76,91 @@ YM_DATASETS: dict[str, dict[str, Any]] = {
     },
 }
 
+WB_DATASETS: dict[str, dict[str, Any]] = {
+    "stocks": {
+        "label": "Остатки на складах",
+        "task": "tasks.wb_collect.wb_stocks_snapshot",
+        "source": "wb_stocks",
+        "default_interval": 60,
+        "backfill": False,
+        "mandatory": False,
+    },
+    "orders": {
+        "label": "Заказы и продажи",
+        "task": "tasks.wb_collect.wb_sales_backfill_days",
+        "extra_tasks": ["tasks.wb_collect.wb_orders_backfill_days"],
+        "source": "wb_sales",
+        "default_interval": 30,
+        "backfill": True,
+        "mandatory": True,
+    },
+    "finance": {
+        "label": "Финансовый отчёт реализации (reportDetailByPeriod)",
+        "task": "tasks.wb_collect.wb_finance_report_backfill_days",
+        "source": "wb_finance_report",
+        "default_interval": 180,
+        "backfill": True,
+        "mandatory": True,
+    },
+    "funnel": {
+        "label": "Воронка продаж",
+        "task": "tasks.wb_collect.wb_funnel_backfill_days",
+        "source": "wb_funnel",
+        "default_interval": 180,
+        "backfill": True,
+        "mandatory": False,
+    },
+}
+
+OZON_DATASETS: dict[str, dict[str, Any]] = {
+    "stocks": {
+        "label": "Остатки на складах",
+        "task": "tasks.ozon_collect.ozon_stocks_snapshot",
+        "source": "ozon_stocks",
+        "default_interval": 60,
+        "backfill": False,
+        "mandatory": False,
+    },
+    "orders": {
+        "label": "Заказы и отправления FBO/FBS",
+        "task": "tasks.ozon_collect.ozon_postings_backfill_days",
+        "source": "ozon_postings",
+        "default_interval": 30,
+        "backfill": True,
+        "mandatory": True,
+    },
+    "finance": {
+        "label": "Финансовые транзакции",
+        "task": "tasks.ozon_collect.ozon_finance_backfill_days",
+        "source": "ozon_finance",
+        "default_interval": 180,
+        "backfill": True,
+        "mandatory": True,
+    },
+    "cis_buyouts": {
+        "label": "Отчёты о выкупах в СНГ",
+        "task": "tasks.ozon_collect.ozon_cis_buyouts_daily",
+        "source": "ozon_cis_buyouts_daily",
+        "default_interval": 180,
+        "backfill": True,
+        "mandatory": False,
+    },
+    "ads": {
+        "label": "Реклама Ozon Performance",
+        "task": "tasks.ozon_collect.ozon_ads_daily",
+        "source": "ozon_ads",
+        "default_interval": 180,
+        "backfill": True,
+        "mandatory": True,
+    },
+}
+
+DATASETS_BY_MARKETPLACE: dict[str, dict[str, dict[str, Any]]] = {
+    "ym": YM_DATASETS,
+    "wb": WB_DATASETS,
+    "ozon": OZON_DATASETS,
+}
+
 STATUS_LABELS_RU = {
     "not_run": "не запускался",
     "queued": "в очереди",
@@ -119,50 +205,28 @@ class SyncService:
         self._org = organization_id
         self._redis = redis_client
 
-    def status(self) -> dict[str, Any]:
-        runs_by_task: dict[str, dict[str, Any]] = {}
-        last_success_by_task: dict[str, str] = {}
-        try:
-            rows = self._ch.query(
-                "SELECT task_name, run_id, status, started_at, finished_at, rows_ingested,"
-                " message, meta_json"
-                " FROM sys_task_runs"
-                " WHERE startsWith(task_name, 'tasks.ym_collect.')"
-                " OR startsWith(task_name, 'tasks.transforms.')"
-                " OR startsWith(task_name, 'tasks.marts.')"
-                " ORDER BY finished_at DESC LIMIT 200"
-            ).result_rows
-            for tname, rid, st, st_at, fin_at, r_cnt, msg, meta_raw in rows:
-                tname_s = str(tname)
-                if tname_s not in runs_by_task:
-                    meta = {}
-                    if meta_raw:
-                        try:
-                            meta = json.loads(str(meta_raw))
-                        except Exception:
-                            meta = {}
-                    runs_by_task[tname_s] = {
-                        "run_id": str(rid),
-                        "status": _map_task_status(str(st)),
-                        "started_at": str(st_at) if st_at else None,
-                        "finished_at": str(fin_at) if fin_at else None,
-                        "rows_ingested": int(r_cnt or 0),
-                        "message": _sanitize_error(str(msg or "")),
-                        "meta": meta,
-                    }
-                if str(st) in {"success", "completed"} and tname_s not in last_success_by_task:
-                    last_success_by_task[tname_s] = str(fin_at) if fin_at else ""
-        except Exception:
-            LOGGER.exception("sync_status_query_failed", organization_id=self._org)
-
+    def _build_marketplace_status(
+        self,
+        marketplace: str,
+        runs_by_task: dict[str, dict[str, Any]],
+        last_success_by_task: dict[str, str],
+    ) -> dict[str, Any]:
+        catalog = DATASETS_BY_MARKETPLACE[marketplace]
         datasets_out: list[dict[str, Any]] = []
         mandatory_statuses: list[str] = []
-        for ds_key, cfg in YM_DATASETS.items():
+        for ds_key, cfg in catalog.items():
             task_name = cfg["task"]
-            recent_task = task_name.replace("_backfill_days", "_recent")
-            latest = runs_by_task.get(task_name) or runs_by_task.get(recent_task)
-            last_ok = (
-                last_success_by_task.get(task_name) or last_success_by_task.get(recent_task) or None
+            candidates = [
+                task_name,
+                task_name.replace("_backfill_days", "_recent"),
+                task_name.replace("_backfill_days", "_incremental"),
+                task_name.replace("_backfill_days", "_roll"),
+                task_name.replace("_backfill_days", ""),
+            ]
+            latest = next((runs_by_task[c] for c in candidates if c in runs_by_task), None)
+            last_ok = next(
+                (last_success_by_task[c] for c in candidates if last_success_by_task.get(c)),
+                None,
             )
             st = latest["status"] if latest else "not_run"
             meta = latest["meta"] if latest else {}
@@ -204,11 +268,86 @@ class SyncService:
             overall_label = "Обновлён частично (неполные данные)"
 
         return {
-            "marketplace": "ym",
+            "marketplace": marketplace,
             "overall_status": overall,
             "overall_label": overall_label,
             "datasets": datasets_out,
         }
+
+    def status(self, marketplace: str = "ym") -> dict[str, Any]:
+        if marketplace not in DATASETS_BY_MARKETPLACE:
+            raise ValueError(f"Неподдерживаемый маркетплейс: {marketplace}")
+        runs_by_task: dict[str, dict[str, Any]] = {}
+        last_success_by_task: dict[str, str] = {}
+        try:
+            rows = self._ch.query(
+                "SELECT task_name, run_id, status, started_at, finished_at, rows_ingested,"
+                " message, meta_json"
+                " FROM sys_task_runs"
+                " WHERE startsWith(task_name, 'tasks.ym_collect.')"
+                " OR startsWith(task_name, 'tasks.wb_collect.')"
+                " OR startsWith(task_name, 'tasks.ozon_collect.')"
+                " OR startsWith(task_name, 'tasks.transforms.')"
+                " OR startsWith(task_name, 'tasks.marts.')"
+                " ORDER BY finished_at DESC LIMIT 300"
+            ).result_rows
+            for tname, rid, st, st_at, fin_at, r_cnt, msg, meta_raw in rows:
+                tname_s = str(tname)
+                if tname_s not in runs_by_task:
+                    meta = {}
+                    if meta_raw:
+                        try:
+                            meta = json.loads(str(meta_raw))
+                        except Exception:
+                            meta = {}
+                    runs_by_task[tname_s] = {
+                        "run_id": str(rid),
+                        "status": _map_task_status(str(st)),
+                        "started_at": str(st_at) if st_at else None,
+                        "finished_at": str(fin_at) if fin_at else None,
+                        "rows_ingested": int(r_cnt or 0),
+                        "message": _sanitize_error(str(msg or "")),
+                        "meta": meta,
+                    }
+                if str(st) in {"success", "completed"} and tname_s not in last_success_by_task:
+                    last_success_by_task[tname_s] = str(fin_at) if fin_at else ""
+        except Exception:
+            LOGGER.exception("sync_status_query_failed", organization_id=self._org)
+
+        selected_status = self._build_marketplace_status(
+            marketplace, runs_by_task, last_success_by_task
+        )
+        summary = {}
+        for mp_code in DATASETS_BY_MARKETPLACE:
+            mp_res = (
+                selected_status
+                if mp_code == marketplace
+                else self._build_marketplace_status(mp_code, runs_by_task, last_success_by_task)
+            )
+            summary[mp_code] = {
+                "overall_status": mp_res["overall_status"],
+                "overall_label": mp_res["overall_label"],
+            }
+        selected_status["marketplaces_summary"] = summary
+        return selected_status
+
+    def _active_marketplaces(self) -> list[str]:
+        try:
+            rows = self._ch.query(
+                "SELECT marketplace, account_id FROM dim_account FINAL"
+                " WHERE organization_id = {oid:String}",
+                parameters={"oid": self._org},
+            ).result_rows
+            raw_accounts = [(str(r[0]), str(r[1])) for r in rows]
+            active_accounts = filter_active_accounts(self._ch, raw_accounts, self._org)
+            mps = list(
+                dict.fromkeys(mp for mp, _ in active_accounts if mp in DATASETS_BY_MARKETPLACE)
+            )
+            if mps:
+                return mps
+        except Exception:
+            pass
+        return ["ym", "wb", "ozon"]
 
     def run_sync(
         self,
@@ -219,10 +358,11 @@ class SyncService:
         date_to: date | None = None,
         days: int = 30,
     ) -> dict[str, Any]:
-        if marketplace != "ym":
+        if marketplace != "all" and marketplace not in DATASETS_BY_MARKETPLACE:
             raise ValueError(
                 f"Неподдерживаемый маркетплейс для ручной синхронизации: {marketplace}"
             )
+        target_mps = self._active_marketplaces() if marketplace == "all" else [marketplace]
         today = date.today()
         if date_from and date_to and date_to >= date_from:
             resolved_days = max(
@@ -234,64 +374,75 @@ class SyncService:
         else:
             resolved_days = max(1, min(days, 365))
 
-        selected = [d for d in datasets if d in YM_DATASETS]
-        if not selected:
-            selected = list(YM_DATASETS.keys())
-
         celery = get_producer(self._settings)
         results: list[dict[str, Any]] = []
         any_new_queued = False
+        any_backfill_selected = False
 
-        for ds in selected:
-            cfg = YM_DATASETS[ds]
-            lock_key = f"sync:run:{self._org}:{marketplace}:{ds}:{resolved_days}"
-            existing_run_id = None
-            if self._redis is not None:
-                try:
-                    raw_val = self._redis.get(lock_key)
-                    if raw_val:
-                        existing_run_id = (
-                            raw_val.decode("utf-8") if isinstance(raw_val, bytes) else str(raw_val)
-                        )
-                except Exception:
-                    existing_run_id = None
+        for mp_code in target_mps:
+            catalog = DATASETS_BY_MARKETPLACE[mp_code]
+            selected = [d for d in datasets if d in catalog]
+            if not selected:
+                selected = list(catalog.keys())
 
-            if existing_run_id:
+            for ds in selected:
+                cfg = catalog[ds]
+                if cfg["backfill"]:
+                    any_backfill_selected = True
+                lock_key = f"sync:run:{self._org}:{mp_code}:{ds}:{resolved_days}"
+                existing_run_id = None
+                if self._redis is not None:
+                    try:
+                        raw_val = self._redis.get(lock_key)
+                        if raw_val:
+                            existing_run_id = (
+                                raw_val.decode("utf-8")
+                                if isinstance(raw_val, bytes)
+                                else str(raw_val)
+                            )
+                    except Exception:
+                        existing_run_id = None
+
+                if existing_run_id:
+                    results.append(
+                        {
+                            "marketplace": mp_code,
+                            "dataset": ds,
+                            "label": cfg["label"],
+                            "status": "queued",
+                            "run_id": existing_run_id,
+                            "deduplicated": True,
+                            "message": "Задача уже выполняется или находится в очереди.",
+                        }
+                    )
+                    continue
+
+                task_kwargs: dict[str, Any] = {"days": resolved_days} if cfg["backfill"] else {}
+                if cfg["backfill"] and date_from is not None:
+                    task_kwargs["date_from"] = date_from.isoformat()
+                if cfg["backfill"] and date_to is not None:
+                    task_kwargs["date_to"] = date_to.isoformat()
+                run_id = str(uuid.uuid4())
+                if self._redis is not None:
+                    with contextlib.suppress(Exception):
+                        self._redis.set(lock_key, run_id, nx=True, ex=600)
+                celery.send_task(cfg["task"], kwargs=task_kwargs, task_id=run_id)
+                for extra_task in cfg.get("extra_tasks") or []:
+                    celery.send_task(extra_task, kwargs=task_kwargs)
+                any_new_queued = True
                 results.append(
                     {
+                        "marketplace": mp_code,
                         "dataset": ds,
                         "label": cfg["label"],
                         "status": "queued",
-                        "run_id": existing_run_id,
-                        "deduplicated": True,
-                        "message": "Задача уже выполняется или находится в очереди.",
+                        "run_id": run_id,
+                        "deduplicated": False,
+                        "message": "Задача поставлена в очередь.",
                     }
                 )
-                continue
 
-            task_kwargs: dict[str, Any] = {"days": resolved_days} if cfg["backfill"] else {}
-            if cfg["backfill"] and date_from is not None:
-                task_kwargs["date_from"] = date_from.isoformat()
-            if cfg["backfill"] and date_to is not None:
-                task_kwargs["date_to"] = date_to.isoformat()
-            run_id = str(uuid.uuid4())
-            if self._redis is not None:
-                with contextlib.suppress(Exception):
-                    self._redis.set(lock_key, run_id, nx=True, ex=600)
-            celery.send_task(cfg["task"], kwargs=task_kwargs, task_id=run_id)
-            any_new_queued = True
-            results.append(
-                {
-                    "dataset": ds,
-                    "label": cfg["label"],
-                    "status": "queued",
-                    "run_id": run_id,
-                    "deduplicated": False,
-                    "message": "Задача поставлена в очередь.",
-                }
-            )
-
-        if any_new_queued and any(YM_DATASETS[d]["backfill"] for d in selected):
+        if any_new_queued and any_backfill_selected:
             celery.send_task(
                 "tasks.transforms.transform_backfill_days",
                 kwargs={"days": resolved_days},
@@ -309,14 +460,17 @@ class SyncService:
             "runs": results,
         }
 
-    def get_settings(self) -> list[dict[str, Any]]:
+    def get_settings(self, marketplace: str = "ym") -> list[dict[str, Any]]:
+        if marketplace not in DATASETS_BY_MARKETPLACE:
+            raise ValueError(f"Неподдерживаемый маркетплейс: {marketplace}")
+        catalog = DATASETS_BY_MARKETPLACE[marketplace]
         saved: dict[str, dict[str, Any]] = {}
         try:
             rows = self._ch.query(
                 "SELECT dataset, enabled, interval_minutes, history_days, overlap_days, updated_at"
                 " FROM sys_sync_settings FINAL"
-                " WHERE organization_id = {oid:String} AND marketplace = 'ym'",
-                parameters={"oid": self._org},
+                " WHERE organization_id = {oid:String} AND marketplace = {mp:String}",
+                parameters={"oid": self._org, "mp": marketplace},
             ).named_results()
             for r in rows:
                 saved[str(r["dataset"])] = {
@@ -327,11 +481,15 @@ class SyncService:
                     "updated_at": str(r["updated_at"]),
                 }
         except Exception:
-            LOGGER.debug("sync_settings_read_fallback", organization_id=self._org)
+            LOGGER.debug(
+                "sync_settings_read_fallback",
+                organization_id=self._org,
+                marketplace=marketplace,
+            )
 
         return [
             {
-                "marketplace": "ym",
+                "marketplace": marketplace,
                 "dataset": ds,
                 "label": cfg["label"],
                 "enabled": saved.get(ds, {}).get("enabled", True),
@@ -342,14 +500,21 @@ class SyncService:
                 "overlap_days": saved.get(ds, {}).get("overlap_days", 3),
                 "updated_at": saved.get(ds, {}).get("updated_at"),
             }
-            for ds, cfg in YM_DATASETS.items()
+            for ds, cfg in catalog.items()
         ]
 
-    def update_settings(self, items: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    def update_settings(
+        self, items: list[dict[str, Any]], marketplace: str = "ym"
+    ) -> list[dict[str, Any]]:
+        if marketplace not in DATASETS_BY_MARKETPLACE:
+            raise ValueError(f"Неподдерживаемый маркетплейс: {marketplace}")
         now = datetime.now(UTC).replace(tzinfo=None)
         for item in items:
+            item_mp = str(item.get("marketplace") or marketplace)
+            if item_mp not in DATASETS_BY_MARKETPLACE:
+                continue
             ds = str(item.get("dataset") or "")
-            if ds not in YM_DATASETS:
+            if ds not in DATASETS_BY_MARKETPLACE[item_mp]:
                 continue
             enabled = 1 if item.get("enabled", True) else 0
             interval = max(15, min(int(item.get("interval_minutes", 60)), 1440))
@@ -359,10 +524,11 @@ class SyncService:
                 "INSERT INTO sys_sync_settings"
                 " (organization_id, marketplace, dataset, enabled, interval_minutes,"
                 " history_days, overlap_days, updated_at)"
-                " VALUES ({oid:String}, 'ym', {ds:String}, {en:UInt8}, {iv:UInt32},"
+                " VALUES ({oid:String}, {mp:String}, {ds:String}, {en:UInt8}, {iv:UInt32},"
                 " {hd:UInt16}, {od:UInt16}, {ts:DateTime})",
                 parameters={
                     "oid": self._org,
+                    "mp": item_mp,
                     "ds": ds,
                     "en": enabled,
                     "iv": interval,
@@ -371,4 +537,4 @@ class SyncService:
                     "ts": now,
                 },
             )
-        return self.get_settings()
+        return self.get_settings(marketplace=marketplace)

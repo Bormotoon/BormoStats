@@ -6,7 +6,7 @@ SELECT
   sum(a.impressions) AS impressions,
   sum(a.clicks) AS clicks,
   sum(a.cost) AS cost,
-  sum(a.cost_cash_rub) AS cost_cash_rub,
+  sum(if(a.cost_cash_rub = 0 AND a.cost_bonuses = 0 AND a.cost > 0, a.cost, a.cost_cash_rub)) AS cost_cash_rub,
   sum(a.cost_bonuses) AS cost_bonuses,
   sum(a.bonus_accrued) AS bonus_accrued,
   sum(a.bonus_compensated) AS bonus_compensated,

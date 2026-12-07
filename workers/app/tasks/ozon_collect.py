@@ -16,6 +16,12 @@ from app.utils.collection import collect_snapshot, insert_rows
 from app.utils.locking import LockNotAcquiredError, lock_scope
 from app.utils.metrics import observe_empty_payload
 from app.utils.runtime import get_ch_client, get_redis_client, log_task_run, new_run_context
+from app.utils.sync_control import (
+    ensure_marketplace_account_registered,
+    get_dataset_sync_settings,
+    handle_collector_rate_limit,
+    parse_optional_date,
+)
 from app.utils.watermarks import get_watermark, set_watermark
 
 from collectors.ozon import endpoints
@@ -194,8 +200,15 @@ def _log_capability_skip(
 # -- Postings tasks --
 
 
-def _collect_postings(account_id: str, from_ts: datetime | None = None) -> dict[str, Any]:
-    task_name = "tasks.ozon_collect.ozon_postings_incremental"
+def _collect_postings(
+    account_id: str,
+    from_ts: datetime | None = None,
+    to_ts: datetime | None = None,
+    *,
+    task_name: str = "tasks.ozon_collect.ozon_postings_incremental",
+    overlap_days: int | None = None,
+    backfill_days: int | None = None,
+) -> dict[str, Any]:
     run_id, started_at = new_run_context()
     ozon = _ozon_client()
     if ozon is None:
@@ -210,12 +223,18 @@ def _collect_postings(account_id: str, from_ts: datetime | None = None) -> dict[
         auto_renew=True,
     ):
         ch_client = get_ch_client()
+        ensure_marketplace_account_registered(ch_client, "ozon", account_id)
+        effective_from = from_ts
+        effective_to = to_ts or datetime.now(UTC)
         try:
-            watermark = from_ts or get_watermark(ch_client, "ozon_postings", account_id)
-            now_ts = datetime.now(UTC)
+            if effective_from is None:
+                wm = get_watermark(ch_client, "ozon_postings", account_id)
+                if overlap_days and overlap_days > 0:
+                    wm = wm - timedelta(days=overlap_days)
+                effective_from = wm
             records = ozon.postings_since(
-                from_ts=watermark,
-                to_ts=now_ts,
+                from_ts=effective_from,
+                to_ts=effective_to,
                 schemas=_postings_schemas(),
             )
             if not records:
@@ -235,7 +254,7 @@ def _collect_postings(account_id: str, from_ts: datetime | None = None) -> dict[
                 item_rows,
             )
 
-            set_watermark(ch_client, "ozon_postings", account_id, now_ts)
+            set_watermark(ch_client, "ozon_postings", account_id, effective_to)
             log_task_run(
                 ch_client,
                 task_name,
@@ -245,7 +264,33 @@ def _collect_postings(account_id: str, from_ts: datetime | None = None) -> dict[
                 inserted,
                 "ozon postings collected",
             )
-            return {"status": "success", "rows": inserted, "watermark": now_ts.isoformat()}
+            return {"status": "success", "rows": inserted, "watermark": effective_to.isoformat()}
+        except httpx.HTTPStatusError as exc:
+            if exc.response is not None and exc.response.status_code == 429:
+                return handle_collector_rate_limit(
+                    ch_client,
+                    redis_client,
+                    marketplace="ozon",
+                    exc=exc,
+                    task_name=task_name,
+                    run_id=run_id,
+                    started=started_at,
+                    source="ozon_postings",
+                    account_id=account_id,
+                    total_inserted=0,
+                    completed_from=None,
+                    completed_to=None,
+                    requested_from=effective_from.date() if effective_from else None,
+                    requested_to=effective_to.date(),
+                    watermark=False,
+                    retry_kwargs={"account_id": account_id},
+                    backfill_days=backfill_days,
+                )
+            if is_capability_error(exc):
+                _log_capability_skip(ch_client, task_name, run_id, started_at, "postings", exc)
+                return {"status": "skipped", "reason": "capability_unavailable"}
+            log_task_run(ch_client, task_name, run_id, started_at, "failed", 0, str(exc))
+            raise
         except Exception as exc:
             if is_capability_error(exc):
                 _log_capability_skip(ch_client, task_name, run_id, started_at, "postings", exc)
@@ -257,8 +302,16 @@ def _collect_postings(account_id: str, from_ts: datetime | None = None) -> dict[
 @shared_task(name="tasks.ozon_collect.ozon_postings_incremental")
 @credentials.marketplace_task("ozon")
 def ozon_postings_incremental(account_id: str = OZON_ACCOUNT_ID) -> dict[str, Any]:
+    ch_client = get_ch_client()
+    cfg = get_dataset_sync_settings(ch_client, "ozon", "orders")
+    if not cfg["enabled"]:
+        return {"status": "skipped", "reason": "disabled_in_sync_settings"}
     try:
-        return _collect_postings(account_id=account_id)
+        return _collect_postings(
+            account_id=account_id,
+            task_name="tasks.ozon_collect.ozon_postings_incremental",
+            overlap_days=cfg["overlap_days"],
+        )
     except LockNotAcquiredError:
         return {"status": "skipped", "reason": "lock_not_acquired"}
 
@@ -266,12 +319,31 @@ def ozon_postings_incremental(account_id: str = OZON_ACCOUNT_ID) -> dict[str, An
 @shared_task(name="tasks.ozon_collect.ozon_postings_backfill_days")
 @credentials.marketplace_task("ozon")
 def ozon_postings_backfill_days(
-    days: int = 14, account_id: str = OZON_ACCOUNT_ID
+    days: int = 14,
+    account_id: str = OZON_ACCOUNT_ID,
+    date_from: str | None = None,
+    date_to: str | None = None,
 ) -> dict[str, Any]:
-    safe_days = max(1, min(days, 730))
+    parsed_from = parse_optional_date(date_from)
+    parsed_to = parse_optional_date(date_to)
+    now_ts = datetime.now(UTC)
+    if parsed_from is not None:
+        end_d = parsed_to or now_ts.date()
+        start_d = min(parsed_from, end_d)
+        from_ts = datetime.combine(start_d, datetime.min.time(), tzinfo=UTC)
+        to_ts = datetime.combine(end_d, datetime.max.time(), tzinfo=UTC)
+        safe_days = max(1, (end_d - start_d).days + 1)
+    else:
+        safe_days = max(1, min(days, 730))
+        from_ts = now_ts - timedelta(days=safe_days)
+        to_ts = now_ts
     try:
         result = _collect_postings(
-            account_id=account_id, from_ts=datetime.now(UTC) - timedelta(days=safe_days)
+            account_id=account_id,
+            from_ts=from_ts,
+            to_ts=to_ts,
+            task_name="tasks.ozon_collect.ozon_postings_backfill_days",
+            backfill_days=safe_days,
         )
         result["days"] = safe_days
         return result
@@ -296,8 +368,15 @@ def _accrual_type_names(ozon: OzonApiClient) -> dict[int, str]:
         return {}
 
 
-def _collect_finance(account_id: str, from_day: date | None = None) -> dict[str, Any]:
-    task_name = "tasks.ozon_collect.ozon_finance_incremental"
+def _collect_finance(
+    account_id: str,
+    from_day: date | None = None,
+    to_day: date | None = None,
+    *,
+    task_name: str = "tasks.ozon_collect.ozon_finance_incremental",
+    overlap_days: int | None = None,
+    backfill_days: int | None = None,
+) -> dict[str, Any]:
     run_id, started_at = new_run_context()
     ozon = _ozon_client()
     if ozon is None:
@@ -312,19 +391,27 @@ def _collect_finance(account_id: str, from_day: date | None = None) -> dict[str,
         auto_renew=True,
     ):
         ch_client = get_ch_client()
-        try:
-            today = _ozon_today()
-            if from_day is None:
-                start_day = _finance_start_day(
-                    get_watermark(ch_client, "ozon_finance", account_id), today
-                )
-            else:
-                start_day = min(max(from_day, endpoints.FINANCE_ACCRUAL_EARLIEST_DAY), today)
-            type_names = _accrual_type_names(ozon)
+        ensure_marketplace_account_registered(ch_client, "ozon", account_id)
+        today = _ozon_today()
+        end_day = min(to_day or today, today)
+        if from_day is None:
+            wm = get_watermark(ch_client, "ozon_finance", account_id)
+            lookback = overlap_days if overlap_days is not None else FINANCE_LOOKBACK_DAYS
+            wm_start = wm.astimezone(OZON_TZ).date() - timedelta(days=lookback)
+            start_day = min(
+                max(wm_start, endpoints.FINANCE_ACCRUAL_EARLIEST_DAY),
+                end_day,
+            )
+        else:
+            start_day = min(max(from_day, endpoints.FINANCE_ACCRUAL_EARLIEST_DAY), end_day)
 
-            inserted = 0
+        inserted = 0
+        completed_from: date | None = None
+        completed_to: date | None = None
+        try:
+            type_names = _accrual_type_names(ozon)
             day = start_day
-            while day <= today:
+            while day <= end_day:
                 records = ozon.finance_accruals_for_day(day)
                 rows = parse_finance_accruals(
                     records, run_id=run_id, account_id=account_id, type_names=type_names
@@ -335,12 +422,15 @@ def _collect_finance(account_id: str, from_day: date | None = None) -> dict[str,
                     RAW_OZON_FINANCE_COLUMNS,
                     rows,
                 )
+                if completed_from is None:
+                    completed_from = day
+                completed_to = day
                 day += timedelta(days=1)
 
             # written once: watermarks share a second-precision updated_at, so several
             # writes per run would be ambiguous; re-reading after a failure is idempotent
-            today_start = datetime.combine(today, datetime.min.time(), tzinfo=OZON_TZ)
-            set_watermark(ch_client, "ozon_finance", account_id, today_start.astimezone(UTC))
+            end_start = datetime.combine(end_day, datetime.min.time(), tzinfo=OZON_TZ)
+            set_watermark(ch_client, "ozon_finance", account_id, end_start.astimezone(UTC))
 
             if inserted == 0:
                 observe_empty_payload("ozon_finance")
@@ -352,19 +442,45 @@ def _collect_finance(account_id: str, from_day: date | None = None) -> dict[str,
                 "success",
                 inserted,
                 "ozon finance accruals collected",
-                meta={"from_day": start_day.isoformat(), "to_day": today.isoformat()},
+                meta={"from_day": start_day.isoformat(), "to_day": end_day.isoformat()},
             )
             return {
                 "status": "success",
                 "rows": inserted,
                 "from_day": start_day.isoformat(),
-                "to_day": today.isoformat(),
+                "to_day": end_day.isoformat(),
             }
+        except httpx.HTTPStatusError as exc:
+            if exc.response is not None and exc.response.status_code == 429:
+                return handle_collector_rate_limit(
+                    ch_client,
+                    redis_client,
+                    marketplace="ozon",
+                    exc=exc,
+                    task_name=task_name,
+                    run_id=run_id,
+                    started=started_at,
+                    source="ozon_finance",
+                    account_id=account_id,
+                    total_inserted=inserted,
+                    completed_from=completed_from,
+                    completed_to=completed_to,
+                    requested_from=start_day,
+                    requested_to=end_day,
+                    watermark=True,
+                    retry_kwargs={"account_id": account_id},
+                    backfill_days=backfill_days,
+                )
+            if is_capability_error(exc):
+                _log_capability_skip(ch_client, task_name, run_id, started_at, "finance", exc)
+                return {"status": "skipped", "reason": "capability_unavailable"}
+            log_task_run(ch_client, task_name, run_id, started_at, "failed", inserted, str(exc))
+            raise
         except Exception as exc:
             if is_capability_error(exc):
                 _log_capability_skip(ch_client, task_name, run_id, started_at, "finance", exc)
                 return {"status": "skipped", "reason": "capability_unavailable"}
-            log_task_run(ch_client, task_name, run_id, started_at, "failed", 0, str(exc))
+            log_task_run(ch_client, task_name, run_id, started_at, "failed", inserted, str(exc))
             raise
 
 
@@ -483,19 +599,51 @@ def ozon_finance_balance_backfill_days(
 @shared_task(name="tasks.ozon_collect.ozon_finance_incremental")
 @credentials.marketplace_task("ozon")
 def ozon_finance_incremental(account_id: str = OZON_ACCOUNT_ID) -> dict[str, Any]:
+    ch_client = get_ch_client()
+    cfg = get_dataset_sync_settings(
+        ch_client,
+        "ozon",
+        "finance",
+        default_history_days=90,
+        default_overlap_days=FINANCE_LOOKBACK_DAYS,
+    )
+    if not cfg["enabled"]:
+        return {"status": "skipped", "reason": "disabled_in_sync_settings"}
     try:
-        return _collect_finance(account_id=account_id)
+        return _collect_finance(
+            account_id=account_id,
+            task_name="tasks.ozon_collect.ozon_finance_incremental",
+            overlap_days=cfg["overlap_days"],
+        )
     except LockNotAcquiredError:
         return {"status": "skipped", "reason": "lock_not_acquired"}
 
 
 @shared_task(name="tasks.ozon_collect.ozon_finance_backfill_days")
 @credentials.marketplace_task("ozon")
-def ozon_finance_backfill_days(days: int = 30, account_id: str = OZON_ACCOUNT_ID) -> dict[str, Any]:
-    safe_days = max(1, min(days, 730))
+def ozon_finance_backfill_days(
+    days: int = 30,
+    account_id: str = OZON_ACCOUNT_ID,
+    date_from: str | None = None,
+    date_to: str | None = None,
+) -> dict[str, Any]:
+    today = _ozon_today()
+    parsed_from = parse_optional_date(date_from)
+    parsed_to = parse_optional_date(date_to)
+    end_day = parsed_to or today
+    if parsed_from is not None:
+        start_day = min(parsed_from, end_day)
+        safe_days = max(1, (end_day - start_day).days + 1)
+    else:
+        safe_days = max(1, min(days, 730))
+        start_day = end_day - timedelta(days=safe_days)
     try:
         result = _collect_finance(
-            account_id=account_id, from_day=_ozon_today() - timedelta(days=safe_days)
+            account_id=account_id,
+            from_day=start_day,
+            to_day=end_day,
+            task_name="tasks.ozon_collect.ozon_finance_backfill_days",
+            backfill_days=safe_days,
         )
         result["days"] = safe_days
         return result
@@ -509,6 +657,12 @@ def ozon_finance_backfill_days(days: int = 30, account_id: str = OZON_ACCOUNT_ID
 @shared_task(name="tasks.ozon_collect.ozon_stocks_snapshot")
 @credentials.marketplace_task("ozon")
 def ozon_stocks_snapshot(account_id: str = OZON_ACCOUNT_ID) -> dict[str, Any]:
+    ch_client = get_ch_client()
+    cfg = get_dataset_sync_settings(ch_client, "ozon", "stocks")
+    if not cfg["enabled"]:
+        return {"status": "skipped", "reason": "disabled_in_sync_settings"}
+    ensure_marketplace_account_registered(ch_client, "ozon", account_id)
+
     ozon = _ozon_client()
     if ozon is None:
         return {"status": "skipped", "reason": "missing Ozon credentials"}
@@ -548,14 +702,27 @@ def ozon_stocks_snapshot(account_id: str = OZON_ACCOUNT_ID) -> dict[str, Any]:
 @shared_task(name="tasks.ozon_collect.ozon_ads_daily")
 @credentials.marketplace_task("ozon")
 def ozon_ads_daily(
-    target_day: str | None = None, account_id: str = OZON_ACCOUNT_ID
+    target_day: str | None = None,
+    account_id: str = OZON_ACCOUNT_ID,
+    date_from: str | None = None,
+    date_to: str | None = None,
+    days: int | None = None,
 ) -> dict[str, Any]:
     """Collect Performance API daily campaign stats (``target_day`` or the last days)."""
     task_name = "tasks.ozon_collect.ozon_ads_daily"
     run_id, started_at = new_run_context()
+    ch_client = get_ch_client()
+    if target_day is None and date_from is None and days is None:
+        cfg = get_dataset_sync_settings(ch_client, "ozon", "ads")
+        if not cfg["enabled"]:
+            return {"status": "skipped", "reason": "disabled_in_sync_settings"}
+        lookback_days = max(ADS_LOOKBACK_DAYS, cfg["overlap_days"])
+    else:
+        lookback_days = max(1, days or ADS_LOOKBACK_DAYS)
+    ensure_marketplace_account_registered(ch_client, "ozon", account_id)
+
     performance = _ozon_performance_client()
     if performance is None:
-        ch_client = get_ch_client()
         log_task_run(
             ch_client,
             task_name,
@@ -568,12 +735,17 @@ def ozon_ads_daily(
         )
         return {"status": "skipped", "reason": "missing_performance_credentials"}
 
+    parsed_from = parse_optional_date(date_from)
+    parsed_to = parse_optional_date(date_to)
     if target_day:
         from_day = to_day = date.fromisoformat(target_day)
+    elif parsed_from is not None:
+        to_day = parsed_to or (_ozon_today() - timedelta(days=1))
+        from_day = min(parsed_from, to_day)
     else:
         # statistics of the last days are still adjusted by Ozon, so they are re-read
         to_day = _ozon_today() - timedelta(days=1)
-        from_day = to_day - timedelta(days=ADS_LOOKBACK_DAYS - 1)
+        from_day = to_day - timedelta(days=lookback_days - 1)
 
     redis_client = get_redis_client()
     try:
@@ -818,20 +990,35 @@ def ozon_realization_monthly(
 @shared_task(name="tasks.ozon_collect.ozon_cis_buyouts_daily")
 @credentials.marketplace_task("ozon")
 def ozon_cis_buyouts_daily(
-    target_day: str | None = None, account_id: str = OZON_ACCOUNT_ID
+    target_day: str | None = None,
+    account_id: str = OZON_ACCOUNT_ID,
+    date_from: str | None = None,
+    date_to: str | None = None,
+    days: int | None = None,
 ) -> dict[str, Any]:
     task_name = "tasks.ozon_collect.ozon_cis_buyouts_daily"
     run_id, started_at = new_run_context()
-    ozon = _ozon_client()
     ch_client = get_ch_client()
+    if target_day is None and date_from is None and days is None:
+        cfg = get_dataset_sync_settings(ch_client, "ozon", "cis_buyouts")
+        if not cfg["enabled"]:
+            return {"status": "skipped", "reason": "disabled_in_sync_settings"}
+    ensure_marketplace_account_registered(ch_client, "ozon", account_id)
+
+    ozon = _ozon_client()
     if ozon is None:
         log_task_run(ch_client, task_name, run_id, started_at, "skipped", 0, "missing credentials")
         return {"status": "skipped", "reason": "missing_credentials"}
+    parsed_from = parse_optional_date(date_from)
+    parsed_to = parse_optional_date(date_to)
     if target_day:
         from_day = to_day = date.fromisoformat(target_day)
+    elif parsed_from is not None:
+        to_day = parsed_to or (_ozon_today() - timedelta(days=1))
+        from_day = min(parsed_from, to_day)
     else:
         to_day = _ozon_today() - timedelta(days=1)
-        from_day = to_day - timedelta(days=14)
+        from_day = to_day - timedelta(days=max(1, days or 14))
     try:
         with (
             lock_scope(

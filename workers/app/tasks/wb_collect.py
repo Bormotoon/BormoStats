@@ -8,11 +8,11 @@ from datetime import UTC, date, datetime, timedelta
 from typing import Any
 from zoneinfo import ZoneInfo
 
+import httpx
 from app.utils import marketplace_credentials as credentials
 from app.utils.celery_helpers import shared_task
 from app.utils.chunking import date_chunks
 from app.utils.collection import (
-    collect_backfill,
     collect_incremental,
     collect_snapshot,
     insert_rows,
@@ -21,6 +21,12 @@ from app.utils.collection import (
 from app.utils.locking import LockNotAcquiredError, lock_scope
 from app.utils.metrics import observe_empty_payload
 from app.utils.runtime import get_ch_client, get_redis_client, log_task_run, new_run_context
+from app.utils.sync_control import (
+    ensure_marketplace_account_registered,
+    get_dataset_sync_settings,
+    handle_collector_rate_limit,
+    parse_optional_date,
+)
 from app.utils.watermarks import set_watermark
 
 from collectors.wb import endpoints
@@ -150,15 +156,120 @@ def _wb_client(capability: str) -> WbApiClient | None:
 # -- Sales tasks --
 
 
+def _run_wb_daily_backfill(
+    *,
+    task_name: str,
+    source: str,
+    table: str,
+    columns: list[str],
+    account_id: str,
+    days: int,
+    date_from: str | None,
+    date_to: str | None,
+    fetch_day_fn: Any,
+    parse_fn: Any,
+) -> dict[str, Any]:
+    run_id, started_at = new_run_context()
+    ch_client = get_ch_client()
+    redis_client = get_redis_client()
+    ensure_marketplace_account_registered(ch_client, "wb", account_id)
+
+    today = datetime.now(UTC).date()
+    parsed_from = parse_optional_date(date_from)
+    parsed_to = parse_optional_date(date_to)
+    end_day = parsed_to or today
+    if parsed_from is not None:
+        start_day = min(parsed_from, end_day)
+    else:
+        safe_days = max(1, min(days, 90))
+        start_day = end_day - timedelta(days=safe_days - 1)
+
+    total_rows = 0
+    completed_from: date | None = None
+    completed_to: date | None = None
+    try:
+        with lock_scope(
+            redis_client=redis_client,
+            source=source,
+            account_id=account_id,
+            ttl_seconds=1200,
+            auto_renew=True,
+        ) as lock:
+            day_cursor = start_day
+            while day_cursor <= end_day:
+                lock.ensure_held()
+                records = fetch_day_fn(day_cursor)
+                rows = parse_fn(records, run_id=run_id, account_id=account_id)
+                if not rows:
+                    observe_empty_payload(source)
+                total_rows += insert_rows(ch_client, table, columns, rows)
+                if completed_from is None:
+                    completed_from = day_cursor
+                completed_to = day_cursor
+                day_cursor += timedelta(days=1)
+
+            log_task_run(
+                ch_client,
+                task_name,
+                run_id,
+                started_at,
+                "success",
+                total_rows,
+                f"{source} backfill {start_day.isoformat()}..{end_day.isoformat()}",
+            )
+            return {
+                "status": "success",
+                "rows": total_rows,
+                "from_day": start_day.isoformat(),
+                "to_day": end_day.isoformat(),
+            }
+    except LockNotAcquiredError:
+        return {"status": "skipped", "reason": "lock_not_acquired"}
+    except httpx.HTTPStatusError as exc:
+        if exc.response is not None and exc.response.status_code == 429:
+            return handle_collector_rate_limit(
+                ch_client,
+                redis_client,
+                marketplace="wb",
+                exc=exc,
+                task_name=task_name,
+                run_id=run_id,
+                started=started_at,
+                source=source,
+                account_id=account_id,
+                total_inserted=total_rows,
+                completed_from=completed_from,
+                completed_to=completed_to,
+                requested_from=start_day,
+                requested_to=end_day,
+                watermark=False,
+                retry_kwargs={"account_id": account_id},
+                backfill_days=days,
+            )
+        log_task_run(ch_client, task_name, run_id, started_at, "failed", total_rows, str(exc))
+        raise
+    except Exception as exc:
+        log_task_run(ch_client, task_name, run_id, started_at, "failed", total_rows, str(exc))
+        raise
+
+
 @shared_task(name="tasks.wb_collect.wb_sales_incremental")
 @credentials.marketplace_task("wb")
 def wb_sales_incremental(account_id: str = WB_ACCOUNT_ID) -> dict[str, Any]:
+    ch_client = get_ch_client()
+    cfg = get_dataset_sync_settings(ch_client, "wb", "orders")
+    if not cfg["enabled"]:
+        return {"status": "skipped", "reason": "disabled_in_sync_settings"}
+    ensure_marketplace_account_registered(ch_client, "wb", account_id)
+
     wb = _wb_client("statistics")
     if wb is None:
         return {"status": "skipped", "reason": "missing WB tokens"}
 
+    overlap = timedelta(days=cfg["overlap_days"])
+
     def fetch(watermark: datetime) -> list[dict[str, Any]]:
-        return wb.sales_since(watermark)
+        return wb.sales_since(watermark - overlap)
 
     return wrap_task(
         collect_incremental,
@@ -174,24 +285,27 @@ def wb_sales_incremental(account_id: str = WB_ACCOUNT_ID) -> dict[str, Any]:
 
 @shared_task(name="tasks.wb_collect.wb_sales_backfill_days")
 @credentials.marketplace_task("wb")
-def wb_sales_backfill_days(days: int = 14, account_id: str = WB_ACCOUNT_ID) -> dict[str, Any]:
+def wb_sales_backfill_days(
+    days: int = 14,
+    account_id: str = WB_ACCOUNT_ID,
+    date_from: str | None = None,
+    date_to: str | None = None,
+) -> dict[str, Any]:
     wb = _wb_client("statistics")
     if wb is None:
         return {"status": "skipped", "reason": "missing WB tokens"}
 
-    def fetch(day_cursor: date) -> list[dict[str, Any]]:
-        return wb.sales_for_day(day_cursor)
-
-    return collect_backfill(
+    return _run_wb_daily_backfill(
         task_name="tasks.wb_collect.wb_sales_backfill_days",
         source="wb_sales",
+        table="raw_wb_sales",
+        columns=RAW_WB_SALES_COLUMNS,
         account_id=account_id,
         days=days,
-        max_days=90,
-        fetch_day_fn=fetch,
+        date_from=date_from,
+        date_to=date_to,
+        fetch_day_fn=wb.sales_for_day,
         parse_fn=parse_sales,
-        columns=RAW_WB_SALES_COLUMNS,
-        table="raw_wb_sales",
     )
 
 
@@ -201,12 +315,20 @@ def wb_sales_backfill_days(days: int = 14, account_id: str = WB_ACCOUNT_ID) -> d
 @shared_task(name="tasks.wb_collect.wb_orders_incremental")
 @credentials.marketplace_task("wb")
 def wb_orders_incremental(account_id: str = WB_ACCOUNT_ID) -> dict[str, Any]:
+    ch_client = get_ch_client()
+    cfg = get_dataset_sync_settings(ch_client, "wb", "orders")
+    if not cfg["enabled"]:
+        return {"status": "skipped", "reason": "disabled_in_sync_settings"}
+    ensure_marketplace_account_registered(ch_client, "wb", account_id)
+
     wb = _wb_client("statistics")
     if wb is None:
         return {"status": "skipped", "reason": "missing WB tokens"}
 
+    overlap = timedelta(days=cfg["overlap_days"])
+
     def fetch(watermark: datetime) -> list[dict[str, Any]]:
-        return wb.orders_since(watermark)
+        return wb.orders_since(watermark - overlap)
 
     return wrap_task(
         collect_incremental,
@@ -222,24 +344,27 @@ def wb_orders_incremental(account_id: str = WB_ACCOUNT_ID) -> dict[str, Any]:
 
 @shared_task(name="tasks.wb_collect.wb_orders_backfill_days")
 @credentials.marketplace_task("wb")
-def wb_orders_backfill_days(days: int = 14, account_id: str = WB_ACCOUNT_ID) -> dict[str, Any]:
+def wb_orders_backfill_days(
+    days: int = 14,
+    account_id: str = WB_ACCOUNT_ID,
+    date_from: str | None = None,
+    date_to: str | None = None,
+) -> dict[str, Any]:
     wb = _wb_client("statistics")
     if wb is None:
         return {"status": "skipped", "reason": "missing WB tokens"}
 
-    def fetch(day_cursor: date) -> list[dict[str, Any]]:
-        return wb.orders_for_day(day_cursor)
-
-    return collect_backfill(
+    return _run_wb_daily_backfill(
         task_name="tasks.wb_collect.wb_orders_backfill_days",
         source="wb_orders",
+        table="raw_wb_orders",
+        columns=RAW_WB_ORDERS_COLUMNS,
         account_id=account_id,
         days=days,
-        max_days=90,
-        fetch_day_fn=fetch,
+        date_from=date_from,
+        date_to=date_to,
+        fetch_day_fn=wb.orders_for_day,
         parse_fn=parse_orders,
-        columns=RAW_WB_ORDERS_COLUMNS,
-        table="raw_wb_orders",
     )
 
 
@@ -249,6 +374,12 @@ def wb_orders_backfill_days(days: int = 14, account_id: str = WB_ACCOUNT_ID) -> 
 @shared_task(name="tasks.wb_collect.wb_stocks_snapshot")
 @credentials.marketplace_task("wb")
 def wb_stocks_snapshot(account_id: str = WB_ACCOUNT_ID) -> dict[str, Any]:
+    ch_client = get_ch_client()
+    cfg = get_dataset_sync_settings(ch_client, "wb", "stocks")
+    if not cfg["enabled"]:
+        return {"status": "skipped", "reason": "disabled_in_sync_settings"}
+    ensure_marketplace_account_registered(ch_client, "wb", account_id)
+
     wb = _wb_client("analytics")
     if wb is None:
         return {"status": "skipped", "reason": "missing WB tokens"}
@@ -275,14 +406,23 @@ def wb_stocks_snapshot(account_id: str = WB_ACCOUNT_ID) -> dict[str, Any]:
 def wb_funnel_roll(account_id: str = WB_ACCOUNT_ID) -> dict[str, Any]:
     task_name = "tasks.wb_collect.wb_funnel_roll"
     run_id, started_at = new_run_context()
+    ch_client = get_ch_client()
+    cfg = get_dataset_sync_settings(ch_client, "wb", "funnel")
+    if not cfg["enabled"]:
+        return {"status": "skipped", "reason": "disabled_in_sync_settings"}
+    ensure_marketplace_account_registered(ch_client, "wb", account_id)
+
     wb = _wb_client("analytics")
     if wb is None:
         return {"status": "skipped", "reason": "missing WB tokens"}
 
     to_day = datetime.now(UTC).date()
-    from_day = to_day - timedelta(days=7)
+    from_day = to_day - timedelta(days=max(7, cfg["overlap_days"]))
 
     redis_client = get_redis_client()
+    inserted = 0
+    completed_from: date | None = None
+    completed_to: date | None = None
     try:
         with lock_scope(
             redis_client=redis_client,
@@ -291,53 +431,92 @@ def wb_funnel_roll(account_id: str = WB_ACCOUNT_ID) -> dict[str, Any]:
             ttl_seconds=1200,
             auto_renew=True,
         ) as lock:
-            ch_client = get_ch_client()
-            try:
-                inserted = 0
-                for chunk_from, chunk_to in date_chunks(from_day, to_day, chunk_days=3):
-                    lock.ensure_held()
-                    records = wb.funnel_daily(from_day=chunk_from, to_day=chunk_to)
-                    rows = parse_funnel(records, run_id=run_id, account_id=account_id)
-                    if not rows:
-                        observe_empty_payload("wb_funnel")
-                    inserted += insert_rows(
-                        ch_client,
-                        "raw_wb_funnel_daily",
-                        RAW_WB_FUNNEL_COLUMNS,
-                        rows,
-                    )
-                log_task_run(
+            for chunk_from, chunk_to in date_chunks(from_day, to_day, chunk_days=3):
+                lock.ensure_held()
+                records = wb.funnel_daily(from_day=chunk_from, to_day=chunk_to)
+                rows = parse_funnel(records, run_id=run_id, account_id=account_id)
+                if not rows:
+                    observe_empty_payload("wb_funnel")
+                inserted += insert_rows(
                     ch_client,
-                    task_name,
-                    run_id,
-                    started_at,
-                    "success",
-                    inserted,
-                    "wb funnel hourly roll (7-day window)",
+                    "raw_wb_funnel_daily",
+                    RAW_WB_FUNNEL_COLUMNS,
+                    rows,
                 )
-                return {"status": "success", "rows": inserted}
-            except Exception as exc:
-                log_task_run(ch_client, task_name, run_id, started_at, "failed", 0, str(exc))
-                raise
+                if completed_from is None:
+                    completed_from = chunk_from
+                completed_to = chunk_to
+            log_task_run(
+                ch_client,
+                task_name,
+                run_id,
+                started_at,
+                "success",
+                inserted,
+                "wb funnel hourly roll",
+            )
+            return {"status": "success", "rows": inserted}
     except LockNotAcquiredError:
         return {"status": "skipped", "reason": "lock_not_acquired"}
+    except httpx.HTTPStatusError as exc:
+        if exc.response is not None and exc.response.status_code == 429:
+            return handle_collector_rate_limit(
+                ch_client,
+                redis_client,
+                marketplace="wb",
+                exc=exc,
+                task_name=task_name,
+                run_id=run_id,
+                started=started_at,
+                source="wb_funnel",
+                account_id=account_id,
+                total_inserted=inserted,
+                completed_from=completed_from,
+                completed_to=completed_to,
+                requested_from=from_day,
+                requested_to=to_day,
+                watermark=False,
+                retry_kwargs={"account_id": account_id},
+            )
+        log_task_run(ch_client, task_name, run_id, started_at, "failed", inserted, str(exc))
+        raise
+    except Exception as exc:
+        log_task_run(ch_client, task_name, run_id, started_at, "failed", inserted, str(exc))
+        raise
 
 
 @shared_task(name="tasks.wb_collect.wb_funnel_backfill_days")
 @credentials.marketplace_task("wb")
-def wb_funnel_backfill_days(days: int = 14, account_id: str = WB_ACCOUNT_ID) -> dict[str, Any]:
-    safe_days = max(1, min(days, 364))
+def wb_funnel_backfill_days(
+    days: int = 14,
+    account_id: str = WB_ACCOUNT_ID,
+    date_from: str | None = None,
+    date_to: str | None = None,
+) -> dict[str, Any]:
     task_name = "tasks.wb_collect.wb_funnel_backfill_days"
     run_id, started_at = new_run_context()
     wb = _wb_client("analytics")
     if wb is None:
         return {"status": "skipped", "reason": "missing WB tokens"}
 
-    now_day = datetime.now(UTC).date()
-    start_day = now_day - timedelta(days=safe_days)
-    total_rows = 0
     ch_client = get_ch_client()
     redis_client = get_redis_client()
+    ensure_marketplace_account_registered(ch_client, "wb", account_id)
+
+    now_day = datetime.now(UTC).date()
+    parsed_from = parse_optional_date(date_from)
+    parsed_to = parse_optional_date(date_to)
+    end_day = parsed_to or now_day
+    if parsed_from is not None:
+        start_day = min(parsed_from, end_day)
+        safe_days = max(1, (end_day - start_day).days + 1)
+    else:
+        safe_days = max(1, min(days, 364))
+        start_day = end_day - timedelta(days=safe_days)
+
+    total_rows = 0
+    completed_from: date | None = None
+    completed_to: date | None = None
     try:
         with lock_scope(
             redis_client=redis_client,
@@ -346,7 +525,7 @@ def wb_funnel_backfill_days(days: int = 14, account_id: str = WB_ACCOUNT_ID) -> 
             ttl_seconds=1200,
             auto_renew=True,
         ) as lock:
-            for chunk_from, chunk_to in date_chunks(start_day, now_day, chunk_days=3):
+            for chunk_from, chunk_to in date_chunks(start_day, end_day, chunk_days=3):
                 lock.ensure_held()
                 records = wb.funnel_daily(from_day=chunk_from, to_day=chunk_to)
                 rows = parse_funnel(records, run_id=run_id, account_id=account_id)
@@ -358,6 +537,9 @@ def wb_funnel_backfill_days(days: int = 14, account_id: str = WB_ACCOUNT_ID) -> 
                     RAW_WB_FUNNEL_COLUMNS,
                     rows,
                 )
+                if completed_from is None:
+                    completed_from = chunk_from
+                completed_to = chunk_to
 
             log_task_run(
                 ch_client,
@@ -371,6 +553,29 @@ def wb_funnel_backfill_days(days: int = 14, account_id: str = WB_ACCOUNT_ID) -> 
             return {"status": "success", "rows": total_rows, "days": safe_days}
     except LockNotAcquiredError:
         return {"status": "skipped", "reason": "lock_not_acquired"}
+    except httpx.HTTPStatusError as exc:
+        if exc.response is not None and exc.response.status_code == 429:
+            return handle_collector_rate_limit(
+                ch_client,
+                redis_client,
+                marketplace="wb",
+                exc=exc,
+                task_name=task_name,
+                run_id=run_id,
+                started=started_at,
+                source="wb_funnel",
+                account_id=account_id,
+                total_inserted=total_rows,
+                completed_from=completed_from,
+                completed_to=completed_to,
+                requested_from=start_day,
+                requested_to=end_day,
+                watermark=False,
+                retry_kwargs={"account_id": account_id},
+                backfill_days=days,
+            )
+        log_task_run(ch_client, task_name, run_id, started_at, "failed", total_rows, str(exc))
+        raise
     except Exception as exc:
         log_task_run(ch_client, task_name, run_id, started_at, "failed", total_rows, str(exc))
         raise
@@ -383,36 +588,56 @@ def _moscow_today() -> date:
     return datetime.now(MOSCOW_TZ).date()
 
 
-def _collect_sales_report(account_id: str, from_day: date) -> dict[str, Any]:
-    task_name = "tasks.wb_collect.wb_finance_report"
+def _collect_sales_report(
+    account_id: str,
+    from_day: date,
+    to_day: date | None = None,
+    *,
+    task_name: str = "tasks.wb_collect.wb_finance_report",
+    backfill_days: int | None = None,
+) -> dict[str, Any]:
     run_id, started_at = new_run_context()
     wb = _wb_client("finance")
     if wb is None:
         return {"status": "skipped", "reason": "missing WB tokens"}
 
     ch_client = get_ch_client()
+    redis_client = get_redis_client()
+    ensure_marketplace_account_registered(ch_client, "wb", account_id)
+
     today = _moscow_today()
-    start_day = min(max(from_day, endpoints.SALES_REPORT_EARLIEST_DAY), today)
+    end_day = min(to_day or today, today)
+    start_day = min(max(from_day, endpoints.SALES_REPORT_EARLIEST_DAY), end_day)
+
+    inserted = 0
+    completed_from: date | None = None
+    completed_to: date | None = None
     try:
         with lock_scope(
-            redis_client=get_redis_client(),
+            redis_client=redis_client,
             source="wb_finance_report",
             account_id=account_id,
             ttl_seconds=1800,
             auto_renew=True,
-        ):
-            lines = wb.sales_report_lines(start_day, today)
-            rows = parse_sales_report_lines(lines, run_id=run_id, account_id=account_id)
-            if not rows:
-                observe_empty_payload("wb_finance_report")
-            inserted = insert_rows(
-                ch_client, "raw_wb_sales_report", RAW_WB_SALES_REPORT_COLUMNS, rows
-            )
+        ) as lock:
+            for chunk_from, chunk_to in date_chunks(start_day, end_day, chunk_days=7):
+                lock.ensure_held()
+                lines = wb.sales_report_lines(chunk_from, chunk_to)
+                rows = parse_sales_report_lines(lines, run_id=run_id, account_id=account_id)
+                if not rows:
+                    observe_empty_payload("wb_finance_report")
+                inserted += insert_rows(
+                    ch_client, "raw_wb_sales_report", RAW_WB_SALES_REPORT_COLUMNS, rows
+                )
+                if completed_from is None:
+                    completed_from = chunk_from
+                completed_to = chunk_to
+
             set_watermark(
                 ch_client,
                 "wb_finance_report",
                 account_id,
-                datetime.combine(today, datetime.min.time(), tzinfo=MOSCOW_TZ).astimezone(UTC),
+                datetime.combine(end_day, datetime.min.time(), tzinfo=MOSCOW_TZ).astimezone(UTC),
             )
             log_task_run(
                 ch_client,
@@ -422,18 +647,42 @@ def _collect_sales_report(account_id: str, from_day: date) -> dict[str, Any]:
                 "success",
                 inserted,
                 "wb realization report collected",
-                meta={"from_day": start_day.isoformat(), "to_day": today.isoformat()},
+                meta={"from_day": start_day.isoformat(), "to_day": end_day.isoformat()},
             )
             return {
                 "status": "success",
                 "rows": inserted,
                 "from_day": start_day.isoformat(),
-                "to_day": today.isoformat(),
+                "to_day": end_day.isoformat(),
             }
     except LockNotAcquiredError:
         return {"status": "skipped", "reason": "lock_not_acquired"}
+    except httpx.HTTPStatusError as exc:
+        if exc.response is not None and exc.response.status_code == 429:
+            return handle_collector_rate_limit(
+                ch_client,
+                redis_client,
+                marketplace="wb",
+                exc=exc,
+                task_name=task_name,
+                run_id=run_id,
+                started=started_at,
+                source="wb_finance_report",
+                account_id=account_id,
+                total_inserted=inserted,
+                completed_from=completed_from,
+                completed_to=completed_to,
+                requested_from=start_day,
+                requested_to=end_day,
+                watermark=True,
+                retry_kwargs={"account_id": account_id},
+                backfill_days=backfill_days,
+                min_retry_seconds=60,
+            )
+        log_task_run(ch_client, task_name, run_id, started_at, "failed", inserted, str(exc))
+        raise
     except Exception as exc:
-        log_task_run(ch_client, task_name, run_id, started_at, "failed", 0, str(exc))
+        log_task_run(ch_client, task_name, run_id, started_at, "failed", inserted, str(exc))
         raise
     finally:
         wb.close()
@@ -442,18 +691,49 @@ def _collect_sales_report(account_id: str, from_day: date) -> dict[str, Any]:
 @shared_task(name="tasks.wb_collect.wb_finance_report")
 @credentials.marketplace_task("wb")
 def wb_finance_report(account_id: str = WB_ACCOUNT_ID) -> dict[str, Any]:
+    ch_client = get_ch_client()
+    cfg = get_dataset_sync_settings(
+        ch_client,
+        "wb",
+        "finance",
+        default_history_days=180,
+        default_overlap_days=SALES_REPORT_LOOKBACK_DAYS,
+    )
+    if not cfg["enabled"]:
+        return {"status": "skipped", "reason": "disabled_in_sync_settings"}
+    lookback = max(SALES_REPORT_LOOKBACK_DAYS, cfg["overlap_days"])
     return _collect_sales_report(
-        account_id, _moscow_today() - timedelta(days=SALES_REPORT_LOOKBACK_DAYS)
+        account_id,
+        _moscow_today() - timedelta(days=lookback),
+        task_name="tasks.wb_collect.wb_finance_report",
     )
 
 
 @shared_task(name="tasks.wb_collect.wb_finance_report_backfill_days")
 @credentials.marketplace_task("wb")
 def wb_finance_report_backfill_days(
-    days: int = 30, account_id: str = WB_ACCOUNT_ID
+    days: int = 30,
+    account_id: str = WB_ACCOUNT_ID,
+    date_from: str | None = None,
+    date_to: str | None = None,
 ) -> dict[str, Any]:
-    safe_days = max(1, min(days, 730))
-    result = _collect_sales_report(account_id, _moscow_today() - timedelta(days=safe_days))
+    today = _moscow_today()
+    parsed_from = parse_optional_date(date_from)
+    parsed_to = parse_optional_date(date_to)
+    end_day = parsed_to or today
+    if parsed_from is not None:
+        start_day = min(parsed_from, end_day)
+        safe_days = max(1, (end_day - start_day).days + 1)
+    else:
+        safe_days = max(1, min(days, 730))
+        start_day = end_day - timedelta(days=safe_days)
+    result = _collect_sales_report(
+        account_id,
+        start_day,
+        end_day,
+        task_name="tasks.wb_collect.wb_finance_report_backfill_days",
+        backfill_days=safe_days,
+    )
     result["days"] = safe_days
     return result
 

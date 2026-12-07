@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import calendar
+import contextlib
 import json
 import os
 from collections import defaultdict
@@ -167,9 +168,43 @@ class ArticleEconomicsService:
         covered_cis: set[tuple[str, date]] = set()
         cis_missing_days: list[str] = []
         cis_complete = True
+        total_req_days = max(1, (date_to - date_from).days + 1)
+        unreconciled_delta_total = ZERO
+        unreconciled_breakdown: dict[str, float] = {}
+        unattributed_ops: dict[tuple[str, str], dict[str, Decimal]] = defaultdict(
+            lambda: defaultdict(lambda: ZERO)
+        )
+        mp_finance_status: dict[str, str] = {}
+        mp_last_finance_at: dict[str, str | None] = {}
+        mp_finance_error_msg: dict[str, str | None] = {}
+        source_coverage: dict[str, dict[str, str]] = {}
+
+        def _inspect_task_rate_limit(
+            task_prefix: str, rate_limit_msg: str, default_fail_msg: str
+        ) -> tuple[str | None, str | None]:
+            try:
+                run_rows = self.ch.query(
+                    "SELECT status, finished_at, meta_json, message FROM sys_task_runs"
+                    " WHERE startsWith(task_name, {prefix:String})"
+                    " ORDER BY finished_at DESC LIMIT 1",
+                    parameters={"prefix": task_prefix},
+                ).result_rows
+                if run_rows:
+                    r_status, _r_finished, _r_meta, r_msg = run_rows[0]
+                    if str(r_status) in {"rate_limited", "partial"}:
+                        return str(r_status), rate_limit_msg
+                    if str(r_status) == "failed":
+                        return None, str(r_msg or default_fail_msg)
+            except Exception:
+                pass
+            return None, None
 
         # Ozon branch
         ozon_accounts = [aid for mp, aid in accounts if mp == "ozon"]
+        ozon_finance_days: dict[str, set[date]] = defaultdict(set)
+        ozon_finance_rows_by_acc: dict[str, int] = defaultdict(int)
+        ozon_sales_loaded = False
+        ozon_ads_loaded = False
         if ozon_accounts:
             ozon_params = {**params, "ozon_accounts": ozon_accounts}
             ops_sql = """SELECT account_id, payload FROM raw_ozon_finance_ops FINAL
@@ -183,7 +218,58 @@ class ArticleEconomicsService:
                 with stream:
                     for block in stream:
                         for acc_id, raw in block:
-                            engines[("ozon", str(acc_id))].add(json.loads(raw, parse_float=Decimal))
+                            acc_str = str(acc_id)
+                            payload = json.loads(raw, parse_float=Decimal)
+                            engines[("ozon", acc_str)].add(payload)
+                            ozon_finance_rows_by_acc[acc_str] += 1
+                            op_date_raw = str(payload.get("date") or "")[:10]
+                            if len(op_date_raw) == 10:
+                                with contextlib.suppress(ValueError):
+                                    ozon_finance_days[acc_str].add(date.fromisoformat(op_date_raw))
+                            posting = payload.get("posting") or {}
+                            has_sku = any(
+                                str(p.get("sku") or "").strip()
+                                for p in (posting.get("products") or [])
+                            )
+                            non_item = payload.get("non_item_fee")
+                            if non_item:
+                                amt = -number(non_item.get("accrued"))
+                                if amt != ZERO:
+                                    op_name = str(
+                                        non_item.get("type_name")
+                                        or non_item.get("title")
+                                        or payload.get("operation_type_name")
+                                        or payload.get("operation_type")
+                                        or "Услуга Ozon"
+                                    )
+                                    lbl = f"{op_name} ({op_date_raw})" if op_date_raw else op_name
+                                    unattributed_ops[("ozon", acc_str)][lbl] += amt
+                            for fee in (payload.get("container_fees") or {}).get("fees") or []:
+                                amt = -number(fee.get("accrued"))
+                                if amt != ZERO:
+                                    op_name = str(
+                                        fee.get("type_name")
+                                        or fee.get("title")
+                                        or payload.get("operation_type_name")
+                                        or "Услуга Ozon"
+                                    )
+                                    lbl = f"{op_name} ({op_date_raw})" if op_date_raw else op_name
+                                    unattributed_ops[("ozon", acc_str)][lbl] += amt
+                            if (
+                                not has_sku
+                                and not non_item
+                                and not ((payload.get("container_fees") or {}).get("fees") or [])
+                                and not ((payload.get("item_fees") or {}).get("fees") or [])
+                            ):
+                                amt = -number(payload.get("total_amount"))
+                                if amt != ZERO:
+                                    op_name = str(
+                                        payload.get("operation_type_name")
+                                        or payload.get("operation_type")
+                                        or "Прочее начисление Ozon"
+                                    )
+                                    lbl = f"{op_name} ({op_date_raw})" if op_date_raw else op_name
+                                    unattributed_ops[("ozon", acc_str)][lbl] += amt
             except Exception:
                 LOGGER.exception(
                     "article_economics_ozon_ops_failed",
@@ -311,6 +397,7 @@ class ArticleEconomicsService:
             )
             try:
                 for row in self.ch.query(ad_sql, parameters=ozon_params).result_rows:
+                    ozon_ads_loaded = True
                     sku_ads_by_acc[str(row[0])].append(row[1:])
             except Exception:
                 LOGGER.exception(
@@ -331,11 +418,114 @@ class ArticleEconomicsService:
                 linked_ads_by_key[("ozon", aid)] = linked_ads
                 matched_campaigns_by_key[("ozon", aid)] = matched_campaigns
 
+            # Check Ozon sales presence (for missing finance diagnostics)
+            try:
+                ozon_sales_cnt = self.ch.query(
+                    "SELECT count() FROM stg_sales FINAL"
+                    " WHERE marketplace = 'ozon' AND account_id IN {ozon_accounts:Array(String)}"
+                    " AND day BETWEEN {start:Date} AND {stop:Date}",
+                    parameters=ozon_params,
+                ).result_rows
+                if ozon_sales_cnt and int(ozon_sales_cnt[0][0] or 0) > 0:
+                    ozon_sales_loaded = True
+            except Exception:
+                pass
+
+            # Reconcile Ozon with mrt_finance_daily & check completeness
+            ozon_finance_status = "complete"
+            ozon_last_finance_at: str | None = None
+            ozon_finance_error_msg: str | None = None
+            ozon_fin_by_acc: dict[str, dict[str, Any]] = {}
+            try:
+                ozon_fin_sql = (
+                    "SELECT account_id, sum(net_accrued) AS total_net_accrued,"
+                    " count() AS fin_days, maxOrNull(day) AS last_day"
+                    " FROM mrt_finance_daily FINAL"
+                    " WHERE marketplace = 'ozon' AND account_id IN {ozon_accounts:Array(String)}"
+                    " AND day BETWEEN {start:Date} AND {stop:Date}"
+                    " GROUP BY account_id"
+                )
+                for fin_row in self.ch.query(ozon_fin_sql, parameters=ozon_params).named_results():
+                    aid_val = str(fin_row.get("account_id") or ozon_accounts[0])
+                    ozon_fin_by_acc[aid_val] = fin_row
+                    if fin_row.get("last_day"):
+                        ozon_last_finance_at = str(fin_row["last_day"])
+            except Exception:
+                LOGGER.exception(
+                    "article_economics_ozon_finance_reconcile_failed",
+                    organization_id=self.org,
+                    accounts=ozon_accounts,
+                )
+                warnings.append("Не удалось сверить начисления Ozon с mrt_finance_daily.")
+
+            rl_status, rl_msg = _inspect_task_rate_limit(
+                "tasks.ozon_collect.ozon_finance",
+                "Финансовый отчёт Ozon ожидает лимита API (HTTP 429); данные за период неполные.",
+                "Ошибка загрузки финансового отчёта Ozon.",
+            )
+            if rl_status:
+                ozon_finance_status = rl_status
+                ozon_finance_error_msg = rl_msg
+            elif rl_msg:
+                ozon_finance_error_msg = rl_msg
+
+            for aid_val in ozon_accounts:
+                eng = engines[("ozon", aid_val)]
+                fin_row = ozon_fin_by_acc.get(aid_val)
+                fin_days = int((fin_row or {}).get("fin_days") or 0)
+                target_net = (
+                    Decimal(str(fin_row["total_net_accrued"]))
+                    if fin_row and fin_row.get("total_net_accrued") is not None
+                    else ZERO
+                )
+                raw_fin_rows = ozon_finance_rows_by_acc.get(aid_val, 0)
+                if raw_fin_rows == 0 and (fin_days == 0 or target_net == ZERO):
+                    if eng.raw_total != ZERO or ozon_sales_loaded:
+                        if ozon_finance_status == "complete":
+                            ozon_finance_status = "missing"
+                        if not ozon_finance_error_msg:
+                            ozon_finance_error_msg = (
+                                "Финансовые транзакции Ozon за выбранный период не загружены."
+                            )
+                    continue
+                if (
+                    len(ozon_finance_days.get(aid_val, set())) < total_req_days
+                    and fin_days < total_req_days
+                    and ozon_finance_status == "complete"
+                ):
+                    ozon_finance_status = "partial"
+                    if not ozon_finance_error_msg:
+                        covered_oz_cnt = len(ozon_finance_days.get(aid_val, set()))
+                        ozon_finance_error_msg = (
+                            f"Финансовые транзакции Ozon покрывают "
+                            f"{covered_oz_cnt} из {total_req_days} дн. периода."
+                        )
+                if fin_days > 0 or target_net != ZERO:
+                    delta = target_net - eng.raw_total
+                    if abs(delta) > Decimal("0.01"):
+                        unreconciled_delta_total += delta
+                        unreconciled_breakdown[f"ozon:{aid_val}"] = float(delta)
+
+            mp_finance_status["ozon"] = ozon_finance_status
+            mp_last_finance_at["ozon"] = ozon_last_finance_at
+            mp_finance_error_msg["ozon"] = ozon_finance_error_msg
+            source_coverage["ozon"] = {
+                "orders": "loaded"
+                if (ozon_sales_loaded or any(ozon_finance_rows_by_acc.values()))
+                else "missing",
+                "finance": ozon_finance_status,
+                "cis": "loaded" if cis_complete else "partial",
+                "ads": "loaded" if ozon_ads_loaded else "missing",
+            }
+
         # WB branch
         wb_accounts = [aid for mp, aid in accounts if mp == "wb"]
         if wb_accounts:
             wb_params = {**params, "wb_accounts": wb_accounts}
             wb_report_days: dict[str, set[date]] = defaultdict(set)
+            wb_fallback_net_by_acc: dict[str, Decimal] = defaultdict(lambda: ZERO)
+            wb_sales_loaded = False
+            wb_ads_loaded = False
 
             wb_sql = (
                 "SELECT day, account_id, payload FROM raw_wb_sales_report FINAL"
@@ -352,7 +542,23 @@ class ArticleEconomicsService:
                     raw_p = r["payload"]
                     p = json.loads(raw_p, parse_float=Decimal) if isinstance(raw_p, str) else raw_p
                     if isinstance(p, dict):
-                        engines[("wb", aid_val)].add_wb_realization_row(p)
+                        eng_wb = engines[("wb", aid_val)]
+                        raw_before = eng_wb.raw_total
+                        eng_wb.add_wb_realization_row(p)
+                        nm_id_raw = str(p.get("nm_id") or p.get("nmId") or "").strip()
+                        if not nm_id_raw or nm_id_raw == "0":
+                            unalloc_impact = raw_before - eng_wb.raw_total
+                            if unalloc_impact != ZERO:
+                                oper_name = str(
+                                    p.get("supplier_oper_name")
+                                    or p.get("sellerOperName")
+                                    or p.get("doc_type_name")
+                                    or p.get("docTypeName")
+                                    or "Прочая операция WB"
+                                ).strip()
+                                unattributed_ops[("wb", aid_val)][
+                                    f"{oper_name} ({day_val.isoformat()})"
+                                ] += unalloc_impact
             except Exception:
                 LOGGER.exception(
                     "article_economics_wb_sales_report_failed",
@@ -394,6 +600,7 @@ class ArticleEconomicsService:
                         wb_sales_sql,
                         parameters={**wb_params, "missing_days": missing_wb_days},
                     ).named_results():
+                        wb_sales_loaded = True
                         aid_val = str(r["account_id"])
                         day_val = r["day"]
                         if isinstance(day_val, str):
@@ -415,8 +622,10 @@ class ArticleEconomicsService:
                             sales_rev = raw_rev if raw_q >= ZERO else ZERO
                             returns_q = abs(raw_q) if raw_q < ZERO else ZERO
                             returns_rev = abs(raw_rev) if raw_q < ZERO else ZERO
+                        eng_wb = engines[("wb", aid_val)]
+                        raw_before = eng_wb.raw_total
                         if sales_q > ZERO or sales_rev != ZERO:
-                            engines[("wb", aid_val)].add_standardized_sale(
+                            eng_wb.add_standardized_sale(
                                 sku=str(r["product_id"]),
                                 qty=sales_q,
                                 revenue=sales_rev,
@@ -426,7 +635,7 @@ class ArticleEconomicsService:
                                 logistics=log_unit * sales_q,
                             )
                         if returns_q > ZERO or returns_rev != ZERO:
-                            engines[("wb", aid_val)].add_standardized_sale(
+                            eng_wb.add_standardized_sale(
                                 sku=str(r["product_id"]),
                                 qty=-returns_q,
                                 revenue=-returns_rev,
@@ -435,6 +644,7 @@ class ArticleEconomicsService:
                                 acquiring=ZERO,
                                 logistics=ZERO,
                             )
+                        wb_fallback_net_by_acc[aid_val] += eng_wb.raw_total - raw_before
                 except Exception:
                     LOGGER.exception(
                         "article_economics_wb_fallback_failed",
@@ -446,9 +656,15 @@ class ArticleEconomicsService:
                     errors.append(msg)
 
             # Reconcile with mrt_finance_daily.net_accrued per account
+            # (never dump fallback delta into other_accruals)
             reconciled_wb: set[str] = set()
+            wb_finance_status = "complete"
+            wb_last_finance_at: str | None = None
+            wb_finance_error_msg: str | None = None
+            wb_fin_by_acc: dict[str, dict[str, Any]] = {}
             wb_fin_sql = (
-                "SELECT account_id, sum(net_accrued) AS total_net_accrued "
+                "SELECT account_id, sum(net_accrued) AS total_net_accrued,"
+                " count() AS fin_days, maxOrNull(day) AS last_day "
                 "FROM mrt_finance_daily FINAL "
                 "WHERE marketplace = 'wb' AND account_id IN {wb_accounts:Array(String)} "
                 "AND day BETWEEN {start:Date} AND {stop:Date} "
@@ -459,19 +675,9 @@ class ArticleEconomicsService:
                     if fin_row.get("total_net_accrued") is None:
                         continue
                     aid_val = str(fin_row.get("account_id") or wb_accounts[0])
-                    eng = engines[("wb", aid_val)]
-                    target_net = Decimal(str(fin_row["total_net_accrued"]))
-                    if (
-                        not wb_report_days.get(aid_val)
-                        and target_net == ZERO
-                        and eng.raw_total != ZERO
-                    ):
-                        continue
-                    delta = target_net - eng.raw_total
-                    if abs(delta) > ZERO:
-                        eng.rows["unallocated"]["other_accruals"] -= delta
-                        eng.raw_total += delta
-                    reconciled_wb.add(aid_val)
+                    wb_fin_by_acc[aid_val] = fin_row
+                    if fin_row.get("last_day"):
+                        wb_last_finance_at = str(fin_row["last_day"])
             except Exception:
                 LOGGER.exception(
                     "article_economics_wb_finance_reconcile_failed",
@@ -479,6 +685,64 @@ class ArticleEconomicsService:
                     accounts=wb_accounts,
                 )
                 warnings.append("Не удалось сверить начисления WB с mrt_finance_daily.")
+
+            rl_status, rl_msg = _inspect_task_rate_limit(
+                "tasks.wb_collect.wb_finance",
+                "Финансовый отчёт реализации Wildberries ожидает лимита API (HTTP 429); "
+                "данные за период неполные.",
+                "Ошибка загрузки отчёта реализации Wildberries.",
+            )
+            if rl_status:
+                wb_finance_status = rl_status
+                wb_finance_error_msg = rl_msg
+            elif rl_msg:
+                wb_finance_error_msg = rl_msg
+
+            for aid_val in wb_accounts:
+                eng = engines[("wb", aid_val)]
+                fin_row = wb_fin_by_acc.get(aid_val)
+                fin_days = int((fin_row or {}).get("fin_days") or 0)
+                target_net = (
+                    Decimal(str(fin_row["total_net_accrued"]))
+                    if fin_row and fin_row.get("total_net_accrued") is not None
+                    else ZERO
+                )
+                covered_days_count = len(wb_report_days.get(aid_val, set()))
+                # Rule 1: Missing realization report -> never reconcile against 0
+                if covered_days_count == 0 and (fin_days == 0 or target_net == ZERO):
+                    if eng.raw_total != ZERO or wb_sales_loaded:
+                        if wb_finance_status == "complete":
+                            wb_finance_status = "missing"
+                        if not wb_finance_error_msg:
+                            wb_finance_error_msg = (
+                                "Отчёт реализации Wildberries (reportDetailByPeriod) за выбранный "
+                                "период не загружен. Показаны расчётные данные по продажам и "
+                                "тарифам."
+                            )
+                    continue
+                # Rule 2: Partial weekly realization report + fallback days
+                if covered_days_count < total_req_days and (
+                    wb_fallback_net_by_acc[aid_val] != ZERO or fin_days < total_req_days
+                ):
+                    if wb_finance_status == "complete":
+                        wb_finance_status = "partial"
+                    if not wb_finance_error_msg:
+                        wb_finance_error_msg = (
+                            f"Отчёт реализации Wildberries покрывает {covered_days_count} из "
+                            f"{total_req_days} дн. периода; за незакрытые дни показаны расчётные "
+                            f"данные по продажам и тарифам."
+                        )
+                # Rule 3: Compare target_net ONLY against realization part (exclude fallback sales!)
+                realization_net = eng.raw_total - wb_fallback_net_by_acc[aid_val]
+                delta = target_net - realization_net
+                if abs(delta) > Decimal("0.01"):
+                    unreconciled_delta_total += delta
+                    unreconciled_breakdown[f"wb:{aid_val}"] = float(delta)
+                reconciled_wb.add(aid_val)
+
+            mp_finance_status["wb"] = wb_finance_status
+            mp_last_finance_at["wb"] = wb_last_finance_at
+            mp_finance_error_msg["wb"] = wb_finance_error_msg
 
             for aid in wb_accounts:
                 allocated_by_key[("wb", aid)] = engines[("wb", aid)].allocate()
@@ -494,6 +758,7 @@ class ArticleEconomicsService:
                     "GROUP BY account_id, product_id"
                 )
                 for r in self.ch.query(wb_perf_sql, parameters=wb_params).named_results():
+                    wb_ads_loaded = True
                     aid_val = str(r.get("account_id") or wb_accounts[0])
                     amt = number(r["cost"])
                     if amt:
@@ -509,6 +774,7 @@ class ArticleEconomicsService:
                 for r in self.ch.query(wb_total_ads_sql, parameters=wb_params).named_results():
                     if r.get("total_cost") is None:
                         continue
+                    wb_ads_loaded = True
                     aid_val = str(r.get("account_id") or wb_accounts[0])
                     tot_ads = number(r["total_cost"])
                     linked = wb_ads_linked_by_acc[aid_val]
@@ -529,6 +795,12 @@ class ArticleEconomicsService:
 
             for aid in wb_accounts:
                 linked_ads_by_key[("wb", aid)] = wb_ads_linked_by_acc[aid]
+            wb_orders_loaded = wb_sales_loaded or any(wb_report_days.values())
+            source_coverage["wb"] = {
+                "orders": "loaded" if wb_orders_loaded else "missing",
+                "finance": wb_finance_status,
+                "ads": "loaded" if wb_ads_loaded else "missing",
+            }
 
         # YM branch
         ym_accounts = [aid for mp, aid in accounts if mp == "ym"]
@@ -537,8 +809,6 @@ class ArticleEconomicsService:
         ym_finance_error_msg: str | None = None
         ym_ads_loaded = False
         ym_orders_loaded = False
-        unreconciled_delta_total = ZERO
-        unreconciled_breakdown: dict[str, float] = {}
         ym_unattributed_ops: dict[str, dict[str, Decimal]] = defaultdict(
             lambda: defaultdict(lambda: ZERO)
         )
@@ -854,6 +1124,14 @@ class ArticleEconomicsService:
 
             for aid in ym_accounts:
                 linked_ads_by_key[("ym", aid)] = ym_ads_linked_by_acc[aid]
+            mp_finance_status["ym"] = ym_finance_status
+            mp_last_finance_at["ym"] = ym_last_finance_at
+            mp_finance_error_msg["ym"] = ym_finance_error_msg
+            source_coverage["ym"] = {
+                "orders": "loaded" if ym_orders_loaded else "missing",
+                "finance": ym_finance_status,
+                "ads": "loaded" if ym_ads_loaded else "missing",
+            }
 
         # 6. Taxes: scoped per marketplace/account
         rate = number(os.getenv("PNL_TAX_RATE_PCT", "8"))
@@ -1107,12 +1385,32 @@ class ArticleEconomicsService:
             for k, v in alloc.items():
                 combined_unattributed[k] = combined_unattributed.get(k, 0.0) + float(v)
 
+        costs_status = "complete" if not missing else "partial"
+        for mp_key in source_coverage:
+            source_coverage[mp_key]["costs"] = costs_status
+
+        status_priority = {"rate_limited": 0, "missing": 1, "partial": 2, "complete": 3}
+        active_statuses = [mp_finance_status[m] for m in marketplaces if m in mp_finance_status]
+        combined_finance_status = (
+            min(active_statuses, key=lambda s: status_priority.get(s, 99))
+            if active_statuses
+            else "complete"
+        )
+        combined_last_finance_at = next(
+            (mp_last_finance_at[m] for m in marketplaces if mp_last_finance_at.get(m)),
+            None,
+        )
+        combined_finance_error_msg = (
+            " ".join(
+                dict.fromkeys(
+                    mp_err for m in marketplaces if (mp_err := mp_finance_error_msg.get(m))
+                )
+            )
+            or None
+        )
+
         overall_status = (
-            "error"
-            if errors
-            else "incomplete"
-            if (ym_accounts and ym_finance_status != "complete")
-            else "ok"
+            "error" if errors else "incomplete" if combined_finance_status != "complete" else "ok"
         )
         unattributed_op_breakdown: dict[str, float] = {}
         for aid in ym_accounts:
@@ -1121,23 +1419,30 @@ class ArticleEconomicsService:
                 unattributed_op_breakdown[key] = unattributed_op_breakdown.get(key, 0.0) + float(
                     op_amt
                 )
+        for (u_mp, u_aid), ops_dict in unattributed_ops.items():
+            for op_label, op_amt in ops_dict.items():
+                key = op_label if len(accounts) == 1 else f"{u_mp.upper()} {u_aid}: {op_label}"
+                unattributed_op_breakdown[key] = unattributed_op_breakdown.get(key, 0.0) + float(
+                    op_amt
+                )
 
         return {
             "status": overall_status,
             "errors": errors,
             "marketplaces": marketplaces,
-            "finance_status": ym_finance_status if ym_accounts else "complete",
-            "last_finance_report_at": ym_last_finance_at,
-            "finance_error_message": ym_finance_error_msg,
+            "finance_status": combined_finance_status,
+            "last_finance_report_at": combined_last_finance_at,
+            "finance_error_message": combined_finance_error_msg,
             "unreconciled_delta": float(unreconciled_delta_total),
             "unreconciled_breakdown": unreconciled_breakdown,
             "unattributed_breakdown": unattributed_op_breakdown,
+            "source_coverage": source_coverage,
             "ym_sources": (
                 {
                     "orders": "loaded" if ym_orders_loaded else "missing",
                     "finance": ym_finance_status,
                     "ads": "loaded" if ym_ads_loaded else "missing",
-                    "costs": "complete" if not missing else "partial",
+                    "costs": costs_status,
                 }
                 if ym_accounts
                 else None

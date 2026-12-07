@@ -420,29 +420,58 @@ class DailyPnlService:
         elif missing_in_period:
             finance_status = "partial"
 
-        if finance_status != "complete" and any(mp == "ym" for mp, _ in accounts):
-            try:
-                run_rows = self.ch.query(
-                    "SELECT status, finished_at, message FROM sys_task_runs"
-                    " WHERE startsWith(task_name, 'tasks.ym_collect.ym_finance')"
-                    " ORDER BY finished_at DESC LIMIT 1"
-                ).result_rows
-                if run_rows:
-                    r_status, r_finished, r_msg = run_rows[0]
-                    if str(r_status) in {"rate_limited", "partial"}:
-                        finance_status = str(r_status)
-                        finance_error_message = (
-                            "Финансовый отчёт Яндекс Маркета ожидает лимита API (HTTP 420); "
-                            "расчёт прибыли отложен до дозагрузки."
-                        )
-                    elif str(r_status) == "failed":
-                        finance_error_message = str(
-                            r_msg or "Ошибка загрузки финансового отчёта Яндекс Маркета."
-                        )
-                    if r_finished and last_finance_report_at is None:
-                        last_finance_report_at = str(r_finished)
-            except Exception:
-                pass
+        if finance_status != "complete":
+            mp_task_specs = (
+                (
+                    "ym",
+                    "tasks.ym_collect.ym_finance",
+                    "Финансовый отчёт Яндекс Маркета ожидает лимита API (HTTP 420); "
+                    "расчёт прибыли отложен до дозагрузки.",
+                    "Ошибка загрузки финансового отчёта Яндекс Маркета.",
+                ),
+                (
+                    "wb",
+                    "tasks.wb_collect.wb_finance",
+                    "Финансовый отчёт реализации Wildberries (reportDetailByPeriod) ожидает "
+                    "лимита API (HTTP 429); расчёт прибыли отложен до дозагрузки.",
+                    "Ошибка загрузки финансового отчёта Wildberries.",
+                ),
+                (
+                    "ozon",
+                    "tasks.ozon_collect.ozon_finance",
+                    "Финансовый отчёт Ozon ожидает лимита API (HTTP 429); "
+                    "расчёт прибыли отложен до дозагрузки.",
+                    "Ошибка загрузки финансового отчёта Ozon.",
+                ),
+            )
+            active_mps = {mp for mp, _ in accounts}
+            rate_msgs: list[str] = []
+            fail_msgs: list[str] = []
+            for mp_code, task_prefix, rl_msg, def_fail_msg in mp_task_specs:
+                if mp_code not in active_mps:
+                    continue
+                try:
+                    run_rows = self.ch.query(
+                        "SELECT status, finished_at, message FROM sys_task_runs"
+                        " WHERE startsWith(task_name, {prefix:String})"
+                        " ORDER BY finished_at DESC LIMIT 1",
+                        parameters={"prefix": task_prefix},
+                    ).result_rows
+                    if run_rows:
+                        r_status, r_finished, r_msg = run_rows[0]
+                        if str(r_status) in {"rate_limited", "partial"}:
+                            finance_status = str(r_status)
+                            rate_msgs.append(rl_msg)
+                        elif str(r_status) == "failed":
+                            fail_msgs.append(str(r_msg or def_fail_msg))
+                        if r_finished and last_finance_report_at is None:
+                            last_finance_report_at = str(r_finished)
+                except Exception:
+                    pass
+            if rate_msgs:
+                finance_error_message = " ".join(rate_msgs)
+            elif fail_msgs:
+                finance_error_message = " ".join(fail_msgs)
         if (
             finance_status == "missing"
             and not finance_error_message
