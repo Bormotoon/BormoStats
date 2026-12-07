@@ -104,8 +104,8 @@ starts in **dry-run**, and requires an explicit global switch (`MARKETPLACE_ACTI
 
 ### 🗄️ Data Platform & Integrations
 
-- **Incremental collectors** with watermarks (`sys_watermarks`), exponential retries, circuit breaker, and secret redaction across `wb`, `ozon`, and `ym` Celery queues
-- **Three-layer ClickHouse warehouse**: `raw_*` → `stg_*` → `mrt_*` (51 versioned migrations with verified rollback scripts)
+- **Incremental collectors** with watermarks (`sys_watermarks`), exponential retries, circuit breaker, resumable backfill on API rate limits (`HTTP 429`/`420`), per-account sync controls, and secret redaction across `wb`, `ozon`, and `ym` Celery queues
+- **Three-layer ClickHouse warehouse**: `raw_*` → `stg_*` → `mrt_*` (55 versioned migrations with verified rollback scripts)
 - **Git-like History Store (`/#/history`)**: append-only archive (`hist_objects`, `hist_commits`, `hist_refs`, `hist_changes`) of every product-card snapshot and every ingested raw row — inspect the exact state of any card or report at any Moscow timestamp
 - **PIM (`/#/pim`)**: product catalog, brands, categories, inline editing, and AI SEO description generator for WB, Ozon, and YM
 - **Integrations (`/#/integrations`)**: unified stock push endpoint (`POST /api/v1/integrations/stock/update`) for 1C / МойСклад (supporting YM `grouped` and `partner` warehouse modes) and HMAC-signed webhooks

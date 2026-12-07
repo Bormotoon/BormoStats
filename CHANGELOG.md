@@ -3,6 +3,50 @@
 All notable changes to this project are documented here. The project follows
 [Semantic Versioning](https://semver.org/); database migrations are listed per release.
 
+## [1.4.0] — 2026-12-08
+
+**Owner Onboarding & Managed Marketplace Connections** (no `.env` token editing required on fresh
+installs), **Resumable Rate-Limit Recovery & Per-Account Sync Controls** across Wildberries, Ozon,
+and Yandex Market, **Multi-Phase Security, Finance & UI Hardening (Phases 0–4)**, and a full
+**Supply-Chain & Dependency Refresh** (Python, Frontend, Docker images, and GitHub Actions with
+zero open Dependabot or Code Scanning alerts).
+
+Upgrading: take a ClickHouse backup first (`make backup`), then apply migrations `0052`–`0055`
+(`make migrate`) and rebuild the stack (`make up`).
+
+### Added
+
+- **Owner Onboarding, Password Recovery & Managed Marketplace Connections (Migrations `0052`–`0053`)**:
+  - First-run owner setup wizard using `ADMIN_API_KEY`, password login/recovery, and session
+    generation invalidation (`0053_password_session_generation`).
+  - **Settings → Marketplace Connections** (`0052_marketplace_connections`): enter, rotate, or
+    disconnect Wildberries, Ozon, and Yandex Market API credentials encrypted at rest in ClickHouse
+    without restarting services.
+- **Scale Data Reliability, Rate-Limit Resume & Sync Controls (Migrations `0054`–`0055`)**:
+  - Resumable pagination/backfill on Wildberries `HTTP 429` and Yandex Market `HTTP 420` rate
+    limits, per-account sync settings, and economics reconciliation across WB, Ozon, and YM.
+  - Corrected `raw_ozon_funnel_import` ordering (`0054_funnel_import_order_by`) and added YM sync
+    controls and ads bonus split (`0055_ym_sync_and_ads_bonuses`).
+
+### Changed & Fixed
+
+- **Security & Infrastructure Hardening**:
+  - Tightened CSP headers, isolated Celery queues, added Redis lock TTLs and kill-switch guards,
+    synchronized cross-worker auth cache invalidation via Redis `auth_epoch`, added dynamic
+    `Retry-After` rate limiting on sensitive endpoints, restricted `dim_product_cost` fallback to
+    `organization_id == 'default'`, and isolated LLM review prompts with `<review>` tags.
+- **Finance, Collectors & Frontend**:
+  - Fixed unit economics, 1% tax rate calculation, sales funnel queries, `Europe/Moscow` date
+    alignment for `finance_balance` `as_of` and WB collectors, Ozon batching/locks, circuit-breaker
+    4xx handling, and Pricing/DataTable/i18n UI issues.
+- **Supply Chain & Dependencies**:
+  - Updated Python (`httpx` 0.29.0, `pydantic` 2.14.4, `PyYAML` 6.0.4, `redis` 8.2.0, `uvicorn`
+    0.55.0, `ruff` 0.17.6, `filelock` 4.3.0), Frontend (`react-router-dom` 7.18.7, `recharts`
+    3.11.3, `postcss` 8.5.34, `vite` 8.4.1), Docker base images (`nginx:1.31.9-alpine`,
+    `clickhouse/clickhouse-server:26.3.70.5`, `redis:8.12.0`), and CI actions, plus added a
+    time-boxed waiver for Windows-only `CVE-2026-107784` in `.grype.yaml` and
+    `security/vulnerability-waivers.yml`.
+
 ## [1.3.0] — 2026-11-04
 
 Full **Yandex Market (`ym`)** support with complete feature parity alongside Wildberries and Ozon;
