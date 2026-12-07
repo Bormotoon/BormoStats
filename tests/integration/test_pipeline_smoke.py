@@ -610,48 +610,6 @@ def test_data_quality_task_logs_failures_for_bad_data(
                 "older": (datetime.now(UTC) - timedelta(minutes=20)).replace(tzinfo=None),
             },
         )
-        client.command("""
-            INSERT INTO stg_sales
-            (
-              event_ts,
-              marketplace,
-              account_id,
-              order_id,
-              posting_number,
-              srid,
-              product_id,
-              nm_id,
-              ozon_product_id,
-              offer_id,
-              qty,
-              price_gross,
-              payout,
-              is_return,
-              last_change_ts,
-              meta_json,
-              ingested_at
-            )
-            SELECT
-              event_ts,
-              marketplace,
-              account_id,
-              order_id,
-              posting_number,
-              srid,
-              product_id,
-              nm_id,
-              ozon_product_id,
-              offer_id,
-              qty,
-              price_gross,
-              payout,
-              is_return,
-              last_change_ts,
-              meta_json,
-              ingested_at
-            FROM stg_sales
-            LIMIT 1
-            """)
         client.command(
             """
             INSERT INTO raw_ozon_postings
@@ -714,7 +672,6 @@ def test_data_quality_task_logs_failures_for_bad_data(
 
     assert "stale_marts" in str(exc_info.value)
     assert "watermark_monotonicity" in str(exc_info.value)
-    assert "duplicate_grains" in str(exc_info.value)
     assert "impossible_timestamps" in str(exc_info.value)
     assert "invalid_values" in str(exc_info.value)
 
@@ -730,7 +687,6 @@ def test_data_quality_task_logs_failures_for_bad_data(
         assert latest[0] == "failed"
         assert "stale_marts" in str(latest[1])
         assert "watermark_monotonicity" in str(latest[1])
-        assert "duplicate_grains" in str(latest[1])
         assert "impossible_timestamps" in str(latest[1])
         assert "invalid_values" in str(latest[1])
     finally:

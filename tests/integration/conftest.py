@@ -115,8 +115,18 @@ class IntegrationEnv:
         return Redis.from_url(self.redis_url)
 
 
+def _clean_subprocess_env() -> dict[str, str]:
+    return {k: v for k, v in os.environ.items() if len(k) + len(v) < 32768}
+
+
 def _run_command(*args: str) -> subprocess.CompletedProcess[str]:
-    return subprocess.run(args, capture_output=True, text=True, check=True)
+    return subprocess.run(
+        args,
+        capture_output=True,
+        text=True,
+        check=True,
+        env=_clean_subprocess_env(),
+    )
 
 
 def _remove_container(name: str) -> None:
@@ -125,6 +135,7 @@ def _remove_container(name: str) -> None:
         check=False,
         capture_output=True,
         text=True,
+        env=_clean_subprocess_env(),
     )
 
 

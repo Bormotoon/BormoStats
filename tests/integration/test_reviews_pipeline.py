@@ -154,8 +154,13 @@ def test_reviews_sync_auto_and_manual_replies(
 
 
 def test_desired_prices_import_and_keep(integration_runtime: Any, api_client: Any) -> None:
+    from app.core.config import get_settings
+    from app.core.deps import get_app_settings
+    from app.main import app
+
     client = integration_runtime.ch_client()
     now = datetime.now(UTC).replace(microsecond=0)
+    prev_override = app.dependency_overrides.get(get_app_settings)
     try:
         client.insert(
             "mrt_price_current",
@@ -199,6 +204,17 @@ def test_desired_prices_import_and_keep(integration_runtime: Any, api_client: An
         assert [(r["product_id"], r["target_price"], r["dry_run"], r["mode"]) for r in rules] == [
             ("btn1", 460.0, True, "buyer_price")
         ]
+        assert api_client.get("/api/v1/pricing/status").json() == {
+            "marketplace_actions_enabled": False
+        }
+        blocked = api_client.post(
+            "/api/v1/pricing/targets/keep", json={"marketplace": "wb", "keep": True}
+        )
+        assert blocked.status_code == 409, blocked.text
+
+        app.dependency_overrides[get_app_settings] = lambda: get_settings().model_copy(
+            update={"marketplace_actions_enabled": True}
+        )
         kept = api_client.post(
             "/api/v1/pricing/targets/keep", json={"marketplace": "wb", "keep": True}
         )
@@ -206,10 +222,11 @@ def test_desired_prices_import_and_keep(integration_runtime: Any, api_client: An
         assert kept.json()["rules"] == 1
         rules = api_client.get("/api/v1/repricer/rules", params={"marketplace": "wb"}).json()
         assert [r["dry_run"] for r in rules] == [False]
-        assert api_client.get("/api/v1/pricing/status").json() == {
-            "marketplace_actions_enabled": False
-        }
     finally:
+        if prev_override is not None:
+            app.dependency_overrides[get_app_settings] = prev_override
+        else:
+            app.dependency_overrides.pop(get_app_settings, None)
         client.close()
 
 
