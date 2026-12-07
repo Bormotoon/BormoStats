@@ -472,7 +472,7 @@ cd frontend && npm run build && npm run screenshots   # → docs/screenshots/{en
 | Security | [Authentication & RBAC](docs/authentication.md) · [Credential rotation](docs/credential_rotation.md) · [Supply chain](docs/supply_chain_security.md) · [Total security audit (2026-11)](docs/security_audit_report.md) · [Audit report (2026-09)](docs/AUDIT_REPORT.md) |
 | Features | [Marketplace actions](docs/marketplace_actions.md) · [Pricing plan](docs/pricing_plan.md) · [Webhooks](docs/webhooks.md) · [Metabase](docs/metabase.md) |
 | Operations | [Runbooks](docs/runbooks.md) · [Troubleshooting](docs/troubleshooting.md) · [Disaster recovery](docs/disaster_recovery.md) · [Observability](docs/observability.md) · [Prometheus](docs/prometheus.md) · [Performance](docs/performance.md) |
-| Releases | [Changelog](CHANGELOG.md) · [Release checklist](docs/release_checklist.md) · [Release management](docs/release_management.md) · [Migration policy](docs/migration_policy.md) |
+| Releases | [Changelog](CHANGELOG.en.md) · [Release checklist](docs/release_checklist.md) · [Release management](docs/release_management.md) · [Migration policy](docs/migration_policy.md) |
 
 ## 🤝 Contributing
 
