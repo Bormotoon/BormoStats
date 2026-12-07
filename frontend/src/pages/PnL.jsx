@@ -18,11 +18,13 @@ function PnlCard({ label, value, accent, sub }) {
 export default function PnL() {
   const { query, dateFrom, dateTo, marketplace, accountId } = usePageFilters();
   const [daily, setDaily] = useState([]);
+  const [dailyMeta, setDailyMeta] = useState(null);
   const [pnl, setPnl] = useState([]);
   const [expenses, setExpenses] = useState([]);
   const [loading, setLoading] = useState(true);
   const [canCreate, setCanCreate] = useState(false);
   const [loadError, setLoadError] = useState("");
+  const [syncNotice, setSyncNotice] = useState("");
 
   const fetchData = (isCancelled) => {
     setLoading(true);
@@ -34,6 +36,7 @@ export default function PnL() {
     ]).then(([pRes, eRes, meRes, dRes]) => {
       if (isCancelled && isCancelled()) return;
       setDaily(dRes.ok ? dRes.data.items : []);
+      setDailyMeta(dRes.ok ? dRes.data : null);
       setPnl(
         pRes.ok
           ? pRes.data.filter(
@@ -76,15 +79,33 @@ export default function PnL() {
 
   if (loading) return <Spinner />;
 
-  const totalRevenue = daily.reduce((s, r) => s + r.revenue, 0);
+  const financeStatus = dailyMeta?.finance_status || "complete";
+  const financeComplete = financeStatus === "complete";
+  const salesRevFallback = dailyMeta?.sales_revenue ?? 0;
+  const totalRevenue = financeComplete
+    ? daily.reduce((s, r) => s + r.revenue, 0)
+    : salesRevFallback || daily.reduce((s, r) => s + r.revenue, 0);
   const totalNetAccrued = daily.reduce((s, r) => s + r.net_accrued, 0);
   const totalCogs = daily.reduce((s, r) => s + r.cogs, 0);
   const totalGross = daily.reduce((s, r) => s + (r.net_accrued - r.cogs + r.ads), 0);
   const totalOperating = daily.reduce((s, r) => s + (r.net_accrued - r.cogs), 0);
-  const totalNet = daily.reduce((s, r) => s + r.profit, 0);
+  const totalNet = daily.reduce((s, r) => s + (r.profit || 0), 0);
   const totalAdCost = daily.reduce((s, r) => s + r.ads, 0);
   const totalAdditional = daily.reduce((s, r) => s + r.external, 0);
-  const marketplaceDeductions = Math.max(0, totalRevenue - totalNetAccrued);
+  const marketplaceDeductions = financeComplete
+    ? Math.max(0, totalRevenue - totalNetAccrued)
+    : null;
+  const bridge = dailyMeta?.reconciliation_bridge;
+  const triggerFinanceSync = async () => {
+    setSyncNotice("Запуск дозагрузки финансовых данных...");
+    const res = await safeCall(() =>
+      request("/api/v1/sync/run", {
+        method: "POST",
+        body: { marketplace: marketplace || "ym", datasets: ["finance"], date_from: dateFrom, date_to: dateTo },
+      })
+    );
+    setSyncNotice(res.ok ? "Задача дозагрузки финансового отчёта поставлена в очередь." : `Ошибка запуска: ${res.error}`);
+  };
   const taxEnabled = pnl.some((r) => r.tax_enabled);
   const incompleteTax = pnl.some((r) => r.tax_enabled && r.tax_status !== "confirmed");
   const taxRate = pnl.find((r) => r.tax_enabled)?.tax_rate_pct;
@@ -99,14 +120,49 @@ export default function PnL() {
   return (
     <div className="space-y-4">
       {loadError && <p role="alert" className="rounded-xl p-3 text-sm text-[var(--color-error)]">{loadError}</p>}
+      {!financeComplete && (
+        <div className="rounded-xl border border-amber-300 bg-amber-50 p-4 text-sm text-amber-900 space-y-2">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <p className="font-semibold">
+              Статус финансовых данных: {financeStatus === "rate_limited" ? "Ожидание лимита API (HTTP 420)" : financeStatus === "partial" ? "Загружены частично" : "Не загружены за период"}
+            </p>
+            <button
+              type="button"
+              onClick={triggerFinanceSync}
+              className="rounded-lg border border-amber-400 bg-white px-3 py-1.5 text-xs font-medium hover:bg-amber-100"
+            >
+              Дозагрузить финансовые данные
+            </button>
+          </div>
+          <p>{dailyMeta?.finance_error_message || "Финансовый отчёт за выбранный период отсутствует или загружен частично. Нулевые начисления не считаются подтверждённым убытком."}</p>
+          {dailyMeta?.last_finance_report_at && (
+            <p className="text-xs">Последний успешный финансовый отчёт: {dailyMeta.last_finance_report_at}</p>
+          )}
+          {syncNotice && <p className="text-xs font-medium">{syncNotice}</p>}
+        </div>
+      )}
       {canCreate ? <ExpenseForm onSaved={() => fetchData()} /> : <p className="text-sm text-[var(--color-on-surface-variant)]">Внешние расходы может добавлять администратор организации.</p>}
       <div className="grid grid-cols-2 md:grid-cols-4 gap-3">
-        <PnlCard label="Выручка за вычетом возвратов" value={moneyFmt(totalRevenue)} accent="success" />
-        <PnlCard label="Маржинальная прибыль" value={moneyFmt(totalGross)} accent="success" sub={`${percentFmt(avgMargin / 100)} от выручки за вычетом возвратов`} />
-        <PnlCard label="Операционная прибыль" value={moneyFmt(totalOperating)} accent={totalOperating >= 0 ? "success" : "error"} />
-        <PnlCard label="Чистая прибыль" value={`${incompleteTax ? "≈ " : ""}${moneyFmt(totalNet)}`} accent={totalNet >= 0 ? "success" : "error"}
-          sub={loadError ? "Ошибка загрузки" : `За ${dateFrom} — ${dateTo}. ` + (incompleteTax ? "Предварительно: часть налога рассчитана по ценам покупателя за вычетом возвратов" : taxEnabled ? "После налога по отчётам о реализации" : "До налога")} />
+        <PnlCard label="Выручка по продажам" value={moneyFmt(totalRevenue)} accent="success" sub={financeComplete ? "По финансовому отчёту" : "По выкупам (stg_sales)"} />
+        <PnlCard label="Маржинальная прибыль" value={financeComplete ? moneyFmt(totalGross) : "Неполные данные"} accent={financeComplete ? "success" : "warning"} sub={financeComplete ? `${percentFmt(avgMargin / 100)} от выручки за вычетом возвратов` : "Ожидается финансовый отчёт"} />
+        <PnlCard label="Операционная прибыль" value={financeComplete ? moneyFmt(totalOperating) : "Неполные данные"} accent={!financeComplete ? "warning" : totalOperating >= 0 ? "success" : "error"} />
+        <PnlCard label="Чистая прибыль" value={financeComplete ? `${incompleteTax ? "≈ " : ""}${moneyFmt(totalNet)}` : "Неполные данные"} accent={!financeComplete ? "warning" : totalNet >= 0 ? "success" : "error"}
+          sub={loadError ? "Ошибка загрузки" : !financeComplete ? "Расчёт отложен до загрузки финансового отчёта" : `За ${dateFrom} — ${dateTo}. ` + (incompleteTax ? "Предварительно: часть налога рассчитана по ценам покупателя за вычетом возвратов" : taxEnabled ? "После налога по отчётам о реализации" : "До налога")} />
       </div>
+      {bridge && (
+        <div className="md3-card-elevated p-4 text-sm space-y-2">
+          <h3 className="font-semibold">Мост сверки (Продажи → Возвраты → Комиссия и удержания → Начислено к выплате)</h3>
+          <div className="grid grid-cols-2 md:grid-cols-4 gap-3 font-mono text-xs">
+            <div><span className="block text-[var(--color-on-surface-variant)]">Продажи (брутто)</span><span>{moneyFmt(bridge.sales_gross_rub)}</span></div>
+            <div><span className="block text-[var(--color-on-surface-variant)]">Возвраты</span><span>−{moneyFmt(bridge.returns_rub)}</span></div>
+            <div><span className="block text-[var(--color-on-surface-variant)]">Комиссия и удержания</span><span>−{moneyFmt(bridge.commission_and_fees_rub)}</span></div>
+            <div><span className="block text-[var(--color-on-surface-variant)]">Начислено к выплате</span><span>{bridge.net_accrued_rub != null ? moneyFmt(bridge.net_accrued_rub) : "Ожидает фин. отчёт"}</span></div>
+          </div>
+          <p className="text-xs text-[var(--color-on-surface-variant)]">
+            Методика расчёта: заказы и выкупы агрегируются в часовом поясе Europe/Moscow; выручка по продажам отражается по дате события, финансовые начисления — по дате транзакции отчёта.
+          </p>
+        </div>
+      )}
 
       {noCosts && (
         <div className="rounded-xl border border-[var(--color-warning,orange)]/40 p-3 text-sm">
@@ -142,7 +198,13 @@ export default function PnL() {
                     <p className="text-xs">Налог {row.tax_rate_pct}%: {row.tax_rub == null ? "нет отчёта" : moneyFmt(row.tax_rub)}</p>
                     {row.tax_status === "estimated" && <p className="text-xs">Предварительно, до полного отчёта</p>}
                   </>}
-                  <p className="font-mono font-semibold">{row.net_profit_rub == null ? "После налога: —" : moneyFmt(row.net_profit_rub)}</p>
+                  <p className="font-mono font-semibold">
+                    {row.finance_status && row.finance_status !== "complete"
+                      ? "Неполные финансовые данные"
+                      : row.net_profit_rub == null
+                      ? "После налога: —"
+                      : moneyFmt(row.net_profit_rub)}
+                  </p>
                 </div>
               </div>
             ))}
@@ -154,15 +216,15 @@ export default function PnL() {
           <div className="space-y-3">
             <div className="flex justify-between text-sm">
               <span className="text-[var(--color-on-surface-variant)]">Реклама</span>
-              <span className="font-mono font-semibold">{moneyFmt(totalAdCost)}</span>
+              <span className="font-mono font-semibold">{dailyMeta?.ads_status === "missing" && totalAdCost === 0 ? "Нет данных" : moneyFmt(totalAdCost)}</span>
             </div>
             <div className="flex justify-between text-sm">
               <span className="text-[var(--color-on-surface-variant)]">Удержания маркетплейсов</span>
-              <span className="font-mono font-semibold">{moneyFmt(marketplaceDeductions)}</span>
+              <span className="font-mono font-semibold">{financeComplete ? moneyFmt(marketplaceDeductions) : "Неполные финансовые данные"}</span>
             </div>
             <div className="flex justify-between text-sm font-semibold">
               <span>Начислено маркетплейсами</span>
-              <span className="font-mono">{moneyFmt(totalNetAccrued)}</span>
+              <span className="font-mono">{financeComplete ? moneyFmt(totalNetAccrued) : "Неполные финансовые данные"}</span>
             </div>
             <div className="flex justify-between text-sm">
               <span className="text-[var(--color-on-surface-variant)]">Себестоимость</span>

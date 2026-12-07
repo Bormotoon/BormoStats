@@ -10,6 +10,7 @@ from __future__ import annotations
 import json
 from collections.abc import Mapping
 from dataclasses import dataclass, field
+from datetime import UTC, datetime
 from typing import Any
 
 from common.env_validation import configured_credential
@@ -198,3 +199,30 @@ def credential_issues(provider: str, values: Mapping[str, str]) -> list[str]:
         ):
             issues.append("Yandex business and campaign identifiers are required")
     return issues
+
+
+def ensure_ym_account_registered(
+    ch: Any,
+    account_id: str,
+    organization_id: str = "default",
+    title: str = "",
+) -> bool:
+    """Ensure a configured Yandex Market account exists in dim_account."""
+    aid = account_id.strip()
+    if not aid or aid == "default":
+        return False
+    rows = ch.query(
+        "SELECT count() FROM dim_account FINAL"
+        " WHERE marketplace = 'ym' AND account_id = {aid:String}",
+        parameters={"aid": aid},
+    ).result_rows
+    if rows and int(rows[0][0] or 0) > 0:
+        return False
+    resolved_title = title.strip() or f"Яндекс Маркет ({aid})"
+    now = datetime.now(UTC).replace(tzinfo=None)
+    ch.command(
+        "INSERT INTO dim_account (account_id, marketplace, organization_id, title, created_at)"
+        " VALUES ({aid:String}, 'ym', {oid:String}, {title:String}, {ts:DateTime})",
+        parameters={"aid": aid, "oid": organization_id, "title": resolved_title, "ts": now},
+    )
+    return True

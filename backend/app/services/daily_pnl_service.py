@@ -12,6 +12,7 @@ from typing import Any
 
 import structlog
 from app.services.pnl_service import PnlService
+from app.services.tenancy import filter_active_accounts
 
 from common.article_economics import AccrualEconomics
 from common.pnl_tax import is_tax_applicable, tax_amount
@@ -48,21 +49,24 @@ class DailyPnlService:
         first = start.replace(day=1)
         last = stop.replace(day=calendar.monthrange(stop.year, stop.month)[1])
         params = dict(oid=self.org, start=first, stop=last, mp=marketplace, aid=account_id)
-        scope = (
-            " AND (marketplace,account_id) IN ("
-            "SELECT marketplace,account_id FROM dim_account FINAL"
-            " WHERE organization_id={oid:String})"
-            " AND ({mp:String}='' OR marketplace={mp:String})"
-            " AND ({aid:String}='' OR account_id={aid:String})"
-        )
-        accounts = list(
-            self.ch.query(
+        raw_accounts = [
+            (str(r[0]), str(r[1]))
+            for r in self.ch.query(
                 "SELECT marketplace,account_id FROM dim_account FINAL"
                 " WHERE organization_id={oid:String}"
                 " AND ({mp:String}='' OR marketplace={mp:String})"
                 " AND ({aid:String}='' OR account_id={aid:String})",
                 parameters=params,
             ).result_rows
+        ]
+        accounts = filter_active_accounts(self.ch, raw_accounts, self.org)
+        if not accounts:
+            accounts = raw_accounts
+        params["accounts"] = accounts
+        scope = (
+            " AND (marketplace,account_id) IN {accounts:Array(Tuple(String, String))}"
+            if accounts
+            else " AND 1=0"
         )
         rows: dict[tuple[str, str, str], dict[str, Any]] = defaultdict(
             lambda: dict(
@@ -78,6 +82,7 @@ class DailyPnlService:
                 tax_status="disabled",
             )
         )
+        fin_days: set[str] = set()
         for r in self.ch.query(
             "SELECT day,marketplace,account_id,sales+returns AS revenue,net_accrued,"
             "if(marketplace='ozon',-details['loans_and_factoring'],0) AS financing,"
@@ -85,13 +90,16 @@ class DailyPnlService:
             " FROM mrt_finance_daily FINAL WHERE day BETWEEN {start:Date} AND {stop:Date}" + scope,
             parameters=params,
         ).named_results():
-            target = rows[(str(r["day"]), r["marketplace"], r["account_id"])]
+            day_str = str(r["day"])
+            fin_days.add(day_str)
+            target = rows[(day_str, r["marketplace"], r["account_id"])]
             for k in ("revenue", "net_accrued"):
                 target[k] += Decimal(str(r[k]))
             target["ads"] += Decimal(str(r.get("ads") or 0))
             target["net_accrued"] += Decimal(str(r.get("financing") or 0))
 
         warnings: list[str] = []
+        ads_loaded = any(r["ads"] != Decimal(0) for r in rows.values())
         wb_ym_accounts = [(mp, aid) for mp, aid in accounts if mp in ("wb", "ym")]
         if wb_ym_accounts:
             ads_sql = (
@@ -111,6 +119,7 @@ class DailyPnlService:
                         "wb_ym_accounts": wb_ym_accounts,
                     },
                 ).named_results():
+                    ads_loaded = True
                     target = rows[(str(r["day"]), r["marketplace"], r["account_id"])]
                     target["ads"] += Decimal(str(r["ads_cost"]))
             except Exception:
@@ -124,6 +133,9 @@ class DailyPnlService:
         # Same COGS fallback as monthly P&L; never silently hide missing costs.
         sql = """SELECT s.day AS day,s.marketplace AS marketplace,s.account_id AS account_id,
             sum(s.qty) AS qty,
+            sumIf(s.price_gross * s.qty, s.is_return = 0) AS sales_revenue,
+            sumIf(s.price_gross * abs(s.qty), s.is_return = 1) AS returns_amount,
+            sum(s.payout) AS payout_after_commission,
             sum(s.qty * if(ifNull(oc.cost_price_rub,0)>0,
                            oc.cost_price_rub,
                            if({oid:String}='default', ifNull(c.cost_price_rub,0), 0))) AS cogs,
@@ -144,11 +156,19 @@ class DailyPnlService:
             AND ({mp:String}='' OR s.marketplace={mp:String})
             AND ({aid:String}='' OR s.account_id={aid:String})
             GROUP BY s.day,s.marketplace,s.account_id"""
+        total_sales_revenue = Decimal(0)
+        total_returns_amount = Decimal(0)
+        total_payout_after_comm = Decimal(0)
         for r in self.ch.query(sql, parameters=params).named_results():
-            target = rows[(str(r["day"]), r["marketplace"], r["account_id"])]
+            day_str = str(r["day"])
+            target = rows[(day_str, r["marketplace"], r["account_id"])]
             for k in ("qty", "cogs"):
                 target[k] += Decimal(str(r[k]))
             target["missing_costs"] += r["missing_costs"]
+            if start.isoformat() <= day_str <= stop.isoformat():
+                total_sales_revenue += Decimal(str(r.get("sales_revenue") or 0))
+                total_returns_amount += Decimal(str(r.get("returns_amount") or 0))
+                total_payout_after_comm += Decimal(str(r.get("payout_after_commission") or 0))
 
         # Buyer prices and signed returns, not seller prices or payouts.
         for mp, aid in accounts:
@@ -374,17 +394,85 @@ class DailyPnlService:
         for r in self.ch.query(stock_sql, parameters=params).named_results():
             stocks[str(r["day"])] = r
 
+        requested_day_strs = [
+            (start + timedelta(days=i)).isoformat() for i in range((stop - start).days + 1)
+        ]
+        covered_in_period = sorted(d for d in requested_day_strs if d in fin_days)
+        missing_in_period = [d for d in requested_day_strs if d not in fin_days]
+        total_fin_rev = sum(
+            (rows[(d, mp, aid)]["revenue"] for d in requested_day_strs for mp, aid in accounts),
+            Decimal(0),
+        )
+        total_fin_net = sum(
+            (rows[(d, mp, aid)]["net_accrued"] for d in requested_day_strs for mp, aid in accounts),
+            Decimal(0),
+        )
+
+        finance_status = "complete"
+        last_finance_report_at: str | None = covered_in_period[-1] if covered_in_period else None
+        finance_error_message: str | None = None
+        if not covered_in_period or (
+            total_fin_rev == Decimal(0)
+            and total_fin_net == Decimal(0)
+            and total_sales_revenue > Decimal(0)
+        ):
+            finance_status = "missing"
+        elif missing_in_period:
+            finance_status = "partial"
+
+        if finance_status != "complete" and any(mp == "ym" for mp, _ in accounts):
+            try:
+                run_rows = self.ch.query(
+                    "SELECT status, finished_at, message FROM sys_task_runs"
+                    " WHERE startsWith(task_name, 'tasks.ym_collect.ym_finance')"
+                    " ORDER BY finished_at DESC LIMIT 1"
+                ).result_rows
+                if run_rows:
+                    r_status, r_finished, r_msg = run_rows[0]
+                    if str(r_status) in {"rate_limited", "partial"}:
+                        finance_status = str(r_status)
+                        finance_error_message = (
+                            "Финансовый отчёт Яндекс Маркета ожидает лимита API (HTTP 420); "
+                            "расчёт прибыли отложен до дозагрузки."
+                        )
+                    elif str(r_status) == "failed":
+                        finance_error_message = str(
+                            r_msg or "Ошибка загрузки финансового отчёта Яндекс Маркета."
+                        )
+                    if r_finished and last_finance_report_at is None:
+                        last_finance_report_at = str(r_finished)
+            except Exception:
+                pass
+        if (
+            finance_status == "missing"
+            and not finance_error_message
+            and total_sales_revenue > Decimal(0)
+        ):
+            finance_error_message = (
+                "Финансовый отчёт за выбранный период не загружен. "
+                "Показаны данные продаж; расчёт прибыли отложен до загрузки отчёта."
+            )
+
         for i in range((stop - start).days + 1):
             day = (start + timedelta(days=i)).isoformat()
             parts = [rows[(day, mp, aid)] for mp, aid in accounts]
-            result = {
+            result: dict[str, Any] = {
                 k: sum((r[k] for r in parts), Decimal(0))
                 for k in ("revenue", "net_accrued", "cogs", "ads", "buyer", "tax", "qty")
             }
             result["external"] = external[day] if accounts else Decimal(0)
-            # net_accrued already includes every marketplace charge, including ads.
-            result["before_tax"] = result["net_accrued"] - result["cogs"] - result["external"]
-            result["profit"] = result["before_tax"] - result["tax"]
+            day_has_finance = day in fin_days and not (
+                result["revenue"] == Decimal(0)
+                and result["net_accrued"] == Decimal(0)
+                and total_sales_revenue > Decimal(0)
+            )
+            if day_has_finance or (result["cogs"] == Decimal(0) and result["qty"] == Decimal(0)):
+                # net_accrued already includes every marketplace charge, including ads.
+                result["before_tax"] = result["net_accrued"] - result["cogs"] - result["external"]
+                result["profit"] = result["before_tax"] - result["tax"]
+            else:
+                result["before_tax"] = None
+                result["profit"] = None
             result["missing_costs"] = sum(r["missing_costs"] for r in parts)
             result["stock"] = stocks.get(day, {}).get("stock")
             result["stock_cost"] = stocks.get(day, {}).get("stock_cost")
@@ -417,11 +505,35 @@ class DailyPnlService:
             or (item.get("profit") or 0) != 0
             for item in items
         )
+        profit_available = finance_status == "complete" and any(
+            item.get("profit") is not None for item in items
+        )
         tax_enabled = any(item.get("tax_status") != "disabled" for item in items)
+        commission_and_fees = (
+            float(total_sales_revenue - total_returns_amount - total_fin_net)
+            if finance_status == "complete"
+            else float(total_sales_revenue - total_returns_amount - total_payout_after_comm)
+        )
 
         return dict(
             items=items,
             has_data=has_data,
+            profit_available=profit_available,
+            finance_status=finance_status,
+            last_finance_report_at=last_finance_report_at,
+            finance_error_message=finance_error_message,
+            finance_covered_days=len(covered_in_period),
+            finance_missing_days=len(missing_in_period),
+            ads_status="loaded" if ads_loaded else "missing",
+            sales_revenue=float(total_sales_revenue),
+            returns_amount=float(total_returns_amount),
+            payout_after_commission=float(total_payout_after_comm),
+            reconciliation_bridge={
+                "sales_gross_rub": float(total_sales_revenue),
+                "returns_rub": float(total_returns_amount),
+                "commission_and_fees_rub": commission_and_fees,
+                "net_accrued_rub": (float(total_fin_net) if finance_status == "complete" else None),
+            },
             tax_enabled=tax_enabled,
             notes=[
                 (

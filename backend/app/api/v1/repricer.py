@@ -47,6 +47,8 @@ def update_rule(
     settings: SettingsDependency,
     auth: AdminAuth,
 ) -> PriceRule:
+    if body.dry_run is False:
+        ensure_scope(auth, Scope.execute_marketplace, "disable dry-run")
     existing = _svc(ch, auth).get_rule(rule_id)
     if existing is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="rule not found")

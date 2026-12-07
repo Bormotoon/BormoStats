@@ -2,10 +2,14 @@
 
 from __future__ import annotations
 
+import contextlib
+import inspect
 import os
+from contextvars import ContextVar
 from datetime import UTC, date, datetime, timedelta
 from typing import Any
 
+from app.celery_app import celery_app
 from app.utils import marketplace_credentials as credentials
 from app.utils.celery_helpers import shared_task
 from app.utils.collection import insert_rows
@@ -14,7 +18,9 @@ from app.utils.metrics import observe_empty_payload
 from app.utils.runtime import get_ch_client, get_redis_client, log_task_run, new_run_context
 from app.utils.watermarks import get_watermark, set_watermark
 
+from collectors.common.retry import sleep_seconds
 from collectors.ym.client import YmClient
+from collectors.ym.errors import YmRateLimitError
 from collectors.ym.parsers import (
     normalize_report_row,
     parse_offer_mappings,
@@ -27,6 +33,7 @@ from collectors.ym.parsers import (
     parse_tariff_quotes,
     parse_united_netting,
 )
+from common.marketplace_credentials import ensure_ym_account_registered
 
 YM_BUSINESS_ID = os.getenv("YM_BUSINESS_ID", "")
 YM_CAMPAIGN_ID = os.getenv("YM_CAMPAIGN_ID", "")
@@ -97,6 +104,178 @@ def _with_product_ids(
     return [enrich(row) for row in records]
 
 
+REPORT_WINDOW_PAUSE_SECONDS = 65.0
+_WINDOW_FLUSH_CTX: ContextVar[Any | None] = ContextVar("_ym_window_flush_ctx", default=None)
+
+
+_DATASET_BY_SOURCE = {
+    "ym_catalog": "catalog",
+    "ym_prices": "prices",
+    "ym_tariffs": "prices",
+    "ym_stocks": "stocks",
+    "ym_orders": "orders",
+    "ym_order_stats": "orders",
+    "ym_finance": "finance",
+    "ym_ads": "ads",
+    "ym_funnel": "funnel",
+}
+
+
+def _get_ym_sync_settings(ch: Any, source: str, organization_id: str = "default") -> dict[str, Any]:
+    """Read dataset sync settings from sys_sync_settings with safe defaults."""
+    defaults = {"enabled": True, "history_days": 30, "overlap_days": 2}
+    dataset = _DATASET_BY_SOURCE.get(source, "")
+    if not dataset or ch is None or not hasattr(ch, "query"):
+        return defaults
+    try:
+        rows = ch.query(
+            "SELECT enabled, history_days, overlap_days FROM sys_sync_settings FINAL"
+            " WHERE organization_id = {oid:String} AND marketplace = 'ym' AND dataset = {ds:String}"
+            " LIMIT 1",
+            parameters={"oid": organization_id, "ds": dataset},
+        ).result_rows
+        if not rows:
+            return defaults
+        enabled_val, hist_val, overlap_val = rows[0]
+        return {
+            "enabled": bool(int(enabled_val)),
+            "history_days": max(1, min(int(hist_val or 30), 365)),
+            "overlap_days": max(0, min(int(overlap_val if overlap_val is not None else 3), 30)),
+        }
+    except Exception:
+        return defaults
+
+
+def _parse_optional_date(raw: str | date | None) -> date | None:
+    if raw is None or raw == "":
+        return None
+    if isinstance(raw, date):
+        return raw
+    return date.fromisoformat(str(raw)[:10])
+
+
+def _enrich_product_ids(
+    client: YmClient,
+    records: list[dict[str, Any]],
+    *,
+    ch_client: Any,
+    account_id: str,
+) -> list[dict[str, Any]]:
+    params = inspect.signature(_with_product_ids).parameters
+    if "ch_client" in params:
+        return _with_product_ids(client, records, ch_client=ch_client, account_id=account_id)
+    return _with_product_ids(client, records)
+
+
+def _schedule_ym_retry(
+    redis_client: Any,
+    *,
+    source: str,
+    account_id: str,
+    task_name: str,
+    retry_after_seconds: int,
+    kwargs: dict[str, Any] | None = None,
+) -> bool:
+    """Schedule a single delayed retry using a Redis dedup lock."""
+    key = f"ratelimit:ym:{source}:{account_id}"
+    try:
+        acquired = redis_client.set(key, "1", nx=True, ex=max(1, int(retry_after_seconds)))
+    except Exception:
+        acquired = False
+    if not acquired:
+        return False
+    try:
+        celery_app.send_task(
+            task_name,
+            kwargs=kwargs or {},
+            countdown=max(1, int(retry_after_seconds)),
+        )
+        return True
+    except Exception:
+        return False
+
+
+def _handle_ym_rate_limit(
+    ch: Any,
+    redis_client: Any,
+    *,
+    exc: YmRateLimitError,
+    task_name: str,
+    run_id: str,
+    started: datetime,
+    source: str,
+    account_id: str,
+    total_inserted: int,
+    completed_from: date | None,
+    completed_to: date | None,
+    requested_from: date | None,
+    requested_to: date | None,
+    watermark: bool = False,
+    retry_kwargs: dict[str, Any] | None = None,
+    backfill_days: int | None = None,
+) -> dict[str, Any]:
+    status = "partial" if completed_to is not None else "rate_limited"
+    if watermark and completed_to is not None:
+        wm_ts = datetime.combine(completed_to, datetime.max.time(), tzinfo=UTC)
+        set_watermark(ch, source, account_id, wm_ts)
+    effective_kwargs = dict(retry_kwargs or {})
+    if completed_to is not None and requested_to is not None and completed_to < requested_to:
+        next_from = (completed_to + timedelta(days=1)).isoformat()
+        effective_kwargs.setdefault("date_from", next_from)
+        effective_kwargs.setdefault("date_to", requested_to.isoformat())
+        with contextlib.suppress(Exception):
+            redis_client.set(
+                f"ym:backfill:progress:{source}:{account_id}",
+                completed_to.isoformat(),
+                ex=3600,
+            )
+    elif requested_from is not None and requested_to is not None:
+        effective_kwargs.setdefault("date_from", requested_from.isoformat())
+        effective_kwargs.setdefault("date_to", requested_to.isoformat())
+    if backfill_days is not None:
+        effective_kwargs.setdefault("days", backfill_days)
+    _schedule_ym_retry(
+        redis_client,
+        source=source,
+        account_id=account_id,
+        task_name=task_name,
+        retry_after_seconds=exc.retry_after_seconds,
+        kwargs=effective_kwargs,
+    )
+    meta = {
+        "account_id": account_id,
+        "source": source,
+        "reason": "rate_limited_420",
+        "endpoint": exc.endpoint,
+        "retry_after_seconds": exc.retry_after_seconds,
+        "next_retry_at": exc.next_retry_at.isoformat(),
+        "completed_from": completed_from.isoformat() if completed_from else None,
+        "completed_to": completed_to.isoformat() if completed_to else None,
+        "requested_from": requested_from.isoformat() if requested_from else None,
+        "requested_to": requested_to.isoformat() if requested_to else None,
+        "rows": total_inserted,
+    }
+    log_task_run(
+        ch,
+        task_name,
+        run_id,
+        started,
+        status,
+        total_inserted,
+        str(exc),
+        meta=meta,
+    )
+    return {
+        "status": status,
+        "reason": "rate_limited_420",
+        "endpoint": exc.endpoint,
+        "rows": total_inserted,
+        "retry_after_seconds": exc.retry_after_seconds,
+        "next_retry_at": exc.next_retry_at.isoformat(),
+        "run_id": run_id,
+    }
+
+
 def _collect(
     name: str,
     source: str,
@@ -107,41 +286,114 @@ def _collect(
     *,
     account_id: str | None = None,
     watermark: bool = False,
+    backfill_days: int | None = None,
 ) -> dict[str, Any]:
     resolved_account = account_id or _account_id()
     task_name = f"tasks.ym_collect.{name}"
     run_id, started = new_run_context()
     client = _client()
     if client is None:
-        return {"status": "skipped", "reason": "missing Yandex Market credentials"}
+        missing = [
+            k
+            for k in ("YM_API_KEY", "YM_BUSINESS_ID", "YM_CAMPAIGN_ID")
+            if not credentials.value(k)
+        ]
+        return {
+            "status": "skipped",
+            "reason": (
+                f"Яндекс Маркет (ym): не заданы обязательные параметры ({', '.join(missing)})"
+            ),
+        }
     ch = get_ch_client()
+    redis_client = get_redis_client()
+    if watermark:
+        sync_cfg = _get_ym_sync_settings(ch, source)
+        if not sync_cfg["enabled"]:
+            client.close()
+            return {"status": "skipped", "reason": "disabled_in_sync_settings"}
+    with contextlib.suppress(Exception):
+        ensure_ym_account_registered(ch, resolved_account)
+
+    state: dict[str, Any] = {
+        "total_inserted": 0,
+        "completed_from": None,
+        "completed_to": None,
+        "requested_from": None,
+        "requested_to": None,
+        "flushed": False,
+    }
     try:
         with lock_scope(
-            get_redis_client(),
+            redis_client,
             source=source,
             account_id=resolved_account,
             ttl_seconds=1800,
             auto_renew=True,
         ) as lock:
             now = datetime.now(UTC)
-            records = fetch(client, now)
+
+            def flush_window(
+                window_records: list[dict[str, Any]],
+                win_start: date | None = None,
+                win_end: date | None = None,
+                req_start: date | None = None,
+                req_end: date | None = None,
+            ) -> int:
+                state["flushed"] = True
+                if req_start is not None and state["requested_from"] is None:
+                    state["requested_from"] = req_start
+                if req_end is not None:
+                    state["requested_to"] = req_end
+                lock.ensure_held()
+                enriched = window_records
+                if table not in {
+                    "raw_ym_campaigns",
+                    "dim_ad_campaign",
+                    "raw_ym_offer_mappings",
+                    "raw_ym_tariff_quotes",
+                }:
+                    enriched = _enrich_product_ids(
+                        client, enriched, ch_client=ch, account_id=resolved_account
+                    )
+                rows = parse(enriched, run_id=run_id, account_id=resolved_account)
+                inserted = insert_rows(ch, table, columns, rows) if rows else 0
+                lock.ensure_held()
+                state["total_inserted"] += inserted
+                if win_start is not None and state["completed_from"] is None:
+                    state["completed_from"] = win_start
+                if win_end is not None:
+                    state["completed_to"] = win_end
+                return inserted
+
+            token = _WINDOW_FLUSH_CTX.set(flush_window)
+            try:
+                records = fetch(client, now)
+            finally:
+                _WINDOW_FLUSH_CTX.reset(token)
+
             lock.ensure_held()
-            if table not in {
-                "raw_ym_campaigns",
-                "dim_ad_campaign",
-                "raw_ym_offer_mappings",
-                "raw_ym_tariff_quotes",
-            }:
-                records = _with_product_ids(
-                    client, records, ch_client=ch, account_id=resolved_account
-                )
-            rows = parse(records, run_id=run_id, account_id=resolved_account)
-            if not rows:
+            if not state["flushed"]:
+                if table not in {
+                    "raw_ym_campaigns",
+                    "dim_ad_campaign",
+                    "raw_ym_offer_mappings",
+                    "raw_ym_tariff_quotes",
+                }:
+                    records = _enrich_product_ids(
+                        client, records, ch_client=ch, account_id=resolved_account
+                    )
+                rows = parse(records, run_id=run_id, account_id=resolved_account)
+                if not rows:
+                    observe_empty_payload(source)
+                state["total_inserted"] = insert_rows(ch, table, columns, rows)
+                lock.ensure_held()
+            elif state["total_inserted"] == 0:
                 observe_empty_payload(source)
-            inserted = insert_rows(ch, table, columns, rows)
-            lock.ensure_held()
             if watermark:
                 set_watermark(ch, source, resolved_account, now)
+        with contextlib.suppress(Exception):
+            redis_client.delete(f"ym:backfill:progress:{source}:{resolved_account}")
+        inserted = int(state["total_inserted"])
         log_task_run(
             ch,
             task_name,
@@ -155,6 +407,24 @@ def _collect(
         return {"status": "success", "rows": inserted, "run_id": run_id}
     except LockNotAcquiredError:
         return {"status": "skipped", "reason": "lock_not_acquired"}
+    except YmRateLimitError as exc:
+        return _handle_ym_rate_limit(
+            ch,
+            redis_client,
+            exc=exc,
+            task_name=task_name,
+            run_id=run_id,
+            started=started,
+            source=source,
+            account_id=resolved_account,
+            total_inserted=int(state["total_inserted"]),
+            completed_from=state["completed_from"],
+            completed_to=state["completed_to"],
+            requested_from=state["requested_from"],
+            requested_to=state["requested_to"],
+            watermark=watermark,
+            backfill_days=backfill_days,
+        )
     except Exception as exc:
         log_task_run(
             ch,
@@ -162,7 +432,7 @@ def _collect(
             run_id,
             started,
             "failed",
-            0,
+            int(state["total_inserted"]),
             str(exc),
             meta={"account_id": resolved_account, "source": source},
         )
@@ -272,6 +542,12 @@ ADS_COLUMNS = [
     "cost",
     "orders",
     "revenue",
+    "cost_cash_rub",
+    "cost_bonuses",
+    "bonus_accrued",
+    "bonus_compensated",
+    "promo_type",
+    "order_id",
     "ingested_at",
 ]
 FINANCE_COLUMNS = [
@@ -309,69 +585,142 @@ def _dates(from_value: Any, to_value: Any) -> tuple[date, date]:
     return start, end
 
 
-def _orders(days: int, *, recent: bool = False) -> dict[str, Any]:
+def _orders(
+    days: int,
+    *,
+    recent: bool = False,
+    date_from: str | date | None = None,
+    date_to: str | date | None = None,
+) -> dict[str, Any]:
     safe = max(1, min(days, 365))
     run_id, started = new_run_context()
     client = _client()
     if client is None:
-        return {"status": "skipped", "reason": "missing Yandex Market credentials"}
+        missing = [
+            k
+            for k in ("YM_API_KEY", "YM_BUSINESS_ID", "YM_CAMPAIGN_ID")
+            if not credentials.value(k)
+        ]
+        return {
+            "status": "skipped",
+            "reason": (
+                f"Яндекс Маркет (ym): не заданы обязательные параметры ({', '.join(missing)})"
+            ),
+        }
     ch = get_ch_client()
+    redis_client = get_redis_client()
+    resolved_account = _account_id()
     source = "ym_orders"
+    sync_cfg = _get_ym_sync_settings(ch, source)
+    if recent and not sync_cfg["enabled"]:
+        client.close()
+        return {"status": "skipped", "reason": "disabled_in_sync_settings"}
+    with contextlib.suppress(Exception):
+        ensure_ym_account_registered(ch, resolved_account)
     task_name = (
         "tasks.ym_collect.ym_orders_recent"
         if recent
         else "tasks.ym_collect.ym_orders_backfill_days"
     )
+    total_inserted = 0
+    completed_from: date | None = None
+    completed_to: date | None = None
+    requested_from: date | None = None
+    requested_to: date | None = None
     try:
         with lock_scope(
-            get_redis_client(),
+            redis_client,
             source=source,
-            account_id=_account_id(),
+            account_id=resolved_account,
             ttl_seconds=1800,
             auto_renew=True,
         ) as lock:
             now = datetime.now(UTC)
-            start = (
-                get_watermark(ch, source, _account_id()).date()
-                if recent
-                else now.date() - timedelta(days=safe)
-            )
-            start = max(date(2022, 1, 1), min(start, now.date()))
-            records = client.orders(
-                _business_id(), start, now.date(), updated=recent, campaign_id=_campaign_id()
-            )
-            lock.ensure_held()
-            records = [
-                r for r in records if str(r.get("campaignId", _campaign_id())) == _campaign_id()
-            ]
-            records = _with_product_ids(client, records, ch_client=ch, account_id=_account_id())
-            rows = parse_orders(records, run_id=run_id, account_id=_account_id())
-            inserted = insert_rows(ch, "raw_ym_orders", ORDER_COLUMNS, rows)
-            lock.ensure_held()
-            delivered = [row for row in rows if row["status"] == "DELIVERED"]
-            insert_rows(ch, "raw_ym_delivered_snapshots", ORDER_COLUMNS, delivered)
-            lock.ensure_held()
+            explicit_from = _parse_optional_date(date_from)
+            explicit_to = _parse_optional_date(date_to)
+            end_limit = min(explicit_to, now.date()) if explicit_to else now.date()
+            if explicit_from is not None:
+                start = explicit_from
+            elif recent:
+                wm = get_watermark(
+                    ch, source, resolved_account, initial_days=sync_cfg["history_days"]
+                )
+                start = (wm - timedelta(days=sync_cfg["overlap_days"])).date()
+            else:
+                start = now.date() - timedelta(days=safe)
+            start = max(date(2022, 1, 1), min(start, end_limit))
+            requested_from = start
+            requested_to = end_limit
+            win_start = start
+            while win_start <= end_limit:
+                win_end = min(win_start + timedelta(days=29), end_limit)
+                records = client.orders(
+                    _business_id(),
+                    win_start,
+                    win_end,
+                    updated=recent,
+                    campaign_id=_campaign_id(),
+                )
+                lock.ensure_held()
+                records = [
+                    r for r in records if str(r.get("campaignId", _campaign_id())) == _campaign_id()
+                ]
+                records = _with_product_ids(
+                    client, records, ch_client=ch, account_id=resolved_account
+                )
+                rows = parse_orders(records, run_id=run_id, account_id=resolved_account)
+                if rows:
+                    total_inserted += insert_rows(ch, "raw_ym_orders", ORDER_COLUMNS, rows)
+                    delivered = [row for row in rows if row["status"] == "DELIVERED"]
+                    if delivered:
+                        insert_rows(ch, "raw_ym_delivered_snapshots", ORDER_COLUMNS, delivered)
+                lock.ensure_held()
+                if completed_from is None:
+                    completed_from = win_start
+                completed_to = win_end
+                win_start = win_end + timedelta(days=1)
             if recent:
-                set_watermark(ch, source, _account_id(), now)
+                set_watermark(ch, source, resolved_account, now)
+        with contextlib.suppress(Exception):
+            redis_client.delete(f"ym:backfill:progress:{source}:{resolved_account}")
         log_task_run(
             ch,
             task_name,
             run_id,
             started,
             "success",
-            inserted,
+            total_inserted,
             "ym orders collected",
             meta={
-                "account_id": _account_id(),
+                "account_id": resolved_account,
                 "from": start.isoformat(),
                 "to": now.date().isoformat(),
                 "published": False,
-                "rows": inserted,
+                "rows": total_inserted,
             },
         )
-        return {"status": "success", "rows": inserted, "days": safe, "run_id": run_id}
+        return {"status": "success", "rows": total_inserted, "days": safe, "run_id": run_id}
     except LockNotAcquiredError:
         return {"status": "skipped", "reason": "lock_not_acquired"}
+    except YmRateLimitError as exc:
+        return _handle_ym_rate_limit(
+            ch,
+            redis_client,
+            exc=exc,
+            task_name=task_name,
+            run_id=run_id,
+            started=started,
+            source=source,
+            account_id=resolved_account,
+            total_inserted=total_inserted,
+            completed_from=completed_from,
+            completed_to=completed_to,
+            requested_from=requested_from,
+            requested_to=requested_to,
+            watermark=recent,
+            retry_kwargs=None if recent else {"days": safe},
+            backfill_days=None if recent else safe,
+        )
     except Exception as exc:
         log_task_run(
             ch,
@@ -379,9 +728,9 @@ def _orders(days: int, *, recent: bool = False) -> dict[str, Any]:
             run_id,
             started,
             "failed",
-            0,
+            total_inserted,
             str(exc),
-            meta={"account_id": _account_id(), "source": source},
+            meta={"account_id": resolved_account, "source": source},
         )
         raise
     finally:
@@ -396,32 +745,57 @@ def ym_orders_recent() -> dict[str, Any]:
 
 @shared_task(name="tasks.ym_collect.ym_orders_backfill_days")
 @credentials.marketplace_task("ym")
-def ym_orders_backfill_days(days: int = 14) -> dict[str, Any]:
-    orders = _orders(days)
+def ym_orders_backfill_days(
+    days: int = 14, date_from: str | None = None, date_to: str | None = None
+) -> dict[str, Any]:
+    orders = _orders(days, date_from=date_from, date_to=date_to)
     if orders.get("status") != "success":
         return orders
-    stats = _order_stats(days, recent=False)
+    stats = _order_stats(days, recent=False, date_from=date_from, date_to=date_to)
     return {**orders, "stats_rows": stats.get("rows", 0), "stats_status": stats.get("status")}
 
 
-def _order_stats(days: int, *, recent: bool) -> dict[str, Any]:
+def _order_stats(
+    days: int,
+    *,
+    recent: bool,
+    date_from: str | date | None = None,
+    date_to: str | date | None = None,
+) -> dict[str, Any]:
     def fetch(client: YmClient, now: datetime) -> list[dict[str, Any]]:
         records: list[dict[str, Any]] = []
-        start = (
-            get_watermark(
-                get_ch_client(),
+        flush = _WINDOW_FLUSH_CTX.get()
+        explicit_from = _parse_optional_date(date_from)
+        explicit_to = _parse_optional_date(date_to)
+        end_dt = (
+            datetime.combine(min(explicit_to, now.date()), datetime.max.time(), tzinfo=UTC)
+            if explicit_to
+            else now
+        )
+        if explicit_from is not None:
+            start = datetime.combine(explicit_from, datetime.min.time(), tzinfo=UTC)
+        elif recent:
+            ch = get_ch_client()
+            sync_cfg = _get_ym_sync_settings(ch, "ym_order_stats")
+            wm = get_watermark(
+                ch,
                 "ym_order_stats",
                 _account_id(),
-                initial_days=max(days, 30),
+                initial_days=max(days, sync_cfg["history_days"]),
             )
-            - timedelta(days=2)
-            if recent
-            else now - timedelta(days=max(1, min(days, 365)))
-        )
-        start = min(start, now)
-        while start <= now:
-            end = min(start + timedelta(days=29), now)
-            records.extend(client.stats_orders(_campaign_id(), start, end))
+            start = wm - timedelta(days=sync_cfg["overlap_days"])
+        else:
+            start = now - timedelta(days=max(1, min(days, 365)))
+        start = min(start, end_dt)
+        req_start = start.date()
+        req_end = end_dt.date()
+        while start <= end_dt:
+            end = min(start + timedelta(days=29), end_dt)
+            win_records = client.stats_orders(_campaign_id(), start, end)
+            if flush is not None:
+                flush(win_records, start.date(), end.date(), req_start, req_end)
+            else:
+                records.extend(win_records)
             start = end + timedelta(days=1)
         return records
 
@@ -444,8 +818,10 @@ def ym_order_stats_recent() -> dict[str, Any]:
 
 @shared_task(name="tasks.ym_collect.ym_order_stats_backfill_days")
 @credentials.marketplace_task("ym")
-def ym_order_stats_backfill_days(days: int = 14) -> dict[str, Any]:
-    return _order_stats(days, recent=False)
+def ym_order_stats_backfill_days(
+    days: int = 14, date_from: str | None = None, date_to: str | None = None
+) -> dict[str, Any]:
+    return _order_stats(days, recent=False, date_from=date_from, date_to=date_to)
 
 
 @shared_task(name="tasks.ym_collect.ym_tariff_quotes_snapshot")
@@ -567,7 +943,15 @@ def _campaign_rows(client: YmClient, fetch: Any) -> list[dict[str, Any]]:
 
 
 def _collect_report(
-    name: str, report_type: str, days: int, table: str, columns: list[str], parser: Any
+    name: str,
+    report_type: str,
+    days: int,
+    table: str,
+    columns: list[str],
+    parser: Any,
+    *,
+    date_from: str | date | None = None,
+    date_to: str | date | None = None,
 ) -> dict[str, Any]:
     safe = max(1, min(days, 730))
 
@@ -582,15 +966,30 @@ def _collect_report(
                     "cannot attribute it to one of multiple shops"
                 )
         source = f"ym_{name.split('_')[1]}"
-        if name.endswith("recent"):
-            wm = get_watermark(get_ch_client(), source, _account_id(), initial_days=max(safe, 30))
-            start = (wm - timedelta(days=2)).date()
+        explicit_from = _parse_optional_date(date_from)
+        explicit_to = _parse_optional_date(date_to)
+        end_limit = min(explicit_to, now.date()) if explicit_to else now.date()
+        if explicit_from is not None:
+            start = explicit_from
+        elif name.endswith("recent"):
+            ch = get_ch_client()
+            sync_cfg = _get_ym_sync_settings(ch, source)
+            wm = get_watermark(
+                ch, source, _account_id(), initial_days=max(safe, sync_cfg["history_days"])
+            )
+            start = (wm - timedelta(days=sync_cfg["overlap_days"])).date()
         else:
             start = (now - timedelta(days=safe)).date()
-        start = max(date(2022, 1, 1), min(start, now.date()))
+        start = max(date(2022, 1, 1), min(start, end_limit))
+        req_start = start
+        req_end = end_limit
+        flush = _WINDOW_FLUSH_CTX.get()
         result: list[dict[str, Any]] = []
-        while start <= now.date():
-            end = min(start + timedelta(days=29), now.date())
+        window_index = 0
+        while start <= end_limit:
+            if window_index > 0 and flush is not None and REPORT_WINDOW_PAUSE_SECONDS > 0:
+                sleep_seconds(REPORT_WINDOW_PAUSE_SECONDS)
+            end = min(start + timedelta(days=29), end_limit)
             body: dict[str, Any] = {"dateFrom": start.isoformat(), "dateTo": end.isoformat()}
             if report_type in {"united-netting", "shows-boost"}:
                 body["businessId"] = int(_business_id())
@@ -605,12 +1004,17 @@ def _collect_report(
             report_rows = [
                 normalize_report_row(r) for r in client.generate_and_fetch_report(report_type, body)
             ]
-            result.extend(
+            win_records = [
                 {**row, "_campaignId": _campaign_id()}
                 for row in report_rows
                 if str(row.get("partnerId") or row.get("campaignId", _campaign_id()))
                 == _campaign_id()
-            )
+            ]
+            if flush is not None:
+                flush(win_records, start, end, req_start, req_end)
+            else:
+                result.extend(win_records)
+            window_index += 1
             start = end + timedelta(days=1)
         return result
 
@@ -647,9 +1051,15 @@ def _collect_report(
                     "product_id": row.get("product_id", 0),
                     "impressions": row.get("shows", 0),
                     "clicks": row.get("clicks", 0),
-                    "cost": row.get("amount", 0.0),
+                    "cost": row.get("cost_cash_rub", row.get("amount", 0.0)),
                     "orders": row.get("orders", 0),
                     "revenue": row.get("revenue", 0.0),
+                    "cost_cash_rub": row.get("cost_cash_rub", row.get("amount", 0.0)),
+                    "cost_bonuses": row.get("cost_bonuses", 0.0),
+                    "bonus_accrued": row.get("bonus_accrued", 0.0),
+                    "bonus_compensated": row.get("bonus_compensated", 0.0),
+                    "promo_type": row.get("promo_type", "boost"),
+                    "order_id": row.get("order_id"),
                     "ingested_at": row["ingested_at"],
                 }
                 for row in parsed
@@ -680,6 +1090,7 @@ def _collect_report(
         fetch,
         parse,
         watermark=recent,
+        backfill_days=None if recent else safe,
     )
 
 
@@ -693,7 +1104,9 @@ def ym_funnel_recent() -> dict[str, Any]:
 
 @shared_task(name="tasks.ym_collect.ym_funnel_backfill_days")
 @credentials.marketplace_task("ym")
-def ym_funnel_backfill_days(days: int = 14) -> dict[str, Any]:
+def ym_funnel_backfill_days(
+    days: int = 14, date_from: str | None = None, date_to: str | None = None
+) -> dict[str, Any]:
     return _collect_report(
         "ym_funnel_backfill_days",
         "shows-sales",
@@ -701,6 +1114,8 @@ def ym_funnel_backfill_days(days: int = 14) -> dict[str, Any]:
         "raw_ym_funnel",
         FUNNEL_COLUMNS,
         parse_shows_sales,
+        date_from=date_from,
+        date_to=date_to,
     )
 
 
@@ -714,9 +1129,18 @@ def ym_ads_recent() -> dict[str, Any]:
 
 @shared_task(name="tasks.ym_collect.ym_ads_backfill_days")
 @credentials.marketplace_task("ym")
-def ym_ads_backfill_days(days: int = 30) -> dict[str, Any]:
+def ym_ads_backfill_days(
+    days: int = 30, date_from: str | None = None, date_to: str | None = None
+) -> dict[str, Any]:
     return _collect_report(
-        "ym_ads_backfill_days", "shows-boost", days, "raw_ym_ads", ADS_COLUMNS, parse_shows_boost
+        "ym_ads_backfill_days",
+        "shows-boost",
+        days,
+        "raw_ym_ads",
+        ADS_COLUMNS,
+        parse_shows_boost,
+        date_from=date_from,
+        date_to=date_to,
     )
 
 
@@ -773,7 +1197,9 @@ def ym_finance_recent() -> dict[str, Any]:
 
 @shared_task(name="tasks.ym_collect.ym_finance_backfill_days")
 @credentials.marketplace_task("ym")
-def ym_finance_backfill_days(days: int = 30) -> dict[str, Any]:
+def ym_finance_backfill_days(
+    days: int = 30, date_from: str | None = None, date_to: str | None = None
+) -> dict[str, Any]:
     return _collect_report(
         "ym_finance_backfill_days",
         "united-netting",
@@ -781,6 +1207,8 @@ def ym_finance_backfill_days(days: int = 30) -> dict[str, Any]:
         "raw_ym_finance",
         FINANCE_COLUMNS,
         parse_united_netting,
+        date_from=date_from,
+        date_to=date_to,
     )
 
 

@@ -14,6 +14,7 @@ from typing import Any
 import httpx
 
 from collectors.common.http_client import JsonHttpClient
+from collectors.common.retry import parse_retry_after_seconds
 from collectors.ym import endpoints
 from collectors.ym.errors import YmApiError, YmAuthError, YmRateLimitError
 
@@ -58,9 +59,21 @@ class YmClient:
                 raise YmApiError(f"Yandex Market {path} returned an API error")
             return payload
         except Exception as exc:
-            status = getattr(getattr(exc, "response", None), "status_code", None)
+            response = getattr(exc, "response", None)
+            status = getattr(response, "status_code", None)
             if status == 420:
-                raise YmRateLimitError("Yandex Market API rate limit exceeded (HTTP 420)") from exc
+                parsed_retry = parse_retry_after_seconds(response) if response is not None else None
+                default_wait = 75 if "/reports/" in path else 60
+                retry_sec = (
+                    max(1, round(parsed_retry)) if parsed_retry is not None else default_wait
+                )
+                raise YmRateLimitError(
+                    f"Яндекс Маркет {path}: превышен лимит запросов (HTTP 420), "
+                    f"повтор через {retry_sec} с",
+                    retry_after_seconds=retry_sec,
+                    endpoint=path,
+                    status_code=420,
+                ) from exc
             if status in {401, 403}:
                 raise YmAuthError("Yandex Market API credentials rejected") from exc
             raise
@@ -78,12 +91,21 @@ class YmClient:
                     endpoints.CAMPAIGNS_PATH, headers=self._headers(), params=params
                 )
             except Exception as exc:
-                status = getattr(getattr(exc, "response", None), "status_code", None)
+                response = getattr(exc, "response", None)
+                status = getattr(response, "status_code", None)
                 if status in {401, 403}:
                     raise YmAuthError("Yandex Market API credentials rejected") from exc
                 if status == 420:
+                    parsed_retry = (
+                        parse_retry_after_seconds(response) if response is not None else None
+                    )
+                    retry_sec = max(1, round(parsed_retry)) if parsed_retry is not None else 60
                     raise YmRateLimitError(
-                        "Yandex Market API rate limit exceeded (HTTP 420)"
+                        f"Яндекс Маркет {endpoints.CAMPAIGNS_PATH}: "
+                        "превышен лимит запросов (HTTP 420)",
+                        retry_after_seconds=retry_sec,
+                        endpoint=endpoints.CAMPAIGNS_PATH,
+                        status_code=420,
                     ) from exc
                 raise
             result = payload.get("result", payload) if isinstance(payload, dict) else {}
@@ -274,11 +296,18 @@ class YmClient:
         timeout_seconds: float = 900,
         output_format: str = "CSV",
     ) -> list[dict[str, Any]]:
-        payload = self._post(
-            endpoints.REPORT_GENERATE_PATH.format(report_type=report_type),
-            body,
-            params={"format": output_format.upper()},
-        )
+        orig_max_attempts = getattr(self.http, "max_attempts", 5)
+        if hasattr(self.http, "max_attempts"):
+            self.http.max_attempts = min(orig_max_attempts, 2)
+        try:
+            payload = self._post(
+                endpoints.REPORT_GENERATE_PATH.format(report_type=report_type),
+                body,
+                params={"format": output_format.upper()},
+            )
+        finally:
+            if hasattr(self.http, "max_attempts"):
+                self.http.max_attempts = orig_max_attempts
         if not isinstance(payload, dict) or payload.get("status") == "ERROR":
             raise ValueError(f"Yandex Market {report_type} report creation response is malformed")
         result = payload.get("result", payload)

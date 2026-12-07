@@ -2,6 +2,7 @@ import { useState, useEffect } from "react";
 import { request, getAdminKey } from "../utils/api.js";
 import { useI18n } from "../utils/i18n.jsx";
 import { motion } from "motion/react";
+import SyncPanel from "../components/SyncPanel.jsx";
 
 const ADMIN_ACTIONS = [
   { id: "backfill_wb_sales", endpoint: "/api/v1/admin/backfill", body: (d) => ({ marketplace: "wb", dataset: "sales", days: d }), hasDays: true, daysMin: 1, daysMax: 90, daysDefault: 14 },
@@ -57,6 +58,7 @@ export default function AdminActions() {
 
   return (
     <div className="space-y-4">
+      <SyncPanel />
       {!hasKey && (
         <div className="rounded-xl border border-[var(--color-warning)]/30 bg-[var(--color-warning-container)] p-4">
           <h3 className="text-sm font-bold text-[var(--color-warning)] mb-1">{t("adminActions.keyRequired")}</h3>

@@ -14,8 +14,10 @@ import httpx
 from collectors.common.redaction import redact_mapping
 from collectors.common.retry import (
     exponential_jitter_delay_seconds,
+    parse_retry_after_seconds,
     sleep_seconds,
     wb_retry_delay_seconds,
+    ym_retry_delay_seconds,
 )
 
 
@@ -125,7 +127,7 @@ class JsonHttpClient:
         if self._failure_count >= self.circuit_failure_threshold:
             self._open_until = datetime.now(UTC) + timedelta(seconds=self.circuit_reset_seconds)
 
-    def _retry_delay(self, response: httpx.Response, attempt: int) -> float | None:
+    def _retry_delay(self, response: httpx.Response, attempt: int, path: str = "") -> float | None:
         if response.status_code == 429 or (
             response.status_code == 420 and self.marketplace.lower() == "ym"
         ):
@@ -133,6 +135,11 @@ class JsonHttpClient:
                 wb_delay = wb_retry_delay_seconds(response)
                 if wb_delay is not None:
                     return wb_delay
+            if self.marketplace.lower() == "ym":
+                return ym_retry_delay_seconds(response, attempt, path)
+            retry_after = parse_retry_after_seconds(response)
+            if retry_after is not None:
+                return retry_after
             return exponential_jitter_delay_seconds(attempt)
         if 500 <= response.status_code <= 599:
             return exponential_jitter_delay_seconds(attempt)
@@ -196,7 +203,7 @@ class JsonHttpClient:
                     # write endpoints (e.g. WB stocks) answer 204 without a body
                     return response.json() if response.content else None
 
-                retry_delay = self._retry_delay(response, attempt)
+                retry_delay = self._retry_delay(response, attempt, path)
                 retry_reason = self._retry_reason(response)
                 if retry_delay is not None and attempt < self.max_attempts:
                     self._logger.warning(

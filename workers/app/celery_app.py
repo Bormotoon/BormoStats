@@ -20,6 +20,7 @@ from kombu import Queue
 from common.celery_config import DEFAULT_TASK_QUEUE, TASK_QUEUES, TASK_ROUTES
 from common.env_validation import (
     MARKETPLACE_CREDENTIAL_KEYS,
+    collect_marketplace_warnings,
     collect_worker_startup_issues,
     configured_credential,
     raise_for_issues,
@@ -45,6 +46,15 @@ configure_metrics_runtime(METRICS_ROLE)
 beat_schedule = import_module("app.beat_schedule").beat_schedule
 
 raise_for_issues("worker startup", collect_worker_startup_issues(os.environ))
+_STARTUP_LOGGER = structlog.get_logger(__name__)
+for _mp_warning in collect_marketplace_warnings(os.environ):
+    _STARTUP_LOGGER.warning(
+        "marketplace_config_incomplete",
+        source=_mp_warning["source"],
+        group=_mp_warning["group"],
+        missing=_mp_warning["missing"],
+        message=_mp_warning["message"],
+    )
 
 celery_app = Celery(
     "marketplace_analytics",

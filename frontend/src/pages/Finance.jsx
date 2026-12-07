@@ -1,6 +1,6 @@
 import { useState, useEffect } from "react";
 import { useI18n } from "../utils/i18n.jsx";
-import { requestAll } from "../utils/api.js";
+import { request, requestAll, safeCall } from "../utils/api.js";
 import { usePageFilters } from "../utils/usePageFilters.js";
 import { sum, groupSeries, moneyFmt, formatAsOf, ruDate, periodLabel, marketplaceName } from "../utils/formats.js";
 import { downloadXlsx } from "../utils/xlsx.js";
@@ -29,7 +29,8 @@ export function balanceCaption(b, t) {
 export default function Finance() {
   const { t } = useI18n();
   const { searchParams, query, period, dateFrom, dateTo, marketplace, accountId } = usePageFilters();
-  const [state, setState] = useState({ loading: true, daily: [], balance: [], error: "" });
+  const [state, setState] = useState({ loading: true, daily: [], balance: [], pnlMeta: null, error: "" });
+  const [syncNotice, setSyncNotice] = useState("");
 
   useEffect(() => {
     let cancelled = false;
@@ -37,19 +38,33 @@ export default function Finance() {
     Promise.all([
       requestAll("/api/v1/finance/daily", { query }),
       requestAll("/api/v1/finance/balance", { query: { marketplace, account_id: accountId } }),
+      safeCall(() => request("/api/v1/pnl/daily", { query, admin: true })),
     ])
-      .then(([daily, balance]) => {
-        if (!cancelled) setState({ loading: false, daily: daily.items || [], balance: balance.items || [], error: "" });
+      .then(([daily, balance, pnlRes]) => {
+        if (!cancelled) setState({ loading: false, daily: daily.items || [], balance: balance.items || [], pnlMeta: pnlRes.ok ? pnlRes.data : null, error: "" });
       })
-      .catch((err) => { if (!cancelled) setState({ loading: false, daily: [], balance: [], error: err.message }); });
+      .catch((err) => { if (!cancelled) setState({ loading: false, daily: [], balance: [], pnlMeta: null, error: err.message }); });
     return () => { cancelled = true; };
   }, [searchParams]);
 
   if (state.loading) return <Spinner />;
   if (state.error) return <div className="rounded-xl border border-[var(--color-error)]/30 bg-[var(--color-error-container)] p-4 text-sm text-[var(--color-error)]">{state.error}</div>;
 
-  const { daily, balance } = state;
-  if (!daily.length && !balance.length) return <EmptyState message={t("finance.empty")} />;
+  const { daily, balance, pnlMeta } = state;
+  const financeStatus = pnlMeta?.finance_status || "complete";
+  const financeComplete = financeStatus === "complete";
+  const bridge = pnlMeta?.reconciliation_bridge;
+  const triggerFinanceSync = async () => {
+    setSyncNotice("Запуск дозагрузки финансовых данных...");
+    const res = await safeCall(() =>
+      request("/api/v1/sync/run", {
+        method: "POST",
+        body: { marketplace: marketplace || "ym", datasets: ["finance"], date_from: dateFrom, date_to: dateTo },
+      })
+    );
+    setSyncNotice(res.ok ? "Задача дозагрузки финансового отчёта поставлена в очередь." : `Ошибка запуска: ${res.error}`);
+  };
+  if (!daily.length && !balance.length && financeComplete) return <EmptyState message={t("finance.empty")} />;
 
   const byMarketplace = (mp) => daily.filter((r) => r.marketplace === mp);
   const columns = MARKETPLACES.filter((mp) => byMarketplace(mp).length);
@@ -69,6 +84,36 @@ export default function Finance() {
 
   return (
     <div className="space-y-4">
+      {!financeComplete && (
+        <div className="rounded-xl border border-amber-300 bg-amber-50 p-4 text-sm text-amber-900 space-y-2">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <p className="font-semibold">
+              Статус финансовых данных: {financeStatus === "rate_limited" ? "Ожидание лимита API (HTTP 420)" : financeStatus === "partial" ? "Загружены частично" : "Не загружены за период"}
+            </p>
+            <button
+              type="button"
+              onClick={triggerFinanceSync}
+              className="rounded-lg border border-amber-400 bg-white px-3 py-1.5 text-xs font-medium hover:bg-amber-100"
+            >
+              Дозагрузить финансовые данные
+            </button>
+          </div>
+          <p>{pnlMeta?.finance_error_message || "Финансовый отчёт за выбранный период отсутствует или загружен частично."}</p>
+          {pnlMeta?.last_finance_report_at && <p className="text-xs">Последний успешный финансовый отчёт: {pnlMeta.last_finance_report_at}</p>}
+          {syncNotice && <p className="text-xs font-medium">{syncNotice}</p>}
+        </div>
+      )}
+      {bridge && (
+        <div className="md3-card-elevated p-4 text-sm space-y-2">
+          <h3 className="font-semibold">Мост сверки (Продажи → Возвраты → Комиссия и удержания → Начислено к выплате)</h3>
+          <div className="grid grid-cols-2 md:grid-cols-4 gap-3 font-mono text-xs">
+            <div><span className="block text-[var(--color-on-surface-variant)]">Продажи (брутто)</span><span>{moneyFmt(bridge.sales_gross_rub)}</span></div>
+            <div><span className="block text-[var(--color-on-surface-variant)]">Возвраты</span><span>−{moneyFmt(bridge.returns_rub)}</span></div>
+            <div><span className="block text-[var(--color-on-surface-variant)]">Комиссия и удержания</span><span>−{moneyFmt(bridge.commission_and_fees_rub)}</span></div>
+            <div><span className="block text-[var(--color-on-surface-variant)]">Начислено к выплате</span><span>{bridge.net_accrued_rub != null ? moneyFmt(bridge.net_accrued_rub) : "Ожидает фин. отчёт"}</span></div>
+          </div>
+        </div>
+      )}
       <div className="grid grid-cols-2 md:grid-cols-4 gap-3">
         {balance.map((b) => (
           <MetricCard

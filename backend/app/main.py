@@ -40,6 +40,7 @@ from app.api.v1 import (
     reviews,
     sales,
     stocks,
+    sync,
     users,
 )
 from app.core.auth import ViewerAuth
@@ -99,6 +100,7 @@ API_ROUTERS = (
     exports,
     history,
     reviews,
+    sync,
 )
 
 

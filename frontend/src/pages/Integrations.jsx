@@ -3,6 +3,7 @@ import { useState, useEffect } from "react";
 import { useI18n } from "../utils/i18n.jsx";
 import { request } from "../utils/api.js";
 import { Spinner } from "../components/StatusChip.jsx";
+import SyncPanel from "../components/SyncPanel.jsx";
 import { Plus, Trash, PaperPlaneRight, Check, XCircle, ArrowsClockwise, Lightning, Copy } from "@phosphor-icons/react";
 
 const DELIVERY_STYLES = {
@@ -18,7 +19,7 @@ export default function Integrations() {
   const [searchParams] = useSearchParams();
   const marketplace = searchParams.get("marketplace") || "";
   const accountId = searchParams.get("accountId") || "";
-  const [tab, setTab] = useState("stock");
+  const [tab, setTab] = useState(searchParams.get("tab") || "sync");
   const [subs, setSubs] = useState([]);
   const [logs, setLogs] = useState([]);
   const [loading, setLoading] = useState(true);
@@ -159,7 +160,7 @@ export default function Integrations() {
         </div>
       )}
       <div className="flex gap-2 border-b border-[var(--color-outline-variant)] pb-2">
-        {["stock", "webhooks", "logs"].map((tKey) => (
+        {["sync", "stock", "webhooks", "logs"].map((tKey) => (
           <button
             key={tKey}
             onClick={() => setTab(tKey)}
@@ -169,11 +170,12 @@ export default function Integrations() {
                 : "text-[var(--color-on-surface-variant)] hover:bg-[var(--color-surface-container)]"
             }`}
           >
-            {tKey === "stock" ? "Загрузка остатков" : tKey === "webhooks" ? "Webhook подписки" : "Логи"}
+            {tKey === "sync" ? "Синхронизация данных" : tKey === "stock" ? "Загрузка остатков" : tKey === "webhooks" ? "Webhook подписки" : "Логи"}
           </button>
         ))}
       </div>
 
+      {tab === "sync" && <SyncPanel />}
       {tab === "stock" && (
         <div className="space-y-4">
           <div className="md3-card-elevated p-4 space-y-3">

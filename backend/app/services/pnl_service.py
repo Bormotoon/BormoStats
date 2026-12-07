@@ -17,6 +17,7 @@ from app.models.pnl import (
     AdditionalExpenseUpdate,
     PnlRow,
 )
+from app.services.tenancy import filter_active_accounts
 from clickhouse_connect.driver import Client
 from fastapi import HTTPException
 
@@ -147,6 +148,25 @@ class PnlService:
             settings=PARTITION_LOCAL_FINAL,
         )
         result = [_row_to_pnl(r) for r in rows.named_results()]
+        active_accounts: set[tuple[str, str]] | None = None
+        try:
+            acct_rows = list(
+                self._ch.query(
+                    "SELECT marketplace, account_id FROM dim_account FINAL"
+                    " WHERE organization_id = {oid:String}",
+                    parameters={"oid": self._org},
+                ).result_rows
+            )
+            if acct_rows:
+                active_accounts = set(
+                    filter_active_accounts(
+                        self._ch,
+                        [(str(r[0]), str(r[1])) for r in acct_rows],
+                        self._org,
+                    )
+                )
+        except Exception:
+            active_accounts = None
         result = [
             r
             for r in result
@@ -157,16 +177,63 @@ class PnlService:
                 or (
                     (not marketplace or r.marketplace == marketplace)
                     and (not account_id or r.account_id == account_id)
+                    and (
+                        active_accounts is None or (r.marketplace, r.account_id) in active_accounts
+                    )
                 )
             )
         ]
         self._apply_financing(result)
         self._apply_cis(result)
+        self._apply_finance_completeness(result)
         if os.getenv(
             "PNL_REALIZATION_TAX_ENABLED", "false"
         ).lower() == "true" and self._org == os.getenv("PNL_TAX_ORGANIZATION_ID", "default"):
             self._apply_realization_tax(result)
         return result
+
+    def _apply_finance_completeness(self, rows: list[PnlRow]) -> None:
+        """Prevent false 0 revenue and phantom loss when mrt_finance_daily is missing."""
+        incomplete_rows = [
+            r
+            for r in rows
+            if r.marketplace
+            and r.revenue_rub == 0.0
+            and r.net_accrued_rub == 0.0
+            and r.cogs_rub > 0.0
+        ]
+        if not incomplete_rows:
+            return
+        sales_by_key: dict[tuple[str, str, str], float] = {}
+        try:
+            sales_rows = self._ch.query(
+                "SELECT formatDateTime(toStartOfMonth(day), '%Y-%m') AS m,"
+                " marketplace, account_id,"
+                " sumIf(price_gross * qty, is_return = 0) AS sales_rev"
+                " FROM stg_sales FINAL"
+                " WHERE (marketplace, account_id) IN {accts:Array(Tuple(String, String))}"
+                " GROUP BY m, marketplace, account_id",
+                parameters={
+                    "accts": sorted({(r.marketplace, r.account_id) for r in incomplete_rows})
+                },
+            ).named_results()
+            for sr in sales_rows:
+                sales_by_key[(str(sr["m"])[:7], str(sr["marketplace"]), str(sr["account_id"]))] = (
+                    float(sr.get("sales_rev") or 0.0)
+                )
+        except Exception:
+            sales_by_key = {}
+        for row in incomplete_rows:
+            row.finance_status = "missing"
+            row.sales_revenue_rub = sales_by_key.get(
+                (row.month[:7], row.marketplace, row.account_id)
+            )
+            row.gross_profit_rub = 0.0
+            row.operating_profit_rub = 0.0
+            row.ebitda_rub = 0.0
+            row.profit_before_tax_rub = None
+            row.net_profit_rub = None
+            row.margin_pct = 0.0
 
     def _apply_financing(self, rows: list[PnlRow]) -> None:
         accounts = sorted({r.account_id for r in rows if r.marketplace == "ozon"})

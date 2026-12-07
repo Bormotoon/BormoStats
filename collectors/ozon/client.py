@@ -24,13 +24,13 @@ def _ozon_ts(value: datetime) -> str:
 
 
 class _BuyoutHttpClient(JsonHttpClient):
-    def _retry_delay(self, response: httpx.Response, attempt: int) -> float | None:
+    def _retry_delay(self, response: httpx.Response, attempt: int, path: str = "") -> float | None:
         if response.status_code == 429:
             try:
                 return max(5.0, min(60.0, float(response.headers.get("Retry-After", "60"))))
             except ValueError:
                 return 60.0
-        return super()._retry_delay(response, attempt)
+        return super()._retry_delay(response, attempt, path)
 
 
 class OzonApiClient:

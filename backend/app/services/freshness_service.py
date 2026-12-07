@@ -5,10 +5,16 @@ from __future__ import annotations
 from typing import Any
 
 from app.db.ch import query_dicts
-from app.services.tenancy import account_scope_sql
+from app.services.tenancy import account_scope_sql, filter_active_accounts
 from clickhouse_connect.driver import Client
 
-FRESHNESS_MARTS = ("mrt_sales_daily", "mrt_stock_daily", "mrt_funnel_daily", "mrt_ads_daily")
+FRESHNESS_MARTS = (
+    "mrt_sales_daily",
+    "mrt_finance_daily",
+    "mrt_stock_daily",
+    "mrt_funnel_daily",
+    "mrt_ads_daily",
+)
 COLLECTOR_TASK_PREFIXES = ("tasks.wb_collect.", "tasks.ozon_collect.", "tasks.ym_collect.")
 
 
@@ -37,6 +43,15 @@ class FreshnessService:
             )
 
         # Watermark sources are named "<marketplace>_<dataset>" (e.g. wb_sales).
+        raw_accounts = [
+            (str(r[0]), str(r[1]))
+            for r in self._ch.query(
+                "SELECT marketplace, account_id FROM dim_account FINAL"
+                " WHERE organization_id = {oid:String}",
+                parameters={"oid": self._org},
+            ).result_rows
+        ]
+        active_set = set(filter_active_accounts(self._ch, raw_accounts, self._org))
         watermarks = query_dicts(
             self._ch,
             "SELECT w.source AS source, w.account_id AS account_id,"
@@ -49,6 +64,13 @@ class FreshnessService:
             " ORDER BY w.source, w.account_id",
             {"oid": self._org},
         )
+        if active_set:
+            watermarks = [
+                w
+                for w in watermarks
+                if (str(w.get("source") or "").split("_", 1)[0], str(w.get("account_id") or ""))
+                in active_set
+            ]
         # Collector runs are shared infrastructure: expose only counts, no messages.
         failures = query_dicts(
             self._ch,

@@ -1,15 +1,32 @@
 import { useEffect, useState } from "react";
+import { Link, useLocation } from "react-router-dom";
 import { ClockCounterClockwise, Warning } from "@phosphor-icons/react";
 import { request, subscribeSettings, getSettings } from "../utils/api.js";
 
 const STALE_AFTER_MS = 2 * 60 * 60 * 1000;
 
-function latest(marts) {
-  const stamps = marts.map((m) => (m.updated_at ? new Date(m.updated_at).getTime() : 0)).filter(Boolean);
+const PAGE_SCOPE = {
+  "/finance": { label: "Финансы", marts: ["mrt_finance_daily"], sources: ["ym_finance", "united-netting"] },
+  "/pnl": { label: "P&L", marts: ["mrt_finance_daily", "mrt_sales_daily"], sources: ["ym_finance", "united-netting", "ym_orders"] },
+  "/sales": { label: "Продажи", marts: ["mrt_sales_daily"], sources: ["ym_orders"] },
+  "/sales-monthly": { label: "Продажи по месяцам", marts: ["mrt_sales_daily"], sources: ["ym_orders"] },
+  "/ads": { label: "Реклама", marts: ["mrt_ads_daily"], sources: ["ym_ads", "shows-boost"] },
+  "/economics": { label: "Экономика по артикулам", marts: ["mrt_sales_daily", "mrt_finance_daily", "mrt_ads_daily"], sources: ["ym_orders", "ym_finance", "ym_ads"] },
+  "/stocks": { label: "Остатки", marts: ["mrt_stock_daily"], sources: ["ym_stocks"] },
+  "/funnel": { label: "Воронка", marts: ["mrt_funnel_daily"], sources: ["ym_funnel"] },
+};
+
+function latest(marts, allowedTables) {
+  const scoped = allowedTables
+    ? marts.filter((m) => allowedTables.includes(m.table))
+    : marts;
+  const target = scoped.length ? scoped : marts;
+  const stamps = target.map((m) => (m.updated_at ? new Date(m.updated_at).getTime() : 0)).filter(Boolean);
   return stamps.length ? Math.max(...stamps) : null;
 }
 
 export default function FreshnessBanner({ lang }) {
+  const { pathname } = useLocation();
   const [data, setData] = useState(null);
   const [apiKey, setApiKey] = useState(getSettings().apiKey);
 
@@ -28,7 +45,8 @@ export default function FreshnessBanner({ lang }) {
   }, [apiKey]);
 
   if (!data) return null;
-  const updatedAt = latest(data.marts || []);
+  const scope = PAGE_SCOPE[pathname];
+  const updatedAt = latest(data.marts || [], scope?.marts);
   const stale = !updatedAt || Date.now() - updatedAt > STALE_AFTER_MS;
   const errors = (data.source_errors_24h || []).reduce((sum, row) => sum + Number(row.failures || 0), 0);
   const ru = lang !== "en";
@@ -43,7 +61,8 @@ export default function FreshnessBanner({ lang }) {
     >
       <span className="flex items-center gap-1">
         <ClockCounterClockwise size={14} aria-hidden="true" />
-        {ru ? "Данные обновлены: " : "Data updated: "}
+        {scope ? `${scope.label}: ` : ""}
+        {ru ? "обновлено " : "Data updated: "}
         <span className="tabular-nums">{when}</span>
         {stale && (ru ? " — данные устарели" : " — data is stale")}
       </span>
@@ -53,6 +72,9 @@ export default function FreshnessBanner({ lang }) {
           {ru ? `Ошибки источников за 24 ч: ${errors}` : `Source errors in 24h: ${errors}`}
         </span>
       )}
+      <Link to="/integrations?tab=sync" className="ml-auto underline hover:no-underline">
+        {ru ? "Синхронизация данных" : "Data sync"}
+      </Link>
     </div>
   );
 }

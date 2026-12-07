@@ -1,17 +1,18 @@
 import { useState, useEffect } from "react";
 import { useSearchParams } from "react-router-dom";
 import { useI18n } from "../utils/i18n.jsx";
-import { requestAll } from "../utils/api.js";
+import { request, requestAll, safeCall } from "../utils/api.js";
 import { sum, ratio, groupSeries, commonParams, moneyFmt, numberFmt, percentFmt, isoDay, periodLabel, DEFAULT_DATE_FROM_OFFSET } from "../utils/formats.js";
 import MetricCard from "../components/MetricCard.jsx";
 import DataTable from "../components/DataTable.jsx";
 import { AreaChartCard } from "../components/Chart.jsx";
-import { Spinner, EmptyState } from "../components/StatusChip.jsx";
+import { Spinner } from "../components/StatusChip.jsx";
 
 export default function Ads() {
   const { t } = useI18n();
   const [searchParams] = useSearchParams();
   const [data, setData] = useState(null);
+  const [freshness, setFreshness] = useState(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
 
@@ -28,8 +29,17 @@ export default function Ads() {
     setLoading(true);
     setError("");
     const params = commonParams(filters);
-    requestAll("/api/v1/ads/daily", { query: params })
-      .then((res) => { if (!cancelled) { setData(res); setLoading(false); } })
+    Promise.all([
+      requestAll("/api/v1/ads/daily", { query: params }),
+      safeCall(() => request("/api/v1/freshness")),
+    ])
+      .then(([res, freshRes]) => {
+        if (!cancelled) {
+          setData(res);
+          setFreshness(freshRes.ok ? freshRes.data : null);
+          setLoading(false);
+        }
+      })
       .catch((err) => { if (!cancelled) { setError(err.message); setLoading(false); } });
     return () => { cancelled = true; };
   }, [searchParams]);
@@ -38,15 +48,50 @@ export default function Ads() {
   if (error) return <div className="rounded-xl border border-[var(--color-error)]/30 bg-[var(--color-error-container)] p-4 text-sm text-[var(--color-error)]">{error}</div>;
 
   const rows = data?.items || [];
-  if (!rows.length) return <EmptyState message={t("ads.empty")} />;
+  const adsMart = freshness?.marts?.find((m) => m.table === "mrt_ads_daily");
+  const lastAdsUpdate = adsMart?.updated_at ? String(adsMart.updated_at).slice(0, 16).replace("T", " ") : null;
+
+  const boostNotice = (
+    <div className="rounded-xl border border-slate-200 bg-slate-50 p-3 text-xs text-[var(--color-on-surface-variant)] space-y-1">
+      <p className="font-semibold text-[var(--color-on-surface)]">Справка по отчётам продвижения Яндекс Маркета</p>
+      <p>
+        Показатель «Буст продаж» на дашборде кабинета ЯМ (например, «2 071») отражает агрегированную метрику виджета без разделения на денежные списания и бонусы. В BormoStats денежные расходы (<code>cost_cash_rub</code>) и списанные бонусы (<code>cost_bonuses</code>) учитываются раздельно по отчётам <code>shows-boost</code> и <code>united-netting</code>; бонусы не вычитаются из денежной прибыли.
+      </p>
+      <p>
+        Покрытие рекламы: {rows.length > 0 ? `загружено (${rows.length} строк)` : "Нет данных за выбранный период"}{lastAdsUpdate ? ` · последнее обновление витрины: ${lastAdsUpdate}` : ""}.
+      </p>
+    </div>
+  );
+
+  if (!rows.length) {
+    return (
+      <div className="space-y-4">
+        <div className="grid grid-cols-2 md:grid-cols-4 gap-3">
+          <MetricCard label="Денежный расход на рекламу" value="Нет данных" subvalue="Отчёт за период не загружен" />
+          <MetricCard label="Списано бонусов" value="Нет данных" subvalue="Бонусы учитываются отдельно от денег" />
+          <MetricCard label={t("ads.revenue")} value="Нет данных" />
+          <MetricCard label={t("ads.orders")} value="Нет данных" />
+        </div>
+        {boostNotice}
+      </div>
+    );
+  }
+
+  const totalCashCost = rows.some((r) => r.cost_cash_rub != null)
+    ? sum(rows, "cost_cash_rub")
+    : sum(rows, "cost");
+  const totalBonusesSpent = sum(rows, "cost_bonuses");
+  const totalBonusesAccrued = sum(rows, "bonus_accrued") + sum(rows, "bonus_compensated");
 
   return (
     <div className="space-y-4">
-      <div className="grid grid-cols-2 md:grid-cols-5 gap-3">
-        <MetricCard label={t("ads.cost")} value={moneyFmt(sum(rows, "cost"))} accent="error" />
+      {boostNotice}
+      <div className="grid grid-cols-2 md:grid-cols-6 gap-3">
+        <MetricCard label="Денежный расход" value={moneyFmt(totalCashCost)} subvalue="Реальные списания бюджета" accent="error" />
+        <MetricCard label="Списано бонусов" value={numberFmt(totalBonusesSpent)} subvalue="Не уменьшают денежную прибыль" />
+        <MetricCard label="Бонусы начислено/комп." value={numberFmt(totalBonusesAccrued)} />
         <MetricCard label={t("ads.revenue")} value={moneyFmt(sum(rows, "revenue"))} accent="success" />
         <MetricCard label={t("ads.clicks")} value={numberFmt(sum(rows, "clicks"))} />
-        <MetricCard label={t("ads.orders")} value={numberFmt(sum(rows, "orders"))} />
         <MetricCard label={t("ads.avgAcos")} value={percentFmt(ratio(rows, "cost", "revenue"))} subvalue={t("ads.acosHint")} accent="warning" />
       </div>
 

@@ -44,10 +44,12 @@ def test_sync_campaigns_binds_every_column_c03() -> None:
         ]
     )
     assert synced == 1
-    ((sql, params),) = ch.commands_matching("INSERT INTO dim_ad_campaign")
-    assert "{campaign_id:String}" in sql and params["campaign_id"] == "42"
-    assert params["current_cpm"] == 120.0
-    assert params["updated_at"].tzinfo is UTC
+    ((table, rows, cols),) = ch.inserts
+    assert table == "dim_ad_campaign"
+    row = dict(zip(cols, rows[0], strict=True))
+    assert row["campaign_id"] == "42"
+    assert row["current_cpm"] == 120.0
+    assert row["updated_at"].tzinfo is UTC
 
 
 def test_sync_campaigns_rejects_foreign_accounts() -> None:
@@ -117,7 +119,8 @@ def test_ym_patch_revalidates_merged_existing_rule() -> None:
             }
         ],
     )
-    assert BidderService(ch, "org-a").update_rule("r1", AdRuleUpdate(max_cpm=0.8)) is None
+    with pytest.raises(ValueError):
+        BidderService(ch, "org-a").update_rule("r1", AdRuleUpdate(max_cpm=0.8))
     assert not ch.commands_matching("INSERT INTO dim_ad_rule")
 
 
@@ -149,7 +152,8 @@ def test_ym_patch_rejects_each_unsupported_field() -> None:
                 }
             ],
         )
-        assert BidderService(ch, "org-a").update_rule("r1", AdRuleUpdate(**fields)) is None
+        with pytest.raises(ValueError):
+            BidderService(ch, "org-a").update_rule("r1", AdRuleUpdate(**fields))
         assert not ch.commands_matching("INSERT INTO dim_ad_rule")
 
 

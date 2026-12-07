@@ -124,28 +124,34 @@ export default function Dashboard() {
 
   const daily = state.pnl?.items || [];
   const hasPnlData = Boolean(state.pnl && state.pnl.has_data !== false && daily.length > 0);
+  const financeStatus = state.pnl?.finance_status || "complete";
+  const financeComplete = !state.pnl || financeStatus === "complete";
+  const pnlHasRevenue = sum(daily, "revenue") > 0 || sum(daily, "net_accrued") !== 0;
+  const usePnlRevenue = hasPnlData && financeComplete && pnlHasRevenue;
+  const profitAvailable = hasPnlData && financeComplete && state.pnl?.profit_available !== false;
+  const adsLoaded = adsRows.length > 0 || state.pnl?.ads_status === "loaded" || sum(daily, "ads") > 0;
   const hasTax = daily.some(
     (r) => (r.tax || 0) > 0 || (r.tax_status && r.tax_status !== "disabled")
   );
 
   const profit = {
-    available: hasPnlData,
-    calculated: hasPnlData,
+    available: profitAvailable,
+    calculated: profitAvailable,
     estimated: daily.some((r) => r.tax_status === "estimated"),
     net: sum(daily, "profit"),
     beforeTax: sum(daily, "before_tax"),
     expenses: sum(daily, "external"),
   };
 
-  const dailyChart = hasPnlData
+  const dailyChart = profitAvailable
     ? daily.map((r) => ({ ...r, label: r.day, value: r.profit }))
     : [];
 
-  const revenueChartData = hasPnlData
+  const revenueChartData = usePnlRevenue
     ? daily.map((r) => ({ label: r.day, value: r.revenue }))
     : groupSeries(salesRows, "day", "revenue");
 
-  const adChartData = hasPnlData
+  const adChartData = adsLoaded && hasPnlData && sum(daily, "ads") > 0
     ? daily.map((r) => ({ label: r.day, value: r.ads }))
     : groupSeries(adsRows, "day", "cost");
 
@@ -227,7 +233,7 @@ export default function Dashboard() {
         />
         <MetricCard
           label={t("dashboard.revenue")}
-          value={hasPnlData ? moneyFmt(sum(daily, "revenue")) : moneyFmt(sum(salesRows, "revenue"))}
+          value={usePnlRevenue ? moneyFmt(sum(daily, "revenue")) : moneyFmt(sum(salesRows, "revenue"))}
           subvalue={period}
           className="col-span-2"
         />
@@ -238,8 +244,14 @@ export default function Dashboard() {
         />
         <MetricCard
           label={t("dashboard.adCost")}
-          value={hasPnlData ? moneyFmt(sum(daily, "ads")) : moneyFmt(sum(adsRows, "cost"))}
-          subvalue={period}
+          value={
+            !adsLoaded
+              ? "Нет данных"
+              : hasPnlData && sum(daily, "ads") > 0
+              ? moneyFmt(sum(daily, "ads"))
+              : moneyFmt(sum(adsRows, "cost"))
+          }
+          subvalue={!adsLoaded ? "Рекламный отчёт за период не загружен" : period}
         />
       </div>
 
@@ -255,19 +267,46 @@ export default function Dashboard() {
         ))}
         <MetricCard
           label={t("finance.netAccrued")}
-          value={hasPnlData ? moneyFmt(sum(daily, "net_accrued")) : moneyFmt(sum(state.finance, "net_accrued"))}
-          subvalue={period}
-          accent="success"
+          value={
+            !financeComplete
+              ? "Неполные финансовые данные"
+              : hasPnlData
+              ? moneyFmt(sum(daily, "net_accrued"))
+              : moneyFmt(sum(state.finance, "net_accrued"))
+          }
+          subvalue={
+            !financeComplete
+              ? state.pnl?.finance_error_message || "Финансовый отчёт за период не загружен"
+              : period
+          }
+          accent={!financeComplete ? "warning" : "success"}
         />
         <MetricCard
           label={hasTax ? "Чистая прибыль после налогов" : "Чистая прибыль до налогов"}
-          value={profit.calculated ? `${profit.estimated ? "≈ " : ""}${moneyFmt(profit.net)}` : "—"}
-          accent={profit.calculated ? (profit.net >= 0 ? "success" : "error") : undefined}
+          value={
+            !financeComplete
+              ? "Неполные финансовые данные"
+              : profit.calculated
+              ? `${profit.estimated ? "≈ " : ""}${moneyFmt(profit.net)}`
+              : "—"
+          }
+          accent={
+            !financeComplete
+              ? "warning"
+              : profit.calculated
+              ? profit.net >= 0
+                ? "success"
+                : "error"
+              : undefined
+          }
           subvalue={
             <>
               <span>{period}</span>
               <span className="block mt-1">
-                {!profit.available
+                {!financeComplete
+                  ? state.pnl?.finance_error_message ||
+                    "Финансовый отчёт Я.Маркета ожидает лимита API (HTTP 420), расчёт прибыли отложен до дозагрузки"
+                  : !profit.available
                   ? "Нет данных P&L или доступа к ним"
                   : profit.estimated
                   ? "Предварительно: налог по ценам покупателя за вычетом возвратов. Пересчитается после получения полного отчёта"
@@ -343,7 +382,7 @@ export default function Dashboard() {
         />
       </div>
 
-      {hasPnlData && (
+      {profitAvailable && (
         <>
           <AreaChartCard
             title={`Чистая прибыль по дням ${period}`}

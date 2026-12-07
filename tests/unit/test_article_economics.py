@@ -312,6 +312,46 @@ class ArticleEconomicsTests(unittest.TestCase):
                     return MockResult(result_rows=[("ym", "default", "YM-OFFER-1", 200.0)])
                 if "FROM dim_offer_cost" in sql or "FROM dim_product_cost" in sql:
                     return MockResult(result_rows=[])
+                if "FROM raw_ym_offer_mappings" in sql or "FROM sys_task_runs" in sql:
+                    return MockResult(result_rows=[])
+                if "FROM raw_ym_finance" in sql:
+                    return MockResult(
+                        [
+                            {
+                                "account_id": "default",
+                                "transaction_id": "t1",
+                                "event_date": date(2026, 9, 5),
+                                "order_id": "o1",
+                                "offer_id": "YM-OFFER-1",
+                                "transaction_type": "charge",
+                                "service_type": "FEE",
+                                "amount": -240.0,
+                                "payout": 0.0,
+                            },
+                            {
+                                "account_id": "default",
+                                "transaction_id": "t2",
+                                "event_date": date(2026, 9, 5),
+                                "order_id": "o1",
+                                "offer_id": "YM-OFFER-1",
+                                "transaction_type": "charge",
+                                "service_type": "PAYMENT_TRANSFER",
+                                "amount": -80.0,
+                                "payout": 0.0,
+                            },
+                            {
+                                "account_id": "default",
+                                "transaction_id": "t3",
+                                "event_date": date(2026, 9, 5),
+                                "order_id": "o1",
+                                "offer_id": "YM-OFFER-1",
+                                "transaction_type": "charge",
+                                "service_type": "DELIVERY",
+                                "amount": -180.0,
+                                "payout": 0.0,
+                            },
+                        ]
+                    )
                 if "FROM stg_sales" in sql:
                     return MockResult(
                         [
@@ -319,8 +359,10 @@ class ArticleEconomicsTests(unittest.TestCase):
                                 "day": date(2026, 9, 5),
                                 "account_id": "default",
                                 "product_id": "YM-001",
-                                "qty": 4,
+                                "sales_qty": 4,
                                 "sales_rub": 2000,
+                                "returns_qty": 0,
+                                "returns_rub": 0,
                                 "commission_pct": 12,
                                 "acquiring_rub": 20,
                                 "logistics_rub": 100,
@@ -328,9 +370,16 @@ class ArticleEconomicsTests(unittest.TestCase):
                         ]
                     )
                 if "FROM mrt_finance_daily" in sql:
-                    # 2000 - 240 (comm) - 20 (acq) - 100 (log) = 1640.
-                    # mrt_finance_daily says 1500 (e.g. storage deduction of 140)
-                    return MockResult([{"total_net_accrued": 1500.0}])
+                    return MockResult(
+                        [
+                            {
+                                "account_id": "default",
+                                "total_net_accrued": 1500.0,
+                                "fin_days": 1,
+                                "last_day": date(2026, 9, 5),
+                            }
+                        ]
+                    )
                 if "FROM mrt_ad_performance_daily" in sql:
                     return MockResult([{"sku": "YM-001", "cost": 50.0}])
                 if "FROM mrt_ads_daily" in sql:

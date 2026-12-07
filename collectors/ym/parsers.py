@@ -281,6 +281,62 @@ def normalize_report_row(record: dict[str, Any]) -> dict[str, Any]:
     return result
 
 
+def _classify_promo_type(record: dict[str, Any], default: str = "boost") -> str:
+    raw = " ".join(
+        str(record.get(k) or "")
+        for k in ("promoType", "serviceType", "transactionSource", "campaignType", "type")
+    ).lower()
+    if any(tok in raw for tok in ("отзыв", "review", "балл", "points")):
+        return "reviews_points"
+    if any(tok in raw for tok in ("полк", "shelf", "баннер", "banner")):
+        return "shelf"
+    if any(tok in raw for tok in ("буст", "boost", "ставк", "bid")):
+        return "boost"
+    return default
+
+
+def _split_ads_cash_and_bonuses(record: dict[str, Any]) -> tuple[float, float, float, float]:
+    """Return (cost_cash_rub, cost_bonuses, bonus_accrued, bonus_compensated)."""
+    cash_raw = (
+        record.get("costCashRub")
+        or record.get("cashSpend")
+        or record.get("moneySpend")
+        or record.get("realCost")
+        or record.get("costCash")
+    )
+    bonuses_raw = (
+        record.get("costBonuses")
+        or record.get("bonusSpend")
+        or record.get("bonusesSpent")
+        or record.get("spentBonuses")
+        or record.get("bonusCost")
+        or record.get("pointsSpent")
+    )
+    accrued_raw = (
+        record.get("bonusAccrued") or record.get("accruedBonuses") or record.get("bonusesAccrued")
+    )
+    compensated_raw = (
+        record.get("bonusCompensated")
+        or record.get("compensatedBonuses")
+        or record.get("bonusesCompensated")
+    )
+    total_raw = (
+        record.get("amount")
+        or record.get("transactionSum")
+        or record.get("cost")
+        or record.get("sum")
+    )
+    cost_bonuses = max(0.0, _float(bonuses_raw))
+    bonus_accrued = max(0.0, _float(accrued_raw))
+    bonus_compensated = max(0.0, _float(compensated_raw))
+    if cash_raw is not None:
+        cost_cash = max(0.0, _float(cash_raw))
+    else:
+        total_val = max(0.0, _float(total_raw))
+        cost_cash = max(0.0, total_val - cost_bonuses)
+    return cost_cash, cost_bonuses, bonus_accrued, bonus_compensated
+
+
 def _report_rows(
     records: list[dict[str, Any]], run_id: str, account_id: str, kind: str
 ) -> list[dict[str, Any]]:
@@ -300,6 +356,21 @@ def _report_rows(
                 day = datetime.strptime(str(day_value)[:10], "%d.%m.%Y").date()
             except ValueError:
                 raise ValueError(f"Yandex report row has invalid date: {day_value!r}") from None
+        cost_cash_rub, cost_bonuses, bonus_accrued, bonus_compensated = (
+            _split_ads_cash_and_bonuses(record) if kind == "ads" else (0.0, 0.0, 0.0, 0.0)
+        )
+        promo_type = _classify_promo_type(record, "boost") if kind == "ads" else ""
+        amount_val = (
+            cost_cash_rub
+            if kind == "ads"
+            else _float(
+                record.get("amount")
+                or record.get("transactionSum")
+                or record.get("realCost")
+                or record.get("cost")
+                or record.get("sum")
+            )
+        )
         result.append(
             {
                 **_rows([record], run_id, account_id)[0],
@@ -329,13 +400,12 @@ def _report_rows(
                     or record.get("orderItemsTotalAmount")
                     or record.get("orderedAmount")
                 ),
-                "amount": _float(
-                    record.get("amount")
-                    or record.get("transactionSum")
-                    or record.get("realCost")
-                    or record.get("cost")
-                    or record.get("sum")
-                ),
+                "amount": amount_val,
+                "cost_cash_rub": cost_cash_rub,
+                "cost_bonuses": cost_bonuses,
+                "bonus_accrued": bonus_accrued,
+                "bonus_compensated": bonus_compensated,
+                "promo_type": promo_type,
                 "transaction_id": str(
                     record.get("transactionId")
                     or record.get("id")

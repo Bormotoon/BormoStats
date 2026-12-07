@@ -83,3 +83,5 @@ class PnlRow(BaseModel):
     profit_before_tax_rub: float | None = None
     realization_fetched_at: str | None = None
     margin_pct: float
+    finance_status: str = "complete"
+    sales_revenue_rub: float | None = None

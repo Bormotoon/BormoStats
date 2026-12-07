@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
+from typing import Any
 
 PLACEHOLDER_VALUES = frozenset(
     {
@@ -68,15 +69,49 @@ def configured_credential(value: str | None) -> str:
     return "" if is_placeholder(value) else _normalized(value)
 
 
-def collect_marketplace_issues(env: Mapping[str, str | None]) -> list[str]:
-    """Report incomplete optional integrations during explicit credential checks."""
-    issues: list[str] = []
+MARKETPLACE_SOURCE_LABELS = {
+    "ozon_seller": ("ozon", "Ozon Seller"),
+    "ozon_performance": ("ozon", "Ozon Performance"),
+    "yandex_market": ("ym", "Яндекс Маркет"),
+}
+
+
+def collect_marketplace_warnings(env: Mapping[str, str | None]) -> list[dict[str, Any]]:
+    """Return structured warnings for partially configured marketplace integrations."""
+    warnings: list[dict[str, Any]] = []
     for name, keys in MARKETPLACE_CREDENTIAL_GROUPS.items():
         present = [key for key in keys if configured_credential(env.get(key))]
         if present and len(present) != len(keys):
-            missing = ", ".join(key for key in keys if key not in present)
-            issues.append(f"{name}: incomplete credentials; missing {missing}")
-    return issues
+            missing = [key for key in keys if key not in present]
+            source, label = MARKETPLACE_SOURCE_LABELS.get(name, (name, name))
+            if len(missing) == 1:
+                msg = f"{label} ({source}): не задан обязательный параметр {missing[0]}"
+            else:
+                msg = f"{label} ({source}): не заданы обязательные параметры {', '.join(missing)}"
+            warnings.append({"source": source, "group": name, "missing": missing, "message": msg})
+    # Secondary YM keys (pricing / reviews) require base YM business & campaign IDs.
+    if any(configured_credential(env.get(k)) for k in ("YM_API_KEY_PRICING", "YM_API_KEY_REVIEWS")):
+        missing_ym = [
+            k for k in ("YM_BUSINESS_ID", "YM_CAMPAIGN_ID") if not configured_credential(env.get(k))
+        ]
+        if missing_ym:
+            warnings.append(
+                {
+                    "source": "ym",
+                    "group": "yandex_market_secondary",
+                    "missing": missing_ym,
+                    "message": (
+                        "Яндекс Маркет (ym): не заданы обязательные параметры "
+                        + ", ".join(missing_ym)
+                    ),
+                }
+            )
+    return warnings
+
+
+def collect_marketplace_issues(env: Mapping[str, str | None]) -> list[str]:
+    """Report incomplete optional integrations during explicit credential checks."""
+    return [str(item["message"]) for item in collect_marketplace_warnings(env)]
 
 
 def is_strict_environment(env: Mapping[str, str | None]) -> bool:

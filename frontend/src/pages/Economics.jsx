@@ -7,6 +7,22 @@ import { makeMatcher } from '../components/DataTable.jsx';
 import BuyerCardLink from '../components/BuyerCardLink.jsx';
 import { ECONOMICS_GROUPS, ALL_ECONOMICS_COLUMNS, COMPACT_ECONOMICS_KEYS, loadEconomicsColumns } from '../utils/economicsColumns.js';
 
+const CATEGORY_LABELS_RU = {
+  delivery: 'Услуги доставки',
+  partners: 'Услуги партнёров',
+  promotion: 'Продвижение и реклама',
+  fbo: 'Услуги FBO',
+  other_services: 'Другие услуги и штрафы',
+  compensation: 'Компенсации и декомпенсации',
+  other_accruals: 'Прочие начисления',
+  marketing: 'Маркетинг и реклама',
+  acquiring: 'Эквайринг',
+  logistics: 'Логистика',
+  reverse_logistics: 'Обратная логистика',
+  storage: 'Хранение',
+  cross_docking: 'Кросс-докинг',
+  commission: 'Комиссия',
+};
 const button = 'rounded-lg border border-[var(--color-outline-variant)] px-3 py-2 text-sm hover:bg-[var(--color-surface-container)]';
 function format(value,col) {
   if (value==null) return '—';
@@ -41,8 +57,34 @@ export default function Economics() {
     :row.sku==='unallocated'&&col.key==='period'?'Суммы за период':row[col.key];
   const exportView=()=>{
     const cols=visibleCols;
-    downloadXlsx(`Экономика ${dateFrom}–${dateTo}`,'Экономика',cols.map(c=>({label:c.groupLabel?`${c.groupLabel} · ${c.label}`:c.label,type:c.type==='image'?'text':c.type,width:c.type==='text'?24:18})),
-      [data.total,...filtered].filter(Boolean).map(r=>cols.map(c=>shownValue(r,c))));
+    const rowsToExport = [data.total, ...filtered].filter(Boolean).map((r) =>
+      cols.map((c) => {
+        const val = shownValue(r, c);
+        if (c.type === 'percent' && val == null) {
+          return (c.key === 'roi' || c.key === 'profit_pct') ? '— (не задана себестоимость)' : '—';
+        }
+        return val;
+      })
+    );
+    if (data.finance_status && data.finance_status !== 'complete') {
+      const statusRow = cols.map(() => '');
+      statusRow[0] = 'Статус полноты данных';
+      if (statusRow.length > 1) statusRow[1] = 'Неполные финансовые данные';
+      if (statusRow.length > 2) statusRow[2] = data.finance_error_message || '';
+      rowsToExport.push(statusRow);
+    }
+    if (Math.abs(data.unreconciled_delta || 0) > 0.01) {
+      const deltaRow = cols.map(() => '');
+      deltaRow[0] = 'Неразобранная разница сверки';
+      if (deltaRow.length > 1) deltaRow[1] = Number((data.unreconciled_delta || 0).toFixed(2));
+      rowsToExport.push(deltaRow);
+    }
+    downloadXlsx(
+      `Экономика ${dateFrom}–${dateTo}`,
+      'Экономика',
+      cols.map(c=>({label:c.groupLabel?`${c.groupLabel} · ${c.label}`:c.label,type:c.type==='image'?'text':c.type,width:c.type==='text'?24:18})),
+      rowsToExport
+    );
   };
   const sticky=(c)=>c.key==='image_url'?{position:'sticky',left:0,zIndex:2,minWidth:56,width:56}:c.key==='offer_id'?{position:'sticky',left:keys.includes('image_url')?56:0,zIndex:2,minWidth:200,maxWidth:200}:{};
   const cell=(row,col)=>{
@@ -59,13 +101,16 @@ export default function Economics() {
     }
     return format(row[col.key],col);
   };
+  const hasOzon = marketplace === 'ozon' || (!marketplace && (data?.marketplaces?.includes('ozon') || data?.items?.some(r => r.marketplace === 'ozon')));
+  const hasYm = marketplace === 'ym' || (!marketplace && (data?.marketplaces?.includes('ym') || Boolean(data?.ym_sources)));
+  const ymStatusLabel = (s) => s === 'loaded' || s === 'complete' ? 'загружено' : s === 'rate_limited' ? 'лимит API (HTTP 420)' : s === 'partial' ? 'частично' : 'нет данных';
   if(loading)return <Spinner/>;
   if(error)return <p role="alert" className="p-4 text-red-700">{error.includes('403') ? 'Для просмотра юнит-экономики по артикулам и себестоимости требуется роль менеджера или администратора.' : `Не удалось загрузить экономику: ${error}`}</p>;
   return <div className="space-y-3 min-w-0">
     <div className="flex flex-wrap gap-2 items-center">
-      <button className={button} onClick={()=>setKeys(COMPACT_ECONOMICS_KEYS)}>Кратко · 16 столбцов</button>
-      <button className={button} onClick={()=>setKeys(ALL_ECONOMICS_COLUMNS.map(c=>c.key))}>Полностью · 66 столбцов</button>
-      <button className={button} onClick={()=>setPicker(!picker)} aria-expanded={picker}>Столбцы · {visibleCols.length}/66</button>
+      <button className={button} onClick={()=>setKeys(COMPACT_ECONOMICS_KEYS)}>Кратко · {COMPACT_ECONOMICS_KEYS.length} столбцов</button>
+      <button className={button} onClick={()=>setKeys(ALL_ECONOMICS_COLUMNS.map(c=>c.key))}>Полностью · {ALL_ECONOMICS_COLUMNS.length} столбцов</button>
+      <button className={button} onClick={()=>setPicker(!picker)} aria-expanded={picker}>Столбцы · {visibleCols.length}/{ALL_ECONOMICS_COLUMNS.length}</button>
       <button className={button} onClick={()=>setFiltersOpen(!filtersOpen)} aria-pressed={filtersOpen}>Фильтры</button>
       <button className={button} onClick={exportView} disabled={!data?.items?.length}>Скачать текущий вид в Excel</button>
       <input aria-label="Поиск по артикулу" className="rounded-lg border px-3 py-2 text-sm" placeholder="Артикул или название" value={search} onChange={e=>setSearch(e.target.value)}/>
@@ -80,11 +125,15 @@ export default function Economics() {
       <span>{data.tax_enabled?`Налог ${data.tax_rate_pct}% · ${data.tax_estimate?'оценка по дням / открытым месяцам':'по закрытым отчётам реализации'}`:'Налог отключён'}</span>
       <span>Нажмите + / − в заголовке группы, чтобы раскрыть детали</span>
       <span>Без распределения между артикулами · реклама по SKU: {(data.ads_sku_linked||0).toLocaleString('ru-RU',{maximumFractionDigits:2})} ₽</span>
-      <span>СНГ: {data.cis_coverage_complete?`${data.total?.sales_cis??0} шт. · отчёты за весь период`:'период загружен не полностью'}</span>
+      {hasOzon&&<span>СНГ: {data.cis_coverage_complete?`${data.total?.sales_cis??0} шт. · отчёты за весь период`:'период загружен не полностью'}</span>}
+      {hasYm&&data.ym_sources&&<span>Источники ЯМ: Заказы ({ymStatusLabel(data.ym_sources.orders)}) · Финансы ({ymStatusLabel(data.ym_sources.finance)}) · Реклама ({ymStatusLabel(data.ym_sources.ads)}) · Себестоимость ({ymStatusLabel(data.ym_sources.costs)})</span>}
     </div>
+    {data.errors?.length>0&&<p role="alert" className="rounded-lg bg-red-50 border border-red-300 p-3 text-sm text-red-800">Ошибка загрузки витрины: {data.errors.join(' ')}</p>}
+    {data.finance_status&&data.finance_status!=='complete'&&<p className="rounded-lg bg-amber-50 border border-amber-300 p-3 text-sm text-amber-900">{data.finance_error_message||'Финансовый отчёт за период загружен не полностью.'}{data.last_finance_report_at?` Последний успешный отчёт: ${data.last_finance_report_at}.`:''}</p>}
+    {Math.abs(data.unreconciled_delta||0)>0.01&&<p className="rounded-lg bg-amber-50 border border-amber-200 p-3 text-sm">Неразобранная разница сверки: {(data.unreconciled_delta||0).toLocaleString('ru-RU',{maximumFractionDigits:2})} ₽.</p>}
     {data.missing_costs?.length>0&&<p className="rounded-lg bg-amber-50 border border-amber-200 p-3 text-sm">Не задана себестоимость: {data.missing_costs.join(', ')}. Прибыль этих артикулов и общий итог прибыли не определены.</p>}
     {data.external_period_incomplete&&<p className="rounded-lg bg-amber-50 border border-amber-200 p-3 text-sm">Есть внешние расходы за целый месяц. Их сумма за выбранные дни не определена; прибыль без этих данных не рассчитывается.</p>}
-    {!data.cis_coverage_complete&&data.cis_missing_days?.length>0&&<p className="rounded-lg bg-amber-50 border border-amber-200 p-3 text-sm">Не загружены отчёты СНГ за {data.cis_missing_days.length} дн. выбранного периода. Итоги учитывают только имеющиеся данные. Сейчас обновлена последняя неделя; выберите её для полного расчёта.</p>}
+    {hasOzon&&!data.cis_coverage_complete&&data.cis_missing_days?.length>0&&<p className="rounded-lg bg-amber-50 border border-amber-200 p-3 text-sm">Не загружены отчёты СНГ за {data.cis_missing_days.length} дн. выбранного периода. Итоги учитывают только имеющиеся данные. Сейчас обновлена последняя неделя; выберите её для полного расчёта.</p>}
     {Object.values(filters).some(Boolean)&&<button className={button} onClick={()=>setFilters({})}>Сбросить фильтры</button>}
     <div className="overflow-auto rounded-xl border border-[var(--color-outline-variant)] max-w-full" style={{maxHeight:'68vh'}}>
       <table className="text-xs border-separate border-spacing-0" style={{width:'max-content',minWidth:'100%'}}>
@@ -100,7 +149,7 @@ export default function Economics() {
         </thead>
         <tbody>
           {[...(data.total?[data.total]:[]),...filtered].map((row,i)=><tr key={row.sku} className={i===0?'font-semibold':'hover:bg-slate-50'}>
-            {visibleCols.map(c=><td key={c.key} title={c.key==='offer_id'?`${row.title||''} · SKU ${row.sku}`:undefined}
+            {visibleCols.map(c=><td key={c.key} title={c.key==='offer_id'?`${row.title||''} · SKU ${row.sku}`:(c.key==='roi'||c.key==='profit_pct')&&row[c.key]==null?'Не задана себестоимость':undefined}
               className={`border-b border-r border-slate-200 px-2 py-2 tabular-nums whitespace-nowrap ${i===0?'bg-[#eaf1f7]':row.sku==='unallocated'?'bg-amber-50':c.key==='image_url'||c.key==='offer_id'?'bg-white':''} ${c.type==='text'?'text-left':'text-right'} ${typeof row[c.key]==='number'&&row[c.key]<0?'text-red-700':''}`}
               style={sticky(c)}>{cell(row,c)}</td>)}
           </tr>)}
@@ -112,7 +161,8 @@ export default function Economics() {
     <details className="md3-card-elevated p-3 text-xs"><summary className="cursor-pointer font-semibold">Источники и правила расчёта</summary>
       <div className="space-y-1 mt-2">{data.notes?.map(n=><p key={n}>{n}</p>)}
         <p>Обработано операций: {data.operations?.toLocaleString('ru-RU')}. Начислено по исходным операциям: {data.source_net_accrued?.toLocaleString('ru-RU',{maximumFractionDigits:2})} ₽.</p>
-        <p>Расходы без привязки: {Object.entries(data.unattributed_costs||{}).map(([k,v])=>`${k}: ${v.toLocaleString('ru-RU',{maximumFractionDigits:2})} ₽`).join('; ')||'нет'}.</p>
+        <p>Расходы без привязки: {Object.entries(data.unattributed_costs||{}).map(([k,v])=>`${CATEGORY_LABELS_RU[k]||k}: ${v.toLocaleString('ru-RU',{maximumFractionDigits:2})} ₽`).join('; ')||'нет'}.</p>
+        {Object.keys(data.unattributed_breakdown||{}).length>0&&<p>Детализация операций без привязки к SKU: {Object.entries(data.unattributed_breakdown).map(([k,v])=>`${k}: ${v.toLocaleString('ru-RU',{maximumFractionDigits:2})} ₽`).join('; ')}.</p>}
       </div>
     </details>
   </div>;

@@ -1,0 +1,95 @@
+"""Manual & scheduled data synchronization endpoints for organization admins."""
+
+from __future__ import annotations
+
+from datetime import date
+from typing import Any
+
+from app.api.errors import API_ERROR_RESPONSES
+from app.core.auth import AdminAuth, ManagerAuth, ViewerAuth
+from app.core.deps import ChClientDependency, SettingsDependency
+from app.services.sync_service import SyncService
+from fastapi import APIRouter, Request
+from pydantic import BaseModel, Field
+
+router = APIRouter(prefix="/sync", tags=["sync"], responses=API_ERROR_RESPONSES)
+
+
+class SyncRunRequest(BaseModel):
+    marketplace: str = "ym"
+    datasets: list[str] = Field(default_factory=list)
+    date_from: date | None = None
+    date_to: date | None = None
+    days: int = 30
+
+
+class SyncSettingItem(BaseModel):
+    dataset: str
+    enabled: bool = True
+    interval_minutes: int = 60
+    history_days: int = 30
+    overlap_days: int = 3
+
+
+class SyncSettingsUpdateRequest(BaseModel):
+    items: list[SyncSettingItem]
+
+
+def _redis_from_request(request: Request) -> Any:
+    return getattr(request.app.state, "redis_client", None)
+
+
+@router.get("/status")
+def sync_status(
+    ch: ChClientDependency,
+    settings: SettingsDependency,
+    auth: ViewerAuth,
+    request: Request,
+) -> dict[str, Any]:
+    return SyncService(ch, settings, auth.organization_id, _redis_from_request(request)).status()
+
+
+@router.post("/run")
+def run_sync(
+    payload: SyncRunRequest,
+    ch: ChClientDependency,
+    settings: SettingsDependency,
+    auth: ManagerAuth,
+    request: Request,
+) -> dict[str, Any]:
+    return SyncService(ch, settings, auth.organization_id, _redis_from_request(request)).run_sync(
+        marketplace=payload.marketplace,
+        datasets=payload.datasets,
+        date_from=payload.date_from,
+        date_to=payload.date_to,
+        days=payload.days,
+    )
+
+
+@router.get("/settings")
+def get_sync_settings(
+    ch: ChClientDependency,
+    settings: SettingsDependency,
+    auth: AdminAuth,
+    request: Request,
+) -> dict[str, Any]:
+    return {
+        "items": SyncService(
+            ch, settings, auth.organization_id, _redis_from_request(request)
+        ).get_settings()
+    }
+
+
+@router.put("/settings")
+def update_sync_settings(
+    payload: SyncSettingsUpdateRequest,
+    ch: ChClientDependency,
+    settings: SettingsDependency,
+    auth: AdminAuth,
+    request: Request,
+) -> dict[str, Any]:
+    return {
+        "items": SyncService(
+            ch, settings, auth.organization_id, _redis_from_request(request)
+        ).update_settings([item.model_dump() for item in payload.items])
+    }
