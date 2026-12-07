@@ -76,3 +76,12 @@ ignore:
       name: python
       type: binary
       location: /usr/local/bin/python3.14
+  - vulnerability: CVE-2026-107784
+    reason: >-
+      CPython tarfile drive-relative path traversal on Windows (CVSS 6.3); fixed in
+      unreleased 3.14.11; BormoStats containers run on Linux and never extract untrusted
+      tar archives on Windows.
+    package:
+      name: python
+      type: binary
+      location: /usr/local/bin/python3.14
