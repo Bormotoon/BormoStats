@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from datetime import UTC, date, datetime, timedelta
+from zoneinfo import ZoneInfo
 
 import pytest
 from app.tasks import maintenance, marts, ozon_collect, transforms, wb_collect
@@ -746,7 +747,10 @@ def test_finance_block_reconciles(
     }
     daily = api_client.get(
         "/api/v1/finance/daily",
-        params={"date_from": recent_day.isoformat(), "date_to": date.today().isoformat()},
+        params={
+            "date_from": recent_day.isoformat(),
+            "date_to": datetime.now(ZoneInfo("Europe/Moscow")).date().isoformat(),
+        },
     )
     assert daily.status_code == 200
     assert sum(i["net_accrued"] for i in daily.json()["items"]) == pytest.approx(55.0 - 35.0)

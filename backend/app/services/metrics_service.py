@@ -186,7 +186,7 @@ class MetricsService:
     ) -> list[dict[str, Any]]:
         return self._run(
             "finance_balance.sql",
-            as_of=as_of or date.today(),
+            as_of=as_of or datetime.now(ZoneInfo("Europe/Moscow")).date(),
             organization_id=organization_id,
             marketplace=marketplace,
             account_id=account_id,
