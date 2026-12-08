@@ -83,6 +83,7 @@ class DailyPnlService:
             )
         )
         fin_days: set[str] = set()
+        fin_keys: set[tuple[str, str, str]] = set()
         for r in self.ch.query(
             "SELECT day,marketplace,account_id,sales+returns AS revenue,net_accrued,"
             "if(marketplace='ozon',-details['loans_and_factoring'],0) AS financing,"
@@ -92,6 +93,7 @@ class DailyPnlService:
         ).named_results():
             day_str = str(r["day"])
             fin_days.add(day_str)
+            fin_keys.add((day_str, str(r["marketplace"]), str(r["account_id"])))
             target = rows[(day_str, r["marketplace"], r["account_id"])]
             for k in ("revenue", "net_accrued"):
                 target[k] += Decimal(str(r[k]))
@@ -135,6 +137,8 @@ class DailyPnlService:
             sum(s.qty) AS qty,
             sumIf(s.price_gross * s.qty, s.is_return = 0) AS sales_revenue,
             sumIf(s.price_gross * abs(s.qty), s.is_return = 1) AS returns_amount,
+            sumIf(s.buyer_price * s.qty, s.buyer_price IS NOT NULL) AS net_buyer_revenue,
+            countIf(s.buyer_price IS NULL) AS missing_buyer,
             sum(s.payout) AS payout_after_commission,
             sum(s.qty * if(ifNull(oc.cost_price_rub,0)>0,
                            oc.cost_price_rub,
@@ -161,10 +165,27 @@ class DailyPnlService:
         total_payout_after_comm = Decimal(0)
         for r in self.ch.query(sql, parameters=params).named_results():
             day_str = str(r["day"])
-            target = rows[(day_str, r["marketplace"], r["account_id"])]
+            mp_str = str(r["marketplace"])
+            aid_str = str(r["account_id"])
+            target = rows[(day_str, mp_str, aid_str)]
             for k in ("qty", "cogs"):
                 target[k] += Decimal(str(r[k]))
             target["missing_costs"] += r["missing_costs"]
+            if (
+                mp_str in ("wb", "ym")
+                and "net_buyer_revenue" in r
+                and (
+                    int(r.get("missing_buyer") or 0) == 0
+                    or Decimal(str(r.get("net_buyer_revenue") or 0)) != Decimal(0)
+                )
+            ):
+                target["buyer"] = Decimal(str(r.get("net_buyer_revenue") or 0))
+            if mp_str == "ym" and (day_str, mp_str, aid_str) not in fin_keys:
+                net_rev = Decimal(str(r.get("sales_revenue") or 0)) - Decimal(
+                    str(r.get("returns_amount") or 0)
+                )
+                target["revenue"] += net_rev
+                target["net_accrued"] += Decimal(str(r.get("payout_after_commission") or 0))
             if start.isoformat() <= day_str <= stop.isoformat():
                 total_sales_revenue += Decimal(str(r.get("sales_revenue") or 0))
                 total_returns_amount += Decimal(str(r.get("returns_amount") or 0))
@@ -269,9 +290,19 @@ class DailyPnlService:
                     (v["buyer_revenue"] for v in engine.rows.values()), Decimal(0)
                 )
 
-        # Buyer prices from mrt_sales_daily for WB and YM (never substitute seller revenue)
+        # Fallback buyer prices from mrt_sales_daily only when stg_sales did not populate them
         wb_ym_accounts = [(mp, aid) for mp, aid in accounts if mp in ("wb", "ym")]
-        if wb_ym_accounts:
+        missing_buyer_days = [
+            (mp, aid)
+            for mp, aid in wb_ym_accounts
+            if all(
+                rows[(d, mp, aid)]["buyer"] == Decimal(0)
+                for d in [
+                    (first + timedelta(days=i)).isoformat() for i in range((last - first).days + 1)
+                ]
+            )
+        ]
+        if missing_buyer_days:
             buyer_sql = (
                 "SELECT day, marketplace, account_id,"
                 " sumIf(buyer_revenue, buyer_revenue IS NOT NULL) AS buyer_sum,"
@@ -286,12 +317,12 @@ class DailyPnlService:
                 for r in self.ch.query(
                     buyer_sql,
                     parameters={
-                        "aids": list({aid for _, aid in wb_ym_accounts}),
+                        "aids": list({aid for _, aid in missing_buyer_days}),
                         "start": first,
                         "stop": last,
                     },
                 ).named_results():
-                    if (str(r["marketplace"]), str(r["account_id"])) in wb_ym_accounts and int(
+                    if (str(r["marketplace"]), str(r["account_id"])) in missing_buyer_days and int(
                         r.get("missing_buyer") or 0
                     ) == 0:
                         rows[(str(r["day"]), str(r["marketplace"]), str(r["account_id"]))][
