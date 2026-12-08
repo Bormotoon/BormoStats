@@ -201,6 +201,18 @@ class DailyTests(unittest.TestCase):
                             ),
                         ]
                     )
+                if "FROM mrt_sales_daily" in sql and "buyer_sum" in sql:
+                    return Result(
+                        [
+                            dict(
+                                day=date(2026, 9, 1),
+                                marketplace="ym",
+                                account_id="default",
+                                buyer_sum=350,
+                                missing_buyer=0,
+                            )
+                        ]
+                    )
                 if "FROM raw_wb_sales_report" in sql:
                     return Result(
                         [
@@ -238,8 +250,8 @@ class DailyTests(unittest.TestCase):
         items = res["items"]
         self.assertEqual(len(items), 1)
         day = items[0]
-        # WB buyer (1200 from raw_wb_finance_report) + YM buyer (500 from revenue) = 1700
-        self.assertEqual(day["buyer"], 1700)
+        # WB buyer (1200 from raw_wb_sales_report) + YM buyer (350 from mrt_sales_daily) = 1550
+        self.assertEqual(day["buyer"], 1550)
         # Revenue: 1000 + 500 = 1500
         self.assertEqual(day["revenue"], 1500)
         # Ads: 50 + 25 = 75

@@ -5,10 +5,17 @@ from __future__ import annotations
 import hashlib
 import json
 from datetime import UTC, date, datetime
+from decimal import Decimal
 from typing import Any
 from zoneinfo import ZoneInfo
 
+import structlog
+
 from collectors.common.time import as_ch_datetime, parse_dt
+from collectors.ym.errors import YmReportValidationError
+from common.finance import allocate_amount
+
+LOGGER = structlog.get_logger(__name__)
 
 
 def _dict(value: Any) -> dict[str, Any]:
@@ -118,7 +125,12 @@ def parse_orders(
                 subsidy = _float(_dict(components.get("subsidy")).get("value")) / count
                 seller = buyer + cashback + subsidy
             elif not seller:
-                seller = buyer + subsidy
+                if buyer == 0.0 and item.get("buyerPrice") is not None:
+                    buyer = _float(item.get("buyerPrice"))
+                if item.get("price") is not None:
+                    seller = _float(item.get("price"))
+                else:
+                    seller = buyer + subsidy
             offer_id = str(item.get("offerId") or item.get("shopSku") or "")
             result.append(
                 {
@@ -243,7 +255,11 @@ def parse_prices(
     result = []
     for record in records:
         price = _dict(record.get("price"))
-        buyer = record.get("buyerPrice") or record.get("cofinancePrice")
+        buyer = (
+            record.get("buyerPrice")
+            if record.get("buyerPrice") is not None
+            else record.get("cofinancePrice")
+        )
         result.append(
             {
                 "run_id": run_id,
@@ -269,11 +285,45 @@ def parse_prices(
 
 def normalize_report_row(record: dict[str, Any]) -> dict[str, Any]:
     """CSV uses UPPER_SNAKE_CASE, JSON uses camelCase (official report contract)."""
-    result = {}
+    if not isinstance(record, dict):
+        LOGGER.warning(
+            "ym_report_invalid_row",
+            parameter="record",
+            expected_type="dict",
+            actual_type=type(record).__name__,
+        )
+        raise YmReportValidationError(
+            f"Yandex Market report row must be a dict, got {type(record).__name__}",
+            parameter="record",
+            expected_type="dict",
+            actual_type=type(record).__name__,
+        )
+    result: dict[str, Any] = {}
     for key, value in record.items():
-        parts = key.lower().split("_")
+        if key is None:
+            LOGGER.warning(
+                "ym_report_null_column_key",
+                parameter="column_name",
+                expected_type="str",
+                actual_type="NoneType",
+            )
+            continue
+        if not isinstance(key, str):
+            LOGGER.warning(
+                "ym_report_non_str_column_key",
+                parameter=str(key),
+                expected_type="str",
+                actual_type=type(key).__name__,
+            )
+            key = str(key)
+        key_clean = key.strip()
+        if not key_clean:
+            continue
+        parts = key_clean.lower().split("_")
         normalized = (
-            parts[0] + "".join(part.title() for part in parts[1:]) if key.isupper() else key
+            parts[0] + "".join(part.title() for part in parts[1:])
+            if key_clean.isupper()
+            else key_clean
         )
         result[normalized] = value
     if "shopSku" in result:
@@ -349,13 +399,41 @@ def _report_rows(
             or record.get("eventDate")
             or record.get("day")
         )
+        if day_value is None or not str(day_value).strip():
+            LOGGER.warning(
+                "ym_report_invalid_date",
+                report_type=kind,
+                parameter="day",
+                expected_type="date|str",
+                actual_type=type(day_value).__name__,
+            )
+            raise YmReportValidationError(
+                f"Yandex report row has missing date: {day_value!r}",
+                report_type=kind,
+                parameter="day",
+                expected_type="date|str",
+                actual_type=type(day_value).__name__,
+            )
         try:
             day = date.fromisoformat(str(day_value)[:10])
         except ValueError:
             try:
                 day = datetime.strptime(str(day_value)[:10], "%d.%m.%Y").date()
             except ValueError:
-                raise ValueError(f"Yandex report row has invalid date: {day_value!r}") from None
+                LOGGER.warning(
+                    "ym_report_invalid_date",
+                    report_type=kind,
+                    parameter="day",
+                    expected_type="ISO8601|dd.mm.yyyy",
+                    actual_type=type(day_value).__name__,
+                )
+                raise YmReportValidationError(
+                    f"Yandex report row has invalid date: {day_value!r}",
+                    report_type=kind,
+                    parameter="day",
+                    expected_type="ISO8601|dd.mm.yyyy",
+                    actual_type=type(day_value).__name__,
+                ) from None
         cost_cash_rub, cost_bonuses, bonus_accrued, bonus_compensated = (
             _split_ads_cash_and_bonuses(record) if kind == "ads" else (0.0, 0.0, 0.0, 0.0)
         )
@@ -469,12 +547,31 @@ def parse_feedbacks(
 def parse_order_statistics(
     records: list[dict[str, Any]], run_id: str, account_id: str
 ) -> list[dict[str, Any]]:
-    """Keep per-order prices; attribute order-level fees only to single-offer orders."""
+    """Keep per-order prices and allocate order-level commissions proportionally across SKUs."""
     rows: list[dict[str, Any]] = []
+    fee_types = {"FEE"}
+    acq_types = {"AGENCY", "PAYMENT_TRANSFER"}
+    log_types = {
+        "DELIVERY_TO_CUSTOMER",
+        "EXPRESS_DELIVERY_TO_CUSTOMER",
+        "SORTING",
+        "INTAKE_SORTING",
+        "CROSSREGIONAL_DELIVERY",
+        "AGENCY_COMMISSION_3PL",
+    }
 
-    def attributed(fees: dict[str, float], count: int, types: set[str]) -> float | None:
+    def _allocate_group(
+        fees: dict[str, float],
+        weights: list[Decimal],
+        types: set[str],
+    ) -> list[float | None]:
         values = [value for key, value in fees.items() if key in types]
-        return sum(values) if count == 1 and values else None
+        if not values or not weights:
+            return [None] * len(weights)
+        total = sum((Decimal(str(v)) for v in values), Decimal(0))
+        if len(weights) == 1:
+            return [float(total)]
+        return [float(part) for part in allocate_amount(total, weights)]
 
     for order in records:
         items = [
@@ -491,20 +588,52 @@ def parse_order_statistics(
             and not item.get("shopServiceType")
             and str(item["shopSku"]) not in present
         )
-        item_count = len(items)
+        if not items:
+            continue
         commissions = [c for c in order.get("commissions", []) if isinstance(c, dict)]
         fees: dict[str, float] = {}
         for commission in commissions:
             kind = str(commission.get("type") or "")
             if "actual" in commission:
                 fees[kind] = fees.get(kind, 0) + _float(commission["actual"])
+
+        item_prices: list[dict[str, float]] = []
+        rev_weights: list[Decimal] = []
+        qty_weights: list[Decimal] = []
         for item in items:
             price_parts = {
                 str(p.get("type")): _float(p.get("costPerItem"))
                 for p in item.get("prices", [])
                 if isinstance(p, dict) and p.get("costPerItem") is not None
             }
+            item_prices.append(price_parts)
+            qty_val = max(0, _int(item.get("count")))
+            buyer_val = price_parts.get("BUYER")
+            subsidy_val = (
+                price_parts.get("SUBSIDY", 0.0)
+                + price_parts.get("CASHBACK", 0.0)
+                + price_parts.get("MARKETPLACE", 0.0)
+            )
+            seller_val = price_parts.get("SELLER") or ((buyer_val or 0.0) + subsidy_val)
+            rev_weights.append(Decimal(str(seller_val)) * Decimal(qty_val))
+            qty_weights.append(Decimal(max(1, qty_val)))
 
+        if len(items) == 1:
+            allocation_rule = "direct_single_sku"
+            weights = rev_weights
+        elif sum(rev_weights, Decimal(0)) > Decimal(0):
+            allocation_rule = "proportional_by_seller_revenue"
+            weights = rev_weights
+        else:
+            allocation_rule = "proportional_by_qty"
+            weights = qty_weights
+
+        alloc_fees = _allocate_group(fees, weights, fee_types)
+        alloc_acqs = _allocate_group(fees, weights, acq_types)
+        alloc_logs = _allocate_group(fees, weights, log_types)
+
+        for idx, item in enumerate(items):
+            price_parts = item_prices[idx]
             rows.append(
                 {
                     "run_id": run_id,
@@ -524,25 +653,15 @@ def parse_order_statistics(
                     "cofinance_value": _float(item["cofinanceValue"])
                     if item.get("cofinanceValue") is not None
                     else None,
-                    "fee": attributed(fees, item_count, {"FEE"}),
-                    "acquiring": attributed(fees, item_count, {"AGENCY", "PAYMENT_TRANSFER"}),
-                    "logistics": attributed(
-                        fees,
-                        item_count,
-                        {
-                            "DELIVERY_TO_CUSTOMER",
-                            "EXPRESS_DELIVERY_TO_CUSTOMER",
-                            "SORTING",
-                            "INTAKE_SORTING",
-                            "CROSSREGIONAL_DELIVERY",
-                            "AGENCY_COMMISSION_3PL",
-                        },
-                    ),
+                    "fee": alloc_fees[idx],
+                    "acquiring": alloc_acqs[idx],
+                    "logistics": alloc_logs[idx],
                     "payload": json.dumps(
                         {
                             "item": item,
                             "initialItems": order.get("initialItems", []),
                             "commissions": commissions,
+                            "allocation_rule": allocation_rule,
                         },
                         ensure_ascii=True,
                         default=str,

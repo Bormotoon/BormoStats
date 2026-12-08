@@ -12,11 +12,14 @@ from datetime import date, datetime, timedelta
 from typing import Any
 
 import httpx
+import structlog
 
 from collectors.common.http_client import JsonHttpClient
 from collectors.common.retry import parse_retry_after_seconds
 from collectors.ym import endpoints
-from collectors.ym.errors import YmApiError, YmAuthError, YmRateLimitError
+from collectors.ym.errors import YmApiError, YmAuthError, YmRateLimitError, YmReportValidationError
+
+LOGGER = structlog.get_logger(__name__)
 
 
 def _items(payload: Any, *keys: str) -> list[dict[str, Any]]:
@@ -365,15 +368,85 @@ class YmClient:
                 if not files:
                     raise ValueError("Yandex report archive contains no CSV/JSON files")
         rows: list[dict[str, Any]] = []
+        endpoint_label = endpoints.REPORT_GENERATE_PATH.format(report_type=report_type or "unknown")
         for data in files:
             text = data.decode("utf-8-sig")
             if output_format.upper() == "JSON":
                 parsed = json.loads(text)
-                rows.extend(parsed if isinstance(parsed, list) else _items(parsed, "rows"))
+                raw_list = parsed if isinstance(parsed, list) else _items(parsed, "rows")
+                for idx, item in enumerate(raw_list):
+                    if not isinstance(item, dict):
+                        LOGGER.warning(
+                            "ym_report_invalid_row_type",
+                            endpoint=endpoint_label,
+                            report_type=report_type or "unknown",
+                            parameter=f"rows[{idx}]",
+                            expected_type="dict",
+                            actual_type=type(item).__name__,
+                        )
+                        raise YmReportValidationError(
+                            f"Yandex Market {report_type or 'report'} row {idx} has invalid type",
+                            endpoint=endpoint_label,
+                            report_type=report_type or "unknown",
+                            parameter=f"rows[{idx}]",
+                            expected_type="dict",
+                            actual_type=type(item).__name__,
+                        )
+                    rows.append(item)
             else:
+                if not text.strip():
+                    continue
                 try:
-                    dialect = csv.Sniffer().sniff(text[:8192], delimiters=",;\t")
+                    dialect: type[csv.Dialect] | csv.Dialect = csv.Sniffer().sniff(
+                        text[:8192], delimiters=",;\t"
+                    )
                 except csv.Error:
-                    dialect = csv.excel
-                rows.extend(csv.DictReader(io.StringIO(text), dialect=dialect))
+                    header_line = text.splitlines()[0] if text.splitlines() else ""
+                    if ";" in header_line and "," not in header_line:
+
+                        class _SemicolonExcel(csv.excel):
+                            delimiter = ";"
+
+                        dialect = _SemicolonExcel
+                    elif "\t" in header_line and "," not in header_line:
+                        dialect = csv.excel_tab
+                    else:
+                        dialect = csv.excel
+                reader = csv.DictReader(
+                    io.StringIO(text), dialect=dialect, restkey="__ym_extra_cols__"
+                )
+                extra_warned = False
+                null_warned = False
+                for row in reader:
+                    if None in row:
+                        if not null_warned:
+                            LOGGER.warning(
+                                "ym_report_null_column_header",
+                                endpoint=endpoint_label,
+                                report_type=report_type or "unknown",
+                                parameter="csv_header",
+                                expected_type="str",
+                                actual_type="NoneType",
+                            )
+                            null_warned = True
+                        row.pop(None, None)
+                    if "__ym_extra_cols__" in row:
+                        if not extra_warned:
+                            LOGGER.warning(
+                                "ym_report_extra_csv_columns",
+                                endpoint=endpoint_label,
+                                report_type=report_type or "unknown",
+                                parameter="csv_columns",
+                                expected_type="dict[str, str]",
+                                actual_type="extra_columns",
+                            )
+                            extra_warned = True
+                        row.pop("__ym_extra_cols__", None)
+                    clean_row: dict[str, Any] = {
+                        k: v for k, v in row.items() if isinstance(k, str) and k.strip()
+                    }
+                    if clean_row and any(
+                        v is not None and str(v).strip() != "" for v in clean_row.values()
+                    ):
+                        rows.append(clean_row)
         return rows

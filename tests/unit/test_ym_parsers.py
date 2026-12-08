@@ -2,6 +2,8 @@ from __future__ import annotations
 
 from datetime import UTC, datetime
 
+import pytest
+
 from collectors.ym.parsers import (
     parse_feedbacks,
     parse_offer_mappings,
@@ -268,7 +270,9 @@ def test_payment_report_uses_transaction_source_for_sales_and_returns() -> None:
     ]
 
 
-def test_statistics_retains_buyer_prices_and_only_attributable_order_commissions() -> None:
+def test_statistics_retains_buyer_prices_and_allocates_order_commissions() -> None:
+    import json
+
     from collectors.ym.parsers import parse_order_statistics
 
     order = {
@@ -295,10 +299,82 @@ def test_statistics_retains_buyer_prices_and_only_attributable_order_commissions
         120,
         10,
     )
-    order["items"].append({"shopSku": "two", "count": 1})
+    assert json.loads(one["payload"])["allocation_rule"] == "direct_single_sku"
+
+    order["items"].append(
+        {
+            "shopSku": "two",
+            "count": 1,
+            "prices": [{"type": "BUYER", "costPerItem": 900}],
+        }
+    )
     multiple = parse_order_statistics([order], "run", "account")
-    assert all(row["fee"] is None and row["acquiring"] is None for row in multiple)
-    assert multiple[1]["buyer_price"] is None
+    assert len(multiple) == 2
+    assert round(sum(r["fee"] for r in multiple), 2) == 120.0
+    assert round(sum(r["acquiring"] for r in multiple), 2) == 10.0
+    assert multiple[0]["fee"] == 80.0
+    assert multiple[1]["fee"] == 40.0
+    assert multiple[1]["buyer_price"] == 900.0
+    assert json.loads(multiple[0]["payload"])["allocation_rule"] == "proportional_by_seller_revenue"
+
+
+def test_normalize_report_row_handles_none_keys_and_logs_without_secrets(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    from collectors.ym.errors import YmReportValidationError
+    from collectors.ym.parsers import normalize_report_row, parse_shows_sales
+
+    row_with_none = {
+        None: ["extra1", "extra2"],
+        "": "empty_header",
+        "DAY": "2026-11-15",
+        "OFFER_ID": "13003HR",
+        "SHOWS": "120",
+        "CLICKS": "12",
+        "TO_CART": "3",
+        "ORDERS": "1",
+        "REVENUE": "3508",
+    }
+    normalized = normalize_report_row(row_with_none)
+    assert normalized["day"] == "2026-11-15"
+    assert normalized["offerId"] == "13003HR"
+    assert None not in normalized
+
+    parsed = parse_shows_sales([row_with_none], "run-1", "149161721")
+    assert len(parsed) == 1
+    assert parsed[0]["offer_id"] == "13003HR"
+    assert parsed[0]["shows"] == 120
+
+    with pytest.raises(YmReportValidationError):
+        parse_shows_sales([{"DAY": None, "OFFER_ID": "13003HR"}], "run-1", "149161721")
+
+    captured = capsys.readouterr()
+    assert "Api-Key" not in captured.out + captured.err
+
+
+def test_download_report_handles_extra_csv_delimiters_and_none_headers(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from collectors.ym.client import YmClient
+
+    csv_body = "DAY;OFFER_ID;SHOWS;\n2026-11-15;13003HR;45;trailing1;trailing2\n"
+
+    class FakeResp:
+        content = csv_body.encode("utf-8")
+
+        def raise_for_status(self) -> None:
+            pass
+
+    monkeypatch.setattr("collectors.ym.client.httpx.get", lambda *_a, **_k: FakeResp())
+    client = YmClient("secret-token")
+    rows = client._download_report(
+        "https://example.test/report.csv", "CSV", report_type="shows-sales"
+    )
+    assert len(rows) == 1
+    assert rows[0]["DAY"] == "2026-11-15"
+    assert rows[0]["OFFER_ID"] == "13003HR"
+    assert None not in rows[0]
+    client.close()
 
 
 def test_tariffs_do_not_sum_alternative_prices_for_same_service() -> None:

@@ -683,7 +683,6 @@ def _query_funnel_finance(
         fin_sql = f"""SELECT
           day, account_id,
           sales + returns AS revenue,
-          sales + returns AS buyer,
           -(
             commission + acquiring + logistics + reverse_logistics
             + storage + acceptance + penalties + other
@@ -697,28 +696,33 @@ def _query_funnel_finance(
         qty_sql = f"""SELECT
           day, account_id,
           sumIf(qty, qty > 0) AS sold,
-          -sumIf(qty, qty < 0) AS returned
+          -sumIf(qty, qty < 0) AS returned,
+          sumIf(buyer_price * qty, buyer_price IS NOT NULL) AS buyer_sum,
+          countIf(buyer_price IS NULL) AS missing_buyer
         FROM stg_sales FINAL
         WHERE marketplace = %(marketplace)s AND account_id IN ({scoped})
           AND day BETWEEN %(start)s AND %(stop)s
         GROUP BY day, account_id"""
-        qty_by_day_acc: dict[tuple[str, str], tuple[int, int]] = {}
+        qty_by_day_acc: dict[tuple[str, str], tuple[int, int, float | None]] = {}
         for qrow in client.query(qty_sql, parameters=params).named_results():
+            missing_b = int(qrow.get("missing_buyer") or 0)
+            buyer_val = float(qrow.get("buyer_sum") or 0) if missing_b == 0 else None
             qty_by_day_acc[(str(qrow["day"]), str(qrow["account_id"]))] = (
                 round(float(qrow.get("sold") or 0)),
                 round(float(qrow.get("returned") or 0)),
+                buyer_val,
             )
         daily = []
         for r in fin_rows:
             day_str = str(r["day"])
             acc_str = str(r["account_id"])
-            sold_qty, returned_qty = qty_by_day_acc.get((day_str, acc_str), (0, 0))
+            sold_qty, returned_qty, buyer_val = qty_by_day_acc.get((day_str, acc_str), (0, 0, None))
             daily.append(
                 {
                     "day": day_str,
                     "account_id": acc_str,
                     "revenue": float(r["revenue"]) if can_view_finance else 0.0,
-                    "buyer": float(r["buyer"]) if can_view_finance else 0.0,
+                    "buyer": buyer_val if can_view_finance else 0.0,
                     "mp_cost": float(r["mp_cost"]) if can_view_finance else 0.0,
                     "sold": sold_qty,
                     "returned": returned_qty,

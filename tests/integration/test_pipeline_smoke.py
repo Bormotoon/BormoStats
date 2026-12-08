@@ -492,6 +492,7 @@ def test_pipeline_smoke_bootstrap_ingest_transform_marts_api(
             "revenue": 200.0,
             "returns_qty": 0,
             "payout": 80.0,
+            "has_unconfirmed_payout": 0,
         }
     ]
     assert sales_response.json()["pagination"] == {

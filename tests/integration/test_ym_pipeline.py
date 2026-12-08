@@ -352,7 +352,7 @@ def test_partial_return_preserves_delivery_and_counts_only_returned_units(
             "SELECT qty, payout, is_return FROM stg_sales FINAL "
             "WHERE marketplace='ym' AND account_id='777' ORDER BY is_return"
         ).result_rows
-        assert rows == [(2, 2000.0, 0), (-1, -1000.0, 1)]
+        assert rows == [(2, 1860.0, 0), (-1, -940.0, 1)]
     finally:
         ch.close()
 
@@ -498,17 +498,21 @@ def test_first_import_returned_order_recovers_sale_from_finance_or_marks_unobser
             parameters={"days": 30},
         )
         rows = ch.query(
-            "SELECT order_id, is_return, qty, payout, meta_json FROM stg_sales FINAL "
+            "SELECT order_id, is_return, qty, payout, meta_json, price_gross FROM stg_sales FINAL "
             "WHERE marketplace='ym' AND account_id='777' AND order_id IN ('801', '802') "
             "ORDER BY order_id, is_return"
         ).result_rows
         assert len(rows) == 3
-        # Order 801 has both the finance-recovered sale (+1) and the return (-1)
-        assert rows[0][:4] == ("801", 0, 1, 1000.0)
+        # Order 801 has both the finance-recovered sale (+1) and the return (-1);
+        # without order-level fees, payout is NULL (never equated to seller_price * qty).
+        assert rows[0][:4] == ("801", 0, 1, None)
+        assert rows[0][5] == 1000.0
         assert "recovered_from_finance" in rows[0][4]
-        assert rows[1][:4] == ("801", 1, -1, -1000.0)
+        assert rows[1][:4] == ("801", 1, -1, None)
+        assert rows[1][5] == 1000.0
         # Order 802 has no fake sale invented, and its return is marked unobserved
-        assert rows[2][:4] == ("802", 1, -1, -1000.0)
+        assert rows[2][:4] == ("802", 1, -1, None)
+        assert rows[2][5] == 1000.0
         assert "return_without_observed_delivery" in rows[2][4]
     finally:
         ch.close()

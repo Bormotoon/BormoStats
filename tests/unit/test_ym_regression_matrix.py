@@ -65,7 +65,7 @@ def test_2_ym_fallback_sql_uses_price_gross_and_surfaces_sql_errors() -> None:
     res = ArticleEconomicsService(FailingSalesCH(), "default").build(  # type: ignore[arg-type]
         date(2026, 11, 8), date(2026, 12, 7), marketplace="ym"
     )
-    sales_sql = next(s for s in seen_sql if "FROM stg_sales" in s)
+    sales_sql = next(s for s in seen_sql if "FROM stg_sales" in s and "GROUP BY s.day" in s)
     assert "s.sales_rub" not in sales_sql
     assert "s.price_gross" in sales_sql
     assert res["status"] == "error"

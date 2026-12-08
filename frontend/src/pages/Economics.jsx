@@ -24,11 +24,22 @@ const CATEGORY_LABELS_RU = {
   commission: 'Комиссия',
 };
 const button = 'rounded-lg border border-[var(--color-outline-variant)] px-3 py-2 text-sm hover:bg-[var(--color-surface-container)]';
-function format(value,col) {
+const ESTIMATED_KEYS = new Set([
+  'commission', 'commission_unit', 'commission_pct', 'commission_rf', 'commission_cis',
+  'mp_cost', 'mp_cost_unit', 'mp_cost_pct',
+  'acquiring', 'acquiring_unit', 'acquiring_pct',
+  'logistics', 'logistics_unit', 'logistics_pct',
+  'net_accrued', 'net_accrued_unit',
+  'operating', 'operating_unit', 'operating_pct',
+  'profit', 'profit_unit', 'profit_pct', 'roi',
+]);
+function format(value,col,estimated=false) {
   if (value==null) return '—';
   if (col.type==='text') return String(value);
-  if (col.type==='percent') return (value*100).toLocaleString('ru-RU',{maximumFractionDigits:2})+'%';
-  return Number(value).toLocaleString('ru-RU',{maximumFractionDigits:col.key.endsWith('_unit')?0:2});
+  const formatted = col.type==='percent'
+    ? (value*100).toLocaleString('ru-RU',{maximumFractionDigits:2})+'%'
+    : Number(value).toLocaleString('ru-RU',{maximumFractionDigits:col.key.endsWith('_unit')?0:2});
+  return estimated && ESTIMATED_KEYS.has(col.key) ? `≈ ${formatted}` : formatted;
 }
 export default function Economics() {
   const {query,dateFrom,dateTo,searchParams,marketplace}=usePageFilters();
@@ -57,32 +68,42 @@ export default function Economics() {
     :row.sku==='unallocated'&&col.key==='period'?'Суммы за период':row[col.key];
   const exportView=()=>{
     const cols=visibleCols;
-    const rowsToExport = [data.total, ...filtered].filter(Boolean).map((r) =>
-      cols.map((c) => {
+    const showDataStatus = Boolean(data.finance_status && data.finance_status !== 'complete');
+    const rowsToExport = [data.total, ...filtered].filter(Boolean).map((r) => {
+      const base = cols.map((c) => {
         const val = shownValue(r, c);
         if (c.type === 'percent' && val == null) {
           return (c.key === 'roi' || c.key === 'profit_pct') ? '— (не задана себестоимость)' : '—';
         }
         return val;
-      })
-    );
-    if (data.finance_status && data.finance_status !== 'complete') {
-      const statusRow = cols.map(() => '');
-      statusRow[0] = 'Статус полноты данных';
-      if (statusRow.length > 1) statusRow[1] = 'Неполные финансовые данные';
-      if (statusRow.length > 2) statusRow[2] = data.finance_error_message || '';
-      rowsToExport.push(statusRow);
+      });
+      if (showDataStatus) {
+        const rowEstimated = Boolean(r.is_estimated || (r.sku === 'total' && data.is_estimated));
+        base.push(r.sku === 'unallocated' ? '—' : rowEstimated ? 'Расчётная оценка (фин. отчёт не загружен)' : 'Подтверждено (фин. отчёт)');
+      }
+      return base;
+    });
+    if (showDataStatus) {
+      const modeRow = new Array(cols.length + 1).fill('');
+      modeRow[0] = 'Режим расчёта';
+      if (modeRow.length > 1) modeRow[1] = 'Расчётная оценка (финансовый отчёт не загружен)';
+      if (modeRow.length > 2) modeRow[2] = data.finance_error_message || '';
+      rowsToExport.unshift(modeRow);
     }
     if (Math.abs(data.unreconciled_delta || 0) > 0.01) {
-      const deltaRow = cols.map(() => '');
+      const deltaRow = new Array(cols.length + (showDataStatus ? 1 : 0)).fill('');
       deltaRow[0] = 'Неразобранная разница сверки';
       if (deltaRow.length > 1) deltaRow[1] = Number((data.unreconciled_delta || 0).toFixed(2));
       rowsToExport.push(deltaRow);
     }
+    const exportHeaders = cols.map(c=>({label:c.groupLabel?`${c.groupLabel} · ${c.label}`:c.label,type:c.type==='image'?'text':c.type,width:c.type==='text'?24:18}));
+    if (showDataStatus) {
+      exportHeaders.push({label:'Статус данных',type:'text',width:34});
+    }
     downloadXlsx(
       `Экономика ${dateFrom}–${dateTo}`,
       'Экономика',
-      cols.map(c=>({label:c.groupLabel?`${c.groupLabel} · ${c.label}`:c.label,type:c.type==='image'?'text':c.type,width:c.type==='text'?24:18})),
+      exportHeaders,
       rowsToExport
     );
   };
@@ -99,7 +120,7 @@ export default function Economics() {
         <BuyerCardLink marketplace={rowMp} productId={row.sku}>{row.offer_id||row.sku}</BuyerCardLink>
       </span>;
     }
-    return format(row[col.key],col);
+    return format(row[col.key],col,Boolean(row.is_estimated || (row.sku==='total' && data?.is_estimated)));
   };
   const hasOzon = marketplace === 'ozon' || (!marketplace && (data?.marketplaces?.includes('ozon') || data?.items?.some(r => r.marketplace === 'ozon')));
   const hasWb = marketplace === 'wb' || (!marketplace && (data?.marketplaces?.includes('wb') || Boolean(data?.source_coverage?.wb)));
@@ -135,7 +156,7 @@ export default function Economics() {
       {hasOzon&&ozonSources&&<span>Источники Ozon: Продажи ({sourceStatusLabel(ozonSources.orders,'ozon')}) · Финансы ({sourceStatusLabel(ozonSources.finance,'ozon')}) · Реклама ({sourceStatusLabel(ozonSources.ads,'ozon')}) · Себестоимость ({sourceStatusLabel(ozonSources.costs,'ozon')})</span>}
     </div>
     {data.errors?.length>0&&<p role="alert" className="rounded-lg bg-red-50 border border-red-300 p-3 text-sm text-red-800">Ошибка загрузки витрины: {data.errors.join(' ')}</p>}
-    {data.finance_status&&data.finance_status!=='complete'&&<p className="rounded-lg bg-amber-50 border border-amber-300 p-3 text-sm text-amber-900">{data.finance_error_message||'Финансовый отчёт за период загружен не полностью.'}{data.last_finance_report_at?` Последний успешный отчёт: ${data.last_finance_report_at}.`:''}</p>}
+    {data.finance_status&&data.finance_status!=='complete'&&<div role="status" className="rounded-lg bg-amber-50 border border-amber-300 p-3 text-sm text-amber-950 flex flex-wrap items-center gap-2"><span className="px-2 py-0.5 rounded-full text-xs font-semibold bg-amber-200 text-amber-950">Расчётная оценка</span><span>{data.finance_error_message||'Финансовый отчёт за период загружен не полностью. Суммы с «≈» рассчитаны по заказам и тарифам и не являются подтверждённым фактом.'}{data.last_finance_report_at?` Последний успешный отчёт: ${data.last_finance_report_at}.`:''}</span></div>}
     {Math.abs(data.unreconciled_delta||0)>0.01&&<p className="rounded-lg bg-amber-50 border border-amber-200 p-3 text-sm">Неразобранная разница сверки: {(data.unreconciled_delta||0).toLocaleString('ru-RU',{maximumFractionDigits:2})} ₽.</p>}
     {data.missing_costs?.length>0&&<p className="rounded-lg bg-amber-50 border border-amber-200 p-3 text-sm">Не задана себестоимость: {data.missing_costs.join(', ')}. Прибыль этих артикулов и общий итог прибыли не определены.</p>}
     {data.external_period_incomplete&&<p className="rounded-lg bg-amber-50 border border-amber-200 p-3 text-sm">Есть внешние расходы за целый месяц. Их сумма за выбранные дни не определена; прибыль без этих данных не рассчитывается.</p>}

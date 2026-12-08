@@ -7,26 +7,31 @@ WITH names AS (
   GROUP BY marketplace, account_id, product_id
 )
 SELECT
-  day,
-  marketplace,
-  account_id,
-  product_id,
+  s.day AS day,
+  s.marketplace AS marketplace,
+  s.account_id AS account_id,
+  s.product_id AS product_id,
   any(n.name) AS title,
   any(n.article) AS offer_id,
   any(n.image) AS image_url,
-  sum(qty) AS qty,
-  sum(revenue) AS revenue,
-  sum(returns_qty) AS returns_qty,
-  sum(ifNull(payout, 0)) AS payout
-FROM mrt_sales_daily FINAL
-LEFT JOIN names AS n USING (marketplace, account_id, product_id)
-WHERE day BETWEEN %(date_from)s AND %(date_to)s
-  AND (%(marketplace)s = '' OR marketplace = %(marketplace)s)
-  AND (%(account_id)s = '' OR account_id = %(account_id)s)
-  AND (marketplace, account_id) IN (
+  sum(s.qty) AS qty,
+  sum(s.revenue) AS revenue,
+  sum(s.returns_qty) AS returns_qty,
+  if(
+    countIf(s.payout IS NOT NULL) > 0,
+    sumIf(s.payout, s.payout IS NOT NULL),
+    CAST(NULL, 'Nullable(Float64)')
+  ) AS payout,
+  toUInt8(max(s.has_unconfirmed_payout) > 0 OR countIf(s.payout IS NULL) > 0) AS has_unconfirmed_payout
+FROM mrt_sales_daily AS s FINAL
+LEFT JOIN names AS n ON n.marketplace = s.marketplace AND n.account_id = s.account_id AND n.product_id = s.product_id
+WHERE s.day BETWEEN %(date_from)s AND %(date_to)s
+  AND (%(marketplace)s = '' OR s.marketplace = %(marketplace)s)
+  AND (%(account_id)s = '' OR s.account_id = %(account_id)s)
+  AND (s.marketplace, s.account_id) IN (
     SELECT marketplace, account_id FROM dim_account FINAL WHERE organization_id = %(organization_id)s
   )
-GROUP BY day, marketplace, account_id, product_id
-ORDER BY day, revenue DESC
+GROUP BY s.day, s.marketplace, s.account_id, s.product_id
+ORDER BY s.day, revenue DESC
 LIMIT %(limit)s
 OFFSET %(offset)s

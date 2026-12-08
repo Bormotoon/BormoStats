@@ -32,3 +32,24 @@ class YmRateLimitError(YmApiError):
 
 class YmAuthError(YmApiError):
     """Invalid or insufficient Yandex Market API credentials."""
+
+
+class YmReportValidationError(YmApiError, ValueError):
+    """Malformed or unexpected Yandex Market report structure or field type."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        endpoint: str = "",
+        report_type: str = "",
+        parameter: str = "",
+        expected_type: str = "",
+        actual_type: str = "",
+    ) -> None:
+        super().__init__(message)
+        self.endpoint = endpoint
+        self.report_type = report_type
+        self.parameter = parameter
+        self.expected_type = expected_type
+        self.actual_type = actual_type

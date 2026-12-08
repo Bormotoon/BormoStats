@@ -157,6 +157,21 @@ export default function SyncPanel() {
 
       {error && <p role="alert" className="rounded-lg bg-red-50 border border-red-200 p-3 text-sm text-red-800">{error}</p>}
       {notice && <p className="rounded-lg bg-blue-50 border border-blue-200 p-3 text-sm text-blue-900">{notice}</p>}
+      {statusData && statusData.overall_status === "partial" && (statusData.incomplete_datasets?.length > 0 || statusData.datasets?.some((d) => d.error_message)) && (
+        <div role="status" className="rounded-lg bg-amber-50 border border-amber-300 p-3 text-xs text-amber-950 space-y-1">
+          <p className="font-semibold">
+            Не все наборы данных обновлены полностью
+            {statusData.incomplete_datasets?.length ? `: ${statusData.incomplete_datasets.join(", ")}` : "."}
+          </p>
+          {(statusData.datasets || [])
+            .filter((d) => d.error_message)
+            .map((d) => (
+              <p key={d.dataset}>
+                <span className="font-medium">{d.label}:</span> {d.error_message}
+              </p>
+            ))}
+        </div>
+      )}
 
       <div className="rounded-xl border border-[var(--color-outline-variant)] p-3 space-y-3">
         <div className="flex flex-wrap items-end gap-3">

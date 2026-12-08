@@ -32,6 +32,15 @@ export default function Sales() {
 
   const rows = data?.items || [];
   if (!rows.length) return <EmptyState message={t("sales.empty")} />;
+  const payoutAllNull = rows.every((r) => r.payout == null);
+  const payoutAnyNull = rows.some(
+    (r) => r.payout == null || r.has_unconfirmed_payout === 1 || r.has_unconfirmed_payout === true
+  );
+  const payoutDisplay = payoutAllNull
+    ? "—"
+    : payoutAnyNull
+      ? `≈ ${moneyFmt(sum(rows, "payout"))}`
+      : moneyFmt(sum(rows, "payout"));
 
   return (
     <div className="space-y-4">
@@ -40,7 +49,7 @@ export default function Sales() {
         <MetricCard label={t("sales.revenue")} value={moneyFmt(sum(rows, "revenue"))} subvalue={`${t("sales.revenueHint")}, ${period}`} accent="success" />
         <MetricCard label={t("sales.qty")} value={`${numberFmt(sum(rows, "qty"))} шт`} subvalue={`${t("sales.qtyHint")} ${period}`} />
         <MetricCard label={t("sales.returns")} value={`${numberFmt(sum(rows, "returns_qty"))} шт`} subvalue={`${t("sales.returnsHint")} ${period}`} accent="warning" />
-        <MetricCard label={t("sales.payout")} value={moneyFmt(sum(rows, "payout"))} subvalue={`${t("sales.payoutHint")}; ${period}`} />
+        <MetricCard label={t("sales.payout")} value={payoutDisplay} subvalue={payoutAnyNull ? `Неполные данные об удержаниях; ${period}` : `${t("sales.payoutHint")}; ${period}`} />
       </div>
 
       <AreaChartCard

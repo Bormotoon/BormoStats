@@ -210,10 +210,13 @@ class SyncService:
         marketplace: str,
         runs_by_task: dict[str, dict[str, Any]],
         last_success_by_task: dict[str, str],
+        *,
+        finance_empty_with_orders: bool = False,
     ) -> dict[str, Any]:
         catalog = DATASETS_BY_MARKETPLACE[marketplace]
         datasets_out: list[dict[str, Any]] = []
         mandatory_statuses: list[str] = []
+        all_statuses: list[str] = []
         for ds_key, cfg in catalog.items():
             task_name = cfg["task"]
             candidates = [
@@ -230,6 +233,23 @@ class SyncService:
             )
             st = latest["status"] if latest else "not_run"
             meta = latest["meta"] if latest else {}
+            rows_ingested = latest["rows_ingested"] if latest else 0
+            err_msg = (
+                latest["message"] if latest and st in {"failed", "rate_limited", "partial"} else ""
+            )
+            st_label = STATUS_LABELS_RU.get(st, st)
+            if (
+                ds_key == "finance"
+                and st == "completed"
+                and rows_ingested == 0
+                and finance_empty_with_orders
+            ):
+                st = "partial"
+                st_label = "неполные данные (0 строк)"
+                err_msg = (
+                    "Финансовый отчёт вернул 0 строк за период, в котором есть заказы/продажи."
+                )
+            all_statuses.append(st)
             if cfg["mandatory"]:
                 mandatory_statuses.append(st)
             datasets_out.append(
@@ -237,32 +257,31 @@ class SyncService:
                     "dataset": ds_key,
                     "label": cfg["label"],
                     "status": st,
-                    "status_label": STATUS_LABELS_RU.get(st, st),
+                    "status_label": st_label,
                     "period_from": meta.get("completed_from") or meta.get("from"),
                     "period_to": meta.get("completed_to") or meta.get("to"),
                     "started_at": latest["started_at"] if latest else None,
                     "finished_at": latest["finished_at"] if latest else None,
-                    "rows_ingested": latest["rows_ingested"] if latest else 0,
+                    "rows_ingested": rows_ingested,
                     "last_success_at": last_ok,
                     "next_retry_at": meta.get("next_retry_at"),
-                    "error_message": (
-                        latest["message"]
-                        if latest and st in {"failed", "rate_limited", "partial"}
-                        else ""
-                    ),
+                    "error_message": err_msg,
                     "run_id": latest["run_id"] if latest else None,
                 }
             )
 
-        if any(s in {"rate_limited", "partial", "failed"} for s in mandatory_statuses):
+        incomplete_datasets = [
+            d["label"] for d in datasets_out if d["status"] in {"rate_limited", "partial", "failed"}
+        ]
+        if any(s in {"rate_limited", "partial", "failed"} for s in all_statuses):
             overall = "partial"
             overall_label = "Обновлён частично (неполные данные)"
-        elif all(s == "completed" for s in mandatory_statuses):
-            overall = "complete"
-            overall_label = "Полностью обновлён"
-        elif any(s in {"queued", "running"} for s in mandatory_statuses):
+        elif any(s in {"queued", "running"} for s in all_statuses):
             overall = "running"
             overall_label = "Выполняется обновление"
+        elif all(s == "completed" for s in mandatory_statuses) and not incomplete_datasets:
+            overall = "complete"
+            overall_label = "Полностью обновлён"
         else:
             overall = "partial"
             overall_label = "Обновлён частично (неполные данные)"
@@ -271,6 +290,7 @@ class SyncService:
             "marketplace": marketplace,
             "overall_status": overall,
             "overall_label": overall_label,
+            "incomplete_datasets": incomplete_datasets,
             "datasets": datasets_out,
         }
 
@@ -314,15 +334,43 @@ class SyncService:
         except Exception:
             LOGGER.exception("sync_status_query_failed", organization_id=self._org)
 
+        finance_empty_by_mp: dict[str, bool] = {}
+        try:
+            sales_mps = {
+                str(r[0])
+                for r in self._ch.query(
+                    "SELECT DISTINCT marketplace FROM stg_sales FINAL WHERE day >= today() - 30"
+                ).result_rows
+            }
+            fin_mps = {
+                str(r[0])
+                for r in self._ch.query(
+                    "SELECT DISTINCT marketplace FROM mrt_finance_daily FINAL"
+                    " WHERE day >= today() - 30"
+                ).result_rows
+            }
+            for mp_code in DATASETS_BY_MARKETPLACE:
+                finance_empty_by_mp[mp_code] = mp_code in sales_mps and mp_code not in fin_mps
+        except Exception:
+            pass
+
         selected_status = self._build_marketplace_status(
-            marketplace, runs_by_task, last_success_by_task
+            marketplace,
+            runs_by_task,
+            last_success_by_task,
+            finance_empty_with_orders=finance_empty_by_mp.get(marketplace, False),
         )
         summary = {}
         for mp_code in DATASETS_BY_MARKETPLACE:
             mp_res = (
                 selected_status
                 if mp_code == marketplace
-                else self._build_marketplace_status(mp_code, runs_by_task, last_success_by_task)
+                else self._build_marketplace_status(
+                    mp_code,
+                    runs_by_task,
+                    last_success_by_task,
+                    finance_empty_with_orders=finance_empty_by_mp.get(mp_code, False),
+                )
             )
             summary[mp_code] = {
                 "overall_status": mp_res["overall_status"],

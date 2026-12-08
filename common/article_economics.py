@@ -196,6 +196,7 @@ class AccrualEconomics:
         )
         self.seen_buyouts: dict[tuple[str, str], dict[str, Any]] = {}
         self._running_net: Decimal = ZERO
+        self.missing_buyer_skus: set[str] = set()
 
     def fee(self, sku: str | None, fee: dict[str, Any]) -> Decimal:
         amt = number(fee.get("accrued"))
@@ -443,22 +444,26 @@ class AccrualEconomics:
         sku: str,
         qty: Decimal,
         revenue: Decimal,
-        buyer_revenue: Decimal,
+        buyer_revenue: Decimal | None,
         commission: Decimal,
         acquiring: Decimal,
         logistics: Decimal,
     ) -> None:
         """Process a normalized sale/return row in O(1) (used for YM and WB fallback)."""
         self.operations += 1
-        target = self.rows[sku or "unallocated"]
+        sku_key = sku or "unallocated"
+        target = self.rows[sku_key]
         if qty >= ZERO:
             target["sales_qty"] += qty
         else:
             target["returns_qty"] += qty
         target["revenue"] += revenue
         target["revenue_rf"] += revenue
-        target["buyer_revenue"] += buyer_revenue
-        target["buyer_rf"] += buyer_revenue
+        if buyer_revenue is None:
+            self.missing_buyer_skus.add(sku_key)
+        else:
+            target["buyer_revenue"] += buyer_revenue
+            target["buyer_rf"] += buyer_revenue
         target["commission"] += commission
         target["commission_rf"] += commission
         target["acquiring"] += acquiring

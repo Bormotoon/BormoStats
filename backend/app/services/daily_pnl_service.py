@@ -267,12 +267,36 @@ class DailyPnlService:
                     (v["buyer_revenue"] for v in engine.rows.values()), Decimal(0)
                 )
 
-        # Buyer prices and signed returns for WB and YM
-        for mp, aid in accounts:
-            if mp in ("wb", "ym"):
-                for i in range((last - first).days + 1):
-                    d_str = (first + timedelta(days=i)).isoformat()
-                    rows[(d_str, mp, aid)]["buyer"] = rows[(d_str, mp, aid)]["revenue"]
+        # Buyer prices from mrt_sales_daily for WB and YM (never substitute seller revenue)
+        wb_ym_accounts = [(mp, aid) for mp, aid in accounts if mp in ("wb", "ym")]
+        if wb_ym_accounts:
+            buyer_sql = (
+                "SELECT day, marketplace, account_id,"
+                " sumIf(buyer_revenue, buyer_revenue IS NOT NULL) AS buyer_sum,"
+                " countIf(buyer_revenue IS NULL AND qty > 0) AS missing_buyer"
+                " FROM mrt_sales_daily FINAL"
+                " WHERE marketplace IN ('wb', 'ym')"
+                " AND account_id IN {aids:Array(String)}"
+                " AND day BETWEEN {start:Date} AND {stop:Date}"
+                " GROUP BY day, marketplace, account_id"
+            )
+            try:
+                for r in self.ch.query(
+                    buyer_sql,
+                    parameters={
+                        "aids": list({aid for _, aid in wb_ym_accounts}),
+                        "start": first,
+                        "stop": last,
+                    },
+                ).named_results():
+                    if (str(r["marketplace"]), str(r["account_id"])) in wb_ym_accounts and int(
+                        r.get("missing_buyer") or 0
+                    ) == 0:
+                        rows[(str(r["day"]), str(r["marketplace"]), str(r["account_id"]))][
+                            "buyer"
+                        ] = Decimal(str(r["buyer_sum"] or 0))
+            except Exception:
+                LOGGER.debug("daily_pnl_buyer_revenue_query_failed", organization_id=self.org)
 
         wb_accounts = [aid for mp, aid in accounts if mp == "wb"]
         if wb_accounts:

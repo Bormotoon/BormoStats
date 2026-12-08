@@ -581,15 +581,34 @@ class ArticleEconomicsService:
                   s.product_id AS product_id,
                   sumIf(s.qty, s.is_return = 0) AS sales_qty,
                   sumIf(s.price_gross * s.qty, s.is_return = 0) AS sales_rub,
+                  sumIf(
+                    s.buyer_price * s.qty,
+                    s.is_return = 0 AND s.buyer_price IS NOT NULL
+                  ) AS buyer_sales_rub,
+                  countIf(s.is_return = 0 AND s.buyer_price IS NULL) AS missing_buyer_sales,
                   sumIf(abs(s.qty), s.is_return = 1) AS returns_qty,
                   sumIf(s.price_gross * abs(s.qty), s.is_return = 1) AS returns_rub,
+                  sumIf(
+                    s.buyer_price * abs(s.qty),
+                    s.is_return = 1 AND s.buyer_price IS NOT NULL
+                  ) AS buyer_returns_rub,
+                  countIf(s.is_return = 1 AND s.buyer_price IS NULL) AS missing_buyer_returns,
                   any(p.commission_pct) AS commission_pct,
                   any(p.acquiring_rub) AS acquiring_rub,
                   any(p.logistics_rub) AS logistics_rub
                 FROM stg_sales AS s FINAL
-                LEFT JOIN mrt_price_current AS p FINAL
-                  ON s.marketplace = p.marketplace
-                  AND s.account_id = p.account_id
+                LEFT JOIN (
+                  SELECT
+                    account_id,
+                    product_id,
+                    any(commission_pct) AS commission_pct,
+                    any(acquiring_rub) AS acquiring_rub,
+                    any(logistics_rub) AS logistics_rub
+                  FROM mrt_price_current FINAL
+                  WHERE marketplace = 'wb'
+                  GROUP BY account_id, product_id
+                ) AS p
+                  ON s.account_id = p.account_id
                   AND s.product_id = p.product_id
                 WHERE s.marketplace = 'wb'
                   AND s.account_id IN {wb_accounts:Array(String)}
@@ -613,15 +632,27 @@ class ArticleEconomicsService:
                         if "sales_qty" in r or "returns_qty" in r:
                             sales_q = Decimal(str(r.get("sales_qty") or 0))
                             sales_rev = Decimal(str(r.get("sales_rub") or 0))
+                            buyer_sales_rev: Decimal | None = (
+                                Decimal(str(r.get("buyer_sales_rub") or 0))
+                                if int(r.get("missing_buyer_sales") or 0) == 0
+                                else None
+                            )
                             returns_q = Decimal(str(r.get("returns_qty") or 0))
                             returns_rev = Decimal(str(r.get("returns_rub") or 0))
+                            buyer_returns_rev: Decimal | None = (
+                                Decimal(str(r.get("buyer_returns_rub") or 0))
+                                if int(r.get("missing_buyer_returns") or 0) == 0
+                                else None
+                            )
                         else:
                             raw_q = Decimal(str(r.get("qty") or 0))
                             raw_rev = Decimal(str(r.get("sales_rub") or 0))
                             sales_q = raw_q if raw_q >= ZERO else ZERO
                             sales_rev = raw_rev if raw_q >= ZERO else ZERO
+                            buyer_sales_rev = None
                             returns_q = abs(raw_q) if raw_q < ZERO else ZERO
                             returns_rev = abs(raw_rev) if raw_q < ZERO else ZERO
+                            buyer_returns_rev = None
                         eng_wb = engines[("wb", aid_val)]
                         raw_before = eng_wb.raw_total
                         if sales_q > ZERO or sales_rev != ZERO:
@@ -629,7 +660,7 @@ class ArticleEconomicsService:
                                 sku=str(r["product_id"]),
                                 qty=sales_q,
                                 revenue=sales_rev,
-                                buyer_revenue=sales_rev,
+                                buyer_revenue=buyer_sales_rev,
                                 commission=sales_rev * comm_p / Decimal(100),
                                 acquiring=acq_unit * sales_q,
                                 logistics=log_unit * sales_q,
@@ -639,7 +670,9 @@ class ArticleEconomicsService:
                                 sku=str(r["product_id"]),
                                 qty=-returns_q,
                                 revenue=-returns_rev,
-                                buyer_revenue=-returns_rev,
+                                buyer_revenue=-buyer_returns_rev
+                                if buyer_returns_rev is not None
+                                else None,
                                 commission=-(returns_rev * comm_p / Decimal(100)),
                                 acquiring=ZERO,
                                 logistics=ZERO,
@@ -835,6 +868,25 @@ class ArticleEconomicsService:
                     "article_economics_ym_offer_mappings_unavailable", accounts=ym_accounts
                 )
 
+            # Build order_id -> [(sku, seller_rev)] lookup for order-level YM finance attribution
+            ym_order_items: dict[tuple[str, str], list[tuple[str, Decimal]]] = defaultdict(list)
+            try:
+                oi_rows = self.ch.query(
+                    "SELECT account_id, order_id, product_id,"
+                    " sum(price_gross * qty) AS rev"
+                    " FROM stg_sales FINAL"
+                    " WHERE marketplace = 'ym' AND account_id IN {ym_accounts:Array(String)}"
+                    " AND is_return = 0 AND order_id IS NOT NULL"
+                    " GROUP BY account_id, order_id, product_id",
+                    parameters=ym_params,
+                ).result_rows
+                for oi_aid, oi_oid, oi_pid, oi_rev in oi_rows:
+                    ym_order_items[(str(oi_aid), str(oi_oid))].append(
+                        (str(oi_pid), Decimal(str(oi_rev or 0)))
+                    )
+            except Exception:
+                LOGGER.debug("article_economics_ym_order_items_unavailable", accounts=ym_accounts)
+
             # Load raw_ym_finance operations directly for covered days
             ym_finance_days: dict[str, set[date]] = defaultdict(set)
             ym_finance_rows_by_acc: dict[str, int] = defaultdict(int)
@@ -885,15 +937,27 @@ class ArticleEconomicsService:
                         else:
                             exp_field = "other_accruals"
                     offer_str = str(r.get("offer_id") or "").strip()
-                    sku_key = (
-                        ym_offer_to_sku.get((aid_val, offer_str), offer_str)
-                        if offer_str
-                        else "unallocated"
-                    )
                     signed_expense = -amt
-                    engines[("ym", aid_val)].rows[sku_key][exp_field] += signed_expense
-                    engines[("ym", aid_val)].raw_total += amt
-                    if sku_key == "unallocated":
+                    if offer_str:
+                        sku_key = ym_offer_to_sku.get((aid_val, offer_str), offer_str)
+                        engines[("ym", aid_val)].rows[sku_key][exp_field] += signed_expense
+                        engines[("ym", aid_val)].raw_total += amt
+                    elif r.get("order_id") is not None and (
+                        order_skus := ym_order_items.get((aid_val, str(r["order_id"])))
+                    ):
+                        if len(order_skus) == 1:
+                            sku_key = order_skus[0][0]
+                            engines[("ym", aid_val)].rows[sku_key][exp_field] += signed_expense
+                        else:
+                            weights = [w for _, w in order_skus]
+                            for (sku_k, _), part in zip(
+                                order_skus, allocate(signed_expense, weights), strict=True
+                            ):
+                                engines[("ym", aid_val)].rows[sku_k][exp_field] += part
+                        engines[("ym", aid_val)].raw_total += amt
+                    else:
+                        engines[("ym", aid_val)].rows["unallocated"][exp_field] += signed_expense
+                        engines[("ym", aid_val)].raw_total += amt
                         op_label = f"{svc_type or tx_type or 'Прочее'} ({ev_d.isoformat()})"
                         ym_unattributed_ops[aid_val][op_label] += signed_expense
             except Exception:
@@ -912,15 +976,54 @@ class ArticleEconomicsService:
               s.product_id AS product_id,
               sumIf(s.qty, s.is_return = 0) AS sales_qty,
               sumIf(s.price_gross * s.qty, s.is_return = 0) AS sales_rub,
+              sumIf(
+                s.buyer_price * s.qty,
+                s.is_return = 0 AND s.buyer_price IS NOT NULL
+              ) AS buyer_sales_rub,
+              countIf(s.is_return = 0 AND s.buyer_price IS NULL) AS missing_buyer_sales,
               sumIf(abs(s.qty), s.is_return = 1) AS returns_qty,
               sumIf(s.price_gross * abs(s.qty), s.is_return = 1) AS returns_rub,
+              sumIf(
+                s.buyer_price * abs(s.qty),
+                s.is_return = 1 AND s.buyer_price IS NOT NULL
+              ) AS buyer_returns_rub,
+              countIf(s.is_return = 1 AND s.buyer_price IS NULL) AS missing_buyer_returns,
+              sumIf(os.fee, s.is_return = 0 AND os.fee IS NOT NULL) AS stats_fee,
+              sumIf(os.acquiring, s.is_return = 0 AND os.acquiring IS NOT NULL) AS stats_acq,
+              sumIf(os.logistics, s.is_return = 0 AND os.logistics IS NOT NULL) AS stats_log,
+              countIf(s.is_return = 0 AND os.fee IS NOT NULL) AS stats_fee_cnt,
+              countIf(s.is_return = 0) AS sales_row_cnt,
               any(p.commission_pct) AS commission_pct,
               any(p.acquiring_rub) AS acquiring_rub,
               any(p.logistics_rub) AS logistics_rub
             FROM stg_sales AS s FINAL
-            LEFT JOIN mrt_price_current AS p FINAL
-              ON s.marketplace = 'ym'
-              AND s.account_id = p.account_id
+            LEFT JOIN (
+              SELECT
+                account_id,
+                order_id,
+                offer_id,
+                any(fee) AS fee,
+                any(acquiring) AS acquiring,
+                any(logistics) AS logistics
+              FROM raw_ym_order_stats FINAL
+              WHERE account_id IN {ym_accounts:Array(String)}
+              GROUP BY account_id, order_id, offer_id
+            ) AS os
+              ON s.account_id = os.account_id
+              AND toUInt64OrZero(ifNull(s.order_id, '')) = os.order_id
+              AND ifNull(s.offer_id, '') = os.offer_id
+            LEFT JOIN (
+              SELECT
+                account_id,
+                product_id,
+                any(commission_pct) AS commission_pct,
+                any(acquiring_rub) AS acquiring_rub,
+                any(logistics_rub) AS logistics_rub
+              FROM mrt_price_current FINAL
+              WHERE marketplace = 'ym'
+              GROUP BY account_id, product_id
+            ) AS p
+              ON s.account_id = p.account_id
               AND s.product_id = p.product_id
             WHERE s.marketplace = 'ym'
               AND s.account_id IN {ym_accounts:Array(String)}
@@ -946,31 +1049,65 @@ class ArticleEconomicsService:
                     if "sales_qty" in r or "returns_qty" in r:
                         sales_q = Decimal(str(r.get("sales_qty") or 0))
                         sales_rev = Decimal(str(r.get("sales_rub") or 0))
+                        ym_buyer_sales: Decimal | None = (
+                            Decimal(str(r.get("buyer_sales_rub") or 0))
+                            if int(r.get("missing_buyer_sales") or 0) == 0
+                            else None
+                        )
                         returns_q = Decimal(str(r.get("returns_qty") or 0))
                         returns_rev = Decimal(str(r.get("returns_rub") or 0))
+                        ym_buyer_returns: Decimal | None = (
+                            Decimal(str(r.get("buyer_returns_rub") or 0))
+                            if int(r.get("missing_buyer_returns") or 0) == 0
+                            else None
+                        )
                     else:
                         raw_q = Decimal(str(r.get("qty") or 0))
                         raw_rev = Decimal(str(r.get("sales_rub") or 0))
                         sales_q = raw_q if raw_q >= ZERO else ZERO
                         sales_rev = raw_rev if raw_q >= ZERO else ZERO
+                        ym_buyer_sales = None
                         returns_q = abs(raw_q) if raw_q < ZERO else ZERO
                         returns_rev = abs(raw_rev) if raw_q < ZERO else ZERO
+                        ym_buyer_returns = None
+                    sales_row_cnt = int(r.get("sales_row_cnt") or 0)
+                    stats_fee_cnt = int(r.get("stats_fee_cnt") or 0)
+                    use_order_stats_fees = (
+                        not has_real_fin and sales_row_cnt > 0 and stats_fee_cnt == sales_row_cnt
+                    )
+                    sale_comm = (
+                        Decimal(str(r.get("stats_fee") or 0))
+                        if use_order_stats_fees
+                        else sales_rev * comm_p / Decimal(100)
+                    )
+                    sale_acq = (
+                        Decimal(str(r.get("stats_acq") or 0))
+                        if use_order_stats_fees
+                        else acq_unit * sales_q
+                    )
+                    sale_log = (
+                        Decimal(str(r.get("stats_log") or 0))
+                        if use_order_stats_fees
+                        else log_unit * sales_q
+                    )
                     if sales_q > ZERO or sales_rev != ZERO:
                         engines[("ym", aid_val)].add_standardized_sale(
                             sku=str(r["product_id"]),
                             qty=sales_q,
                             revenue=sales_rev,
-                            buyer_revenue=sales_rev,
-                            commission=sales_rev * comm_p / Decimal(100),
-                            acquiring=acq_unit * sales_q,
-                            logistics=log_unit * sales_q,
+                            buyer_revenue=ym_buyer_sales,
+                            commission=sale_comm,
+                            acquiring=sale_acq,
+                            logistics=sale_log,
                         )
                     if returns_q > ZERO or returns_rev != ZERO:
                         engines[("ym", aid_val)].add_standardized_sale(
                             sku=str(r["product_id"]),
                             qty=-returns_q,
                             revenue=-returns_rev,
-                            buyer_revenue=-returns_rev,
+                            buyer_revenue=-ym_buyer_returns
+                            if ym_buyer_returns is not None
+                            else None,
                             commission=-(returns_rev * comm_p / Decimal(100)),
                             acquiring=ZERO,
                             logistics=ZERO,
@@ -1282,6 +1419,8 @@ class ArticleEconomicsService:
                 if r["cogs"] is None:
                     missing.append(offer)
 
+                if sku in mp_engine.missing_buyer_skus and sku != "unallocated":
+                    r["buyer_revenue"] = None
                 r["external"] = ext_part if sku == "unallocated" else ZERO
                 r["tax"] = taxes.get((mp, aid, sku), ZERO) if any_tax_enabled else ZERO
                 r["tax_main"] = r["tax"]
@@ -1294,6 +1433,9 @@ class ArticleEconomicsService:
                     period=period,
                     marketplace=mp,
                     account_id=aid,
+                    is_estimated=(
+                        mp_finance_status.get(mp) != "complete" if sku != "unallocated" else False
+                    ),
                 )
                 if mp == "ozon" and not cis_complete:
                     for key in ("revenue_cis", "buyer_cis", "commission_cis", "sales_cis"):
@@ -1428,6 +1570,7 @@ class ArticleEconomicsService:
 
         return {
             "status": overall_status,
+            "is_estimated": combined_finance_status != "complete",
             "errors": errors,
             "marketplaces": marketplaces,
             "finance_status": combined_finance_status,

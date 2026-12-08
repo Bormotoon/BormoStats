@@ -3,7 +3,7 @@
 -- was first imported already in PARTIALLY_RETURNED / RETURNED state.
 INSERT INTO stg_sales
 (event_ts, marketplace, account_id, order_id, posting_number, srid, product_id, nm_id, ozon_product_id,
- offer_id, qty, price_gross, payout, is_return, last_change_ts, meta_json, ingested_at)
+ offer_id, qty, price_gross, buyer_price, payout, is_return, last_change_ts, meta_json, ingested_at)
 WITH mappings AS
 (
     SELECT account_id, offer_id, market_sku
@@ -15,19 +15,23 @@ WITH mappings AS
       argMin(product_id, (priority, updated_at)) AS product_id,
       argMin(qty, (priority, updated_at)) AS qty,
       argMin(seller_price, (priority, updated_at)) AS seller_price,
+      argMin(buyer_price, (priority, updated_at)) AS buyer_price,
       argMin(updated_at, (priority, updated_at)) AS delivered_at,
       argMin(payload, (priority, updated_at)) AS payload
     FROM
     (
-      SELECT account_id, order_id, offer_id, product_id, qty, seller_price, updated_at, payload, 1 AS priority
+      SELECT account_id, order_id, offer_id, product_id, qty, seller_price,
+        nullIf(buyer_price, 0) AS buyer_price, updated_at, payload, 1 AS priority
       FROM raw_ym_delivered_snapshots FINAL
       UNION ALL
-      SELECT account_id, order_id, offer_id, product_id, qty, seller_price, updated_at, payload, 1 AS priority
+      SELECT account_id, order_id, offer_id, product_id, qty, seller_price,
+        nullIf(buyer_price, 0) AS buyer_price, updated_at, payload, 1 AS priority
       FROM raw_ym_orders FINAL WHERE status = 'DELIVERED'
       UNION ALL
       SELECT o.account_id AS account_id, o.order_id AS order_id, o.offer_id AS offer_id,
         o.product_id AS product_id, o.qty AS qty,
         if(o.seller_price > 0, o.seller_price, f.sale_amount / greatest(o.qty, 1)) AS seller_price,
+        nullIf(o.buyer_price, 0) AS buyer_price,
         f.delivered_at AS updated_at,
         concat(char(123), '"source_quality":"recovered_from_finance","raw":', o.payload, char(125)) AS payload,
         2 AS priority
@@ -49,6 +53,11 @@ WITH mappings AS
       WHERE o.status IN ('PARTIALLY_RETURNED', 'RETURNED')
     )
     GROUP BY account_id, order_id, offer_id
+), order_stats AS
+(
+    SELECT account_id, order_id, offer_id,
+      buyer_price, fee, acquiring, logistics
+    FROM raw_ym_order_stats FINAL
 ), returns AS
 (
     SELECT s.account_id AS account_id, s.order_id AS order_id, s.offer_id AS offer_id,
@@ -62,7 +71,10 @@ WITH mappings AS
       arrayJoin(JSONExtractArrayRaw(s.payload, 'item', 'details')) AS detail,
       JSONExtractInt(detail, 'itemCount') AS return_qty,
       coalesce(parseDateTimeBestEffortOrNull(JSONExtractString(detail, 'updateDate')), s.updated_at) AS return_ts,
-      coalesce(nullIf(d.seller_price, 0), nullIf(o.seller_price, 0)) AS seller_price
+      coalesce(nullIf(d.seller_price, 0), nullIf(o.seller_price, 0)) AS seller_price,
+      coalesce(d.buyer_price, nullIf(s.buyer_price, 0), nullIf(o.buyer_price, 0)) AS buyer_price,
+      d.qty AS delivered_qty,
+      s.fee AS order_fee
     FROM raw_ym_order_stats AS s FINAL
     LEFT JOIN deliveries AS d ON d.account_id = s.account_id AND d.order_id = s.order_id AND d.offer_id = s.offer_id
     LEFT JOIN raw_ym_orders AS o FINAL ON o.account_id = s.account_id AND o.order_id = s.order_id AND o.offer_id = s.offer_id
@@ -73,16 +85,30 @@ WITH mappings AS
 SELECT d.delivered_at, 'ym', d.account_id, toString(d.order_id), NULL, NULL,
   toString(if(m.market_sku > 0, m.market_sku, d.product_id)),
   if(m.market_sku > 0, m.market_sku, d.product_id),
-  NULL, d.offer_id, toInt32(d.qty), d.seller_price, d.seller_price * d.qty, toUInt8(0),
+  NULL, d.offer_id, toInt32(d.qty), d.seller_price,
+  coalesce(d.buyer_price, nullIf(os.buyer_price, 0)),
+  if(
+    os.fee IS NOT NULL,
+    d.seller_price * d.qty - os.fee - coalesce(os.acquiring, 0) - coalesce(os.logistics, 0),
+    CAST(NULL, 'Nullable(Float64)')
+  ),
+  toUInt8(0),
   d.delivered_at, d.payload, now()
 FROM deliveries AS d
+LEFT JOIN order_stats AS os ON os.account_id = d.account_id AND os.order_id = d.order_id AND os.offer_id = d.offer_id
 LEFT JOIN mappings AS m ON m.account_id = d.account_id AND m.offer_id = d.offer_id
 WHERE d.delivered_at >= now() - toIntervalDay(%(days)s + 2)
   AND toDate(d.delivered_at, 'Europe/Moscow') >= toDate(now(), 'Europe/Moscow') - %(days)s
 UNION ALL
 SELECT return_ts + INTERVAL 1 SECOND, 'ym', account_id, toString(order_id), NULL, NULL,
   toString(product_id), product_id, NULL, offer_id, -toInt32(sum(return_qty)), any(seller_price),
-  -any(seller_price) * sum(return_qty), toUInt8(1), max(updated_at), any(payload), now()
+  any(buyer_price),
+  if(
+    any(order_fee) IS NOT NULL AND any(delivered_qty) > 0,
+    -(any(seller_price) * sum(return_qty) - any(order_fee) * (sum(return_qty) / greatest(any(delivered_qty), 1))),
+    CAST(NULL, 'Nullable(Float64)')
+  ),
+  toUInt8(1), max(updated_at), any(payload), now()
 FROM returns
 WHERE return_qty > 0 AND seller_price IS NOT NULL
   AND return_ts >= now() - toIntervalDay(%(days)s + 2)

@@ -13,6 +13,24 @@ seller's bank account are not part of the accrual: they move money off the balan
 
 from __future__ import annotations
 
+from decimal import ROUND_HALF_UP, Decimal
+
+_CENT = Decimal("0.01")
+
+
+def allocate_amount(amount: Decimal, weights: list[Decimal]) -> list[Decimal]:
+    """Allocate an amount proportionally with kopeck-exact remainder distribution."""
+    if not weights:
+        return []
+    total = sum(weights, Decimal(0))
+    if total <= Decimal(0):
+        weights = [Decimal(1)] * len(weights)
+        total = Decimal(len(weights))
+    parts = [(amount * w / total).quantize(_CENT, rounding=ROUND_HALF_UP) for w in weights]
+    parts[-1] += amount - sum(parts)
+    return parts
+
+
 FINANCE_CATEGORIES: tuple[str, ...] = (
     "sales",  # goods sold, at the seller's price
     "returns",  # goods returned by buyers, at the seller's price (negative)
@@ -49,11 +67,13 @@ YM_FINANCE_RULES: tuple[tuple[str, str], ...] = (
 )
 
 
-def classify_ym_finance(transaction_type: str, service_type: str) -> str:
+def classify_ym_finance(transaction_type: str | None, service_type: str | None) -> str:
     """Classify a signed money movement without changing its sign."""
     import re
 
-    text = f"{service_type} {transaction_type}".strip().lower()
+    tx = str(transaction_type or "")
+    svc = str(service_type or "")
+    text = f"{svc} {tx}".strip().lower()
     # Boost/promotion must not be classified as sales - check specific boost patterns first
     if re.search(r"буст\s+продаж|продаж.*буст|boost.*продаж", text):
         return "other"
