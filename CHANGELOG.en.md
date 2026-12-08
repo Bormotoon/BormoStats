@@ -5,6 +5,42 @@
 All notable changes to this project are documented here. The project follows
 [Semantic Versioning](https://semver.org/); database migrations are listed per release.
 
+## [1.4.3] — 2026-12-09
+
+**Cross-marketplace `DailyPnlService` alignment across Wildberries, Ozon, and Yandex Market.**
+
+### Fixed
+
+- **Unified net `buyer` basis & YM fallback in `DailyPnlService`**:
+  - Calculated net `buyer` (net of returns `is_return = 1`) directly from `stg_sales` for WB and YM, matching `ArticleEconomicsService` and Ozon.
+  - Added `stg_sales` fallback (`revenue`, `net_accrued`) for YM days without `united-netting` rows in `mrt_finance_daily`, while preserving `finance_status = "missing"`.
+
+## [1.4.2] — 2026-12-08
+
+**Cross-marketplace parity across Wildberries, Ozon, and Yandex Market (Migration `0057`).**
+
+### Added & Fixed
+
+- **Payout & mart parity (Migration `0057_mrt_sales_daily_payout_flags`)**:
+  - Added `mrt_sales_daily.has_unconfirmed_payout`; updated `mrt_sales_daily.sql`, `sales.sql`, and `Sales.jsx` to sum confirmed payouts without collapsing an entire day to `NULL` when a single row lacks fees.
+  - Added `mrt_price_current` tariff fallback (`has_tariff = 1`, `"payout_estimated":true`) in `ym_sales_to_stg.sql` when `raw_ym_order_stats.fee` is absent.
+  - Fixed `raw_ozon_cis_buyouts` column names (`product_name`, `seller_price`) in `ArticleEconomicsService` and `DailyPnlService`, and prevented `raw_wb_sales_report` zero `retailAmount` from overwriting `buyer`.
+  - Guarded `.strip()` / `.lower()` against `None` in `collectors/ozon/client.py` and `collectors/wb/parsers.py`.
+
+## [1.4.1] — 2026-12-08
+
+**Post-release Yandex Market fixes: seller vs buyer price separation, multi-SKU fee allocation, honest sync status, and `NoneType.lower` protection (Migration `0056`).**
+
+### Added & Fixed
+
+- **Report Parsing & Sync Status**:
+  - Fixed `AttributeError: 'NoneType' object has no attribute 'lower'` in `collectors/ym/client.py` and `collectors/ym/parsers.py` for CSV/JSON reports, adding typed `YmReportValidationError` and secret-safe `structlog` diagnostics.
+  - Updated `SyncService` and `SyncPanel.jsx` so `overall_status` accounts for all datasets (including `funnel`, `prices`, `stocks`) and marks `finance` as `partial` when 0 rows are returned alongside existing orders.
+- **Seller vs Buyer Price & Multi-SKU Orders (Migration `0056_buyer_price_and_payout_columns`)**:
+  - Added `stg_sales.buyer_price` and `mrt_sales_daily.buyer_revenue` (`0056`); removed `buyer_revenue = sales_rev` substitutions across `ArticleEconomicsService`, `DailyPnlService`, `funnel.py`, `wb_sales_to_stg.sql`, and `ozon_sales_to_stg.sql`.
+  - Implemented kopeck-exact proportional allocation (`allocate_amount`) for multi-SKU YM order commissions and MP expenses in `parse_order_statistics` and `ArticleEconomicsService`; eliminated `LEFT JOIN mrt_price_current` fan-out.
+  - Added per-row `is_estimated` (`≈ ` prefix and XLSX `Data Status` column) in `Economics.jsx` when financial reports are incomplete.
+
 ## [1.4.0] — 2026-12-08
 
 **Owner Onboarding & Managed Marketplace Connections** (no `.env` token editing required on fresh

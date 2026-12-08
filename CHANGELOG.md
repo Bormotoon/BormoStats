@@ -6,6 +6,42 @@
 [семантического версионирования (SemVer)](https://semver.org/); для каждого релиза указаны
 соответствующие миграции базы данных.
 
+## [1.4.3] — 2026-12-09
+
+**Выравнивание `DailyPnlService` («Дашборд / P&L») по всем трём маркетплейсам.**
+
+### Исправлено
+
+- **Единая нетто-база `buyer` и fallback ЯМ в `DailyPnlService`**:
+  - Для Wildberries и Яндекс Маркета `buyer` теперь рассчитывается в нетто-выражении (за вычетом возвратов `is_return = 1`) напрямую из `stg_sales`, совпадая с `ArticleEconomicsService` и логикой Ozon.
+  - Для дней Яндекс Маркета без загруженного финансового отчёта `united-netting` добавлен расчётный fallback из `stg_sales` (`revenue`, `net_accrued`) с сохранением статуса `finance_status = "missing"`.
+
+## [1.4.2] — 2026-12-08
+
+**Кросс-маркетплейсный паритет Wildberries, Ozon и Яндекс Маркета (миграция `0057`).**
+
+### Добавлено и исправлено
+
+- **Паритет выплат и сходимости витрин (миграция `0057_mrt_sales_daily_payout_flags`)**:
+  - В `mrt_sales_daily` добавлен флаг `has_unconfirmed_payout`; агрегация `payout` в `mrt_sales_daily.sql`, `sales.sql` и `Sales.jsx` суммирует подтверждённые выплаты без обнуления всего дня из-за одной неподтверждённой строки.
+  - В `ym_sales_to_stg.sql` добавлен тарифный fallback `mrt_price_current` (`has_tariff = 1`) с меткой `"payout_estimated":true` для заказов без `raw_ym_order_stats.fee`.
+  - В `ArticleEconomicsService` и `DailyPnlService` исправлен запрос `raw_ozon_cis_buyouts` (`product_name`, `seller_price`) и предотвращено затирание `buyer` нулём из `raw_wb_sales_report`.
+  - В `collectors/ozon/client.py` и `collectors/wb/parsers.py` вызовы `.strip()` / `.lower()` защищены от `None`.
+
+## [1.4.1] — 2026-12-08
+
+**Исправления после релиза Яндекс Маркета: разделение цен продавца и покупателя, многотоварные заказы, честный статус синхронизации и защита от `NoneType.lower` (миграция `0056`).**
+
+### Добавлено и исправлено
+
+- **Надёжность парсинга и статус синхронизации**:
+  - Устранена ошибка `AttributeError: 'NoneType' object has no attribute 'lower'` в `collectors/ym/client.py` и `collectors/ym/parsers.py` при разборе CSV/JSON-отчётов (`shows-sales`, `united-netting`, `shows-boost`), добавлен типизированный `YmReportValidationError` и диагностика в `structlog` без утечки секретов.
+  - В `SyncService` и `SyncPanel.jsx` общий статус синхронизации (`overall_status`) учитывает все наборы данных (включая `funnel`, `prices`, `stocks`) и помечает `finance` как `partial`, если отчёт вернул 0 строк при наличии заказов.
+- **Цена продавца vs цена покупателя и многотоварные заказы (миграция `0056_buyer_price_and_payout_columns`)**:
+  - Добавлены `stg_sales.buyer_price` и `mrt_sales_daily.buyer_revenue` (`0056`); устранена подмена `buyer_revenue = sales_rev` в `ArticleEconomicsService`, `DailyPnlService`, `funnel.py`, `wb_sales_to_stg.sql` и `ozon_sales_to_stg.sql` (с сохранением положительной цены за единицу для возвратов WB).
+  - В `parse_order_statistics` и `ArticleEconomicsService` реализовано пропорциональное копеечно-точное распределение комиссий и расходов внутри МП (`allocate_amount`) для многотоварных заказов ЯМ; устранено размножение строк при `LEFT JOIN mrt_price_current`.
+  - В `Economics.jsx` и XLSX-выгрузке добавлена построчная маркировка расчётных оценок (`≈ ` и столбец `«Статус данных»`) при неполном финансовом отчёте.
+
 ## [1.4.0] — 2026-12-08
 
 **Онбординг владельца и управление подключениями маркетплейсов в UI** (для чистой установки больше
