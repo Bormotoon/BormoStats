@@ -57,7 +57,7 @@ def parse_sales(
             or quantity < 0
             or price < 0
             or payout < 0
-            or "возврат" in str(item.get("supplierOperName", "")).lower()
+            or "возврат" in str(item.get("supplierOperName") or "").lower()
             else 0
         )
         rows.append(

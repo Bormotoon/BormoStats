@@ -281,7 +281,8 @@ class ArticleEconomicsService:
             # CIS Buyouts
             snapshots: list[tuple[Any, ...]] = []
             cis_sql = (
-                "SELECT account_id, day, sku, offer_id, title, price, quantity, amount, payload "
+                "SELECT account_id, day, sku, offer_id, product_name AS title,"
+                " seller_price AS price, quantity, amount, payload "
                 "FROM raw_ozon_cis_buyouts FINAL"
                 " WHERE account_id IN {ozon_accounts:Array(String)}"
                 " AND day >= {start:Date} AND day <= {stop:Date}"
@@ -330,8 +331,9 @@ class ArticleEconomicsService:
                         date.fromisoformat(str(day)[:10]) if not isinstance(day, date) else day
                     )
                     covered_cis.add((acc_str, day_val))
-                    if (sku_col or offer_col or qty_col or amt_col) and not (
-                        raw and isinstance(raw, str) and raw.strip().startswith("{")
+                    if (sku_col or offer_col or qty_col or amt_col) and (
+                        not (raw and isinstance(raw, str) and raw.strip().startswith("{"))
+                        or '"products"' not in str(raw)
                     ):
                         qty = number(qty_col or 1)
                         price = number(price_col or 0)

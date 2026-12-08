@@ -121,7 +121,7 @@ class OzonApiClient:
         fallback_items: list[dict[str, Any]] = []
 
         for schema in schemas:
-            normalized = schema.strip().lower()
+            normalized = str(schema or "").strip().lower()
             if normalized not in {"fbs", "fbo"}:
                 continue
 

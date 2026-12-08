@@ -189,7 +189,8 @@ class DailyPnlService:
             # Query buyouts from raw_ozon_cis_buyouts
             buyout_records: list[dict[str, Any]] = []
             cis_sql = (
-                "SELECT day, sku, offer_id, title, price, quantity, amount, payload "
+                "SELECT day, sku, offer_id, product_name AS title,"
+                " seller_price AS price, quantity, amount, payload "
                 "FROM raw_ozon_cis_buyouts FINAL"
                 " WHERE account_id={account:String}"
                 " AND day BETWEEN {start:Date} AND {stop:Date} ORDER BY day"
@@ -233,6 +234,7 @@ class DailyPnlService:
                     payload_raw
                     and isinstance(payload_raw, str)
                     and payload_raw.strip().startswith("{")
+                    and '"products"' in payload_raw
                 ):
                     payload = json.loads(payload_raw, parse_float=Decimal)
                     payload["products"] = [
@@ -326,9 +328,9 @@ class DailyPnlService:
                     wb_report_sql,
                     parameters={"wb_aids": wb_accounts, "start": first, "stop": last},
                 ).named_results():
-                    rows[(str(r["day"]), "wb", r["account_id"])]["buyer"] = Decimal(
-                        str(r["retail_base"])
-                    )
+                    retail_val = Decimal(str(r["retail_base"] or 0))
+                    if retail_val != Decimal(0):
+                        rows[(str(r["day"]), "wb", r["account_id"])]["buyer"] = retail_val
             except Exception:
                 LOGGER.exception(
                     "daily_pnl_wb_sales_report_query_failed",

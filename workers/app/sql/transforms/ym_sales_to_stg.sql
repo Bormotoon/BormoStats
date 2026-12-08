@@ -58,6 +58,16 @@ WITH mappings AS
     SELECT account_id, order_id, offer_id,
       buyer_price, fee, acquiring, logistics
     FROM raw_ym_order_stats FINAL
+), price_tariffs AS
+(
+    SELECT account_id, product_id,
+      toUInt8(1) AS has_tariff,
+      any(commission_pct) AS commission_pct,
+      any(acquiring_rub) AS acquiring_rub,
+      any(logistics_rub) AS logistics_rub
+    FROM mrt_price_current FINAL
+    WHERE marketplace = 'ym'
+    GROUP BY account_id, product_id
 ), returns AS
 (
     SELECT s.account_id AS account_id, s.order_id AS order_id, s.offer_id AS offer_id,
@@ -90,27 +100,52 @@ SELECT d.delivered_at, 'ym', d.account_id, toString(d.order_id), NULL, NULL,
   if(
     os.fee IS NOT NULL,
     d.seller_price * d.qty - os.fee - coalesce(os.acquiring, 0) - coalesce(os.logistics, 0),
-    CAST(NULL, 'Nullable(Float64)')
+    if(
+      pt.has_tariff = 1,
+      d.seller_price * d.qty * (1 - pt.commission_pct / 100)
+        - coalesce(pt.acquiring_rub, 0) * d.qty
+        - coalesce(pt.logistics_rub, 0) * d.qty,
+      CAST(NULL, 'Nullable(Float64)')
+    )
   ),
   toUInt8(0),
-  d.delivered_at, d.payload, now()
+  d.delivered_at,
+  if(
+    os.fee IS NULL AND pt.has_tariff = 1,
+    concat(char(123), '"payout_estimated":true,"raw":', d.payload, char(125)),
+    d.payload
+  ),
+  now()
 FROM deliveries AS d
 LEFT JOIN order_stats AS os ON os.account_id = d.account_id AND os.order_id = d.order_id AND os.offer_id = d.offer_id
 LEFT JOIN mappings AS m ON m.account_id = d.account_id AND m.offer_id = d.offer_id
+LEFT JOIN price_tariffs AS pt ON pt.account_id = d.account_id
+  AND pt.product_id = toString(if(m.market_sku > 0, m.market_sku, d.product_id))
 WHERE d.delivered_at >= now() - toIntervalDay(%(days)s + 2)
   AND toDate(d.delivered_at, 'Europe/Moscow') >= toDate(now(), 'Europe/Moscow') - %(days)s
 UNION ALL
-SELECT return_ts + INTERVAL 1 SECOND, 'ym', account_id, toString(order_id), NULL, NULL,
-  toString(product_id), product_id, NULL, offer_id, -toInt32(sum(return_qty)), any(seller_price),
-  any(buyer_price),
+SELECT return_ts + INTERVAL 1 SECOND, 'ym', r.account_id, toString(r.order_id), NULL, NULL,
+  toString(r.product_id), r.product_id, NULL, r.offer_id, -toInt32(sum(r.return_qty)), any(r.seller_price),
+  any(r.buyer_price),
   if(
-    any(order_fee) IS NOT NULL AND any(delivered_qty) > 0,
-    -(any(seller_price) * sum(return_qty) - any(order_fee) * (sum(return_qty) / greatest(any(delivered_qty), 1))),
-    CAST(NULL, 'Nullable(Float64)')
+    any(r.order_fee) IS NOT NULL AND any(r.delivered_qty) > 0,
+    -(any(r.seller_price) * sum(r.return_qty) - any(r.order_fee) * (sum(r.return_qty) / greatest(any(r.delivered_qty), 1))),
+    if(
+      any(pt.has_tariff) = 1,
+      -(any(r.seller_price) * sum(r.return_qty) * (1 - any(pt.commission_pct) / 100)),
+      CAST(NULL, 'Nullable(Float64)')
+    )
   ),
-  toUInt8(1), max(updated_at), any(payload), now()
-FROM returns
-WHERE return_qty > 0 AND seller_price IS NOT NULL
-  AND return_ts >= now() - toIntervalDay(%(days)s + 2)
-  AND toDate(return_ts, 'Europe/Moscow') >= toDate(now(), 'Europe/Moscow') - %(days)s
-GROUP BY account_id, order_id, offer_id, product_id, return_ts;
+  toUInt8(1), max(r.updated_at),
+  if(
+    any(r.order_fee) IS NULL AND any(pt.has_tariff) = 1,
+    concat(char(123), '"payout_estimated":true,"raw":', any(r.payload), char(125)),
+    any(r.payload)
+  ),
+  now()
+FROM returns AS r
+LEFT JOIN price_tariffs AS pt ON pt.account_id = r.account_id AND pt.product_id = toString(r.product_id)
+WHERE r.return_qty > 0 AND r.seller_price IS NOT NULL
+  AND r.return_ts >= now() - toIntervalDay(%(days)s + 2)
+  AND toDate(r.return_ts, 'Europe/Moscow') >= toDate(now(), 'Europe/Moscow') - %(days)s
+GROUP BY r.account_id, r.order_id, r.offer_id, r.product_id, r.return_ts;

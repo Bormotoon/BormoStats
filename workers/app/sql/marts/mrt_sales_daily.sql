@@ -23,7 +23,7 @@ SELECT
     sumIf(s.payout, s.payout IS NOT NULL),
     CAST(NULL, 'Nullable(Float64)')
   ) AS payout,
-  toUInt8(countIf(s.payout IS NULL) > 0) AS has_unconfirmed_payout,
+  toUInt8(countIf(s.payout IS NULL OR position(s.meta_json, '"payout_estimated":true') > 0) > 0) AS has_unconfirmed_payout,
   -sumIf(s.qty, s.is_return = 1) AS returns_qty,
   now() AS updated_at
 FROM stg_sales s FINAL
