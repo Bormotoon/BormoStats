@@ -82,3 +82,35 @@ def test_freshness_summary_on_empty_marts(integration_runtime: Any) -> None:
         client.close()
     assert {m["table"] for m in summary["marts"]} >= {"mrt_sales_daily"}
     assert all(m["updated_at"] is None or m["updated_at"].year > 2000 for m in summary["marts"])
+
+
+def test_article_economics_and_daily_pnl_sql_contracts_all_marketplaces(
+    integration_runtime: Any,
+) -> None:
+    from datetime import date, timedelta
+
+    from app.services.article_economics_service import ArticleEconomicsService
+    from app.services.daily_pnl_service import DailyPnlService
+
+    client = integration_runtime.ch_client()
+    try:
+        for mp, acc in (("wb", "wb-contract"), ("ozon", "ozon-contract"), ("ym", "ym-contract")):
+            client.command(
+                "INSERT INTO dim_account (account_id, marketplace, title, organization_id) "
+                "VALUES ({a:String}, {m:String}, {t:String}, 'default')",
+                parameters={"a": acc, "m": mp, "t": f"{mp} contract"},
+            )
+        today = date.today()
+        start = today - timedelta(days=7)
+
+        econ = ArticleEconomicsService(client, "default").build(start, today)
+        econ_warnings = econ.get("warnings") or []
+        assert not any("Не удалось загрузить" in w for w in econ_warnings), econ_warnings
+        assert econ.get("errors", []) == []
+
+        pnl = DailyPnlService(client, "default").build(start, today)
+        pnl_warnings = pnl.get("warnings") or []
+        assert not any("Не удалось загрузить" in w for w in pnl_warnings), pnl_warnings
+        assert pnl.get("errors", []) == []
+    finally:
+        client.close()
