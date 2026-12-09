@@ -10,7 +10,6 @@ services:
   worker:
     environment:
       - REDIS_URL=redis://bormostats-prod-redis-1:6379/0
-      - CELERY_BROKER_URL=redis://bormostats-prod-redis-1:6379/0
       - CH_HOST=bormostats-prod-clickhouse-1
     networks:
       - ops
