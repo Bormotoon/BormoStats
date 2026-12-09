@@ -333,7 +333,10 @@ def auto_reply(ch: Any, organization_id: str, budget: int, stats: Counter[str]) 
 
 
 def _auto_reply_actions_enabled() -> bool:
-    """Keep the write switch check local and easy to assert before any API client call."""
+    """Use REVIEW_AUTO_REPLY_ACTIONS_ENABLED if set, else MARKETPLACE_ACTIONS_ENABLED."""
+    raw = os.getenv("REVIEW_AUTO_REPLY_ACTIONS_ENABLED")
+    if raw is not None and raw.strip() != "":
+        return raw.strip().lower() in {"1", "true", "yes", "on"}
     return actions_enabled()
 
 

@@ -247,11 +247,9 @@ class ReviewService:
     def reply(self, marketplace: str, review_id: str, text: str, author: str) -> Review:
         review = self.get_review(marketplace, review_id)
         s = self._settings
-        error = (
-            "Marketplace actions are disabled"
-            if not self._settings.marketplace_actions_enabled
-            else None
-        )
+        override = getattr(s, "review_auto_reply_actions_enabled", None)
+        reply_enabled = s.marketplace_actions_enabled if override is None else bool(override)
+        error = "Marketplace actions are disabled" if not reply_enabled else None
         if error is None:
             s, snapshots = scoped_settings(self._ch, s, self._org)
             if not snapshots[marketplace].permits(review.account_id, self._org):

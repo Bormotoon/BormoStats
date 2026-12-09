@@ -103,6 +103,11 @@ class Settings(BaseSettings):
         alias="MARKETPLACE_ACTIONS_ENABLED",
         description="The workers' kill switch for price and bid writes; shown in the UI",
     )
+    review_auto_reply_actions_enabled: bool | None = Field(
+        default=None,
+        alias="REVIEW_AUTO_REPLY_ACTIONS_ENABLED",
+        description="Override for review replies; falls back to MARKETPLACE_ACTIONS_ENABLED",
+    )
     ozon_client_id: str = Field(default="", alias="OZON_CLIENT_ID")
     ozon_api_key: str = Field(default="", alias="OZON_API_KEY")
     ym_api_key: str = Field(default="", alias="YM_API_KEY")
