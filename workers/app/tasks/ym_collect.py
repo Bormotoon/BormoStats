@@ -16,6 +16,7 @@ from app.utils.collection import insert_rows
 from app.utils.locking import LockNotAcquiredError, lock_scope
 from app.utils.metrics import observe_empty_payload
 from app.utils.runtime import get_ch_client, get_redis_client, log_task_run, new_run_context
+from app.utils.sync_control import trigger_post_backfill_rebuild
 from app.utils.watermarks import get_watermark, set_watermark
 
 from collectors.common.retry import sleep_seconds
@@ -752,6 +753,7 @@ def ym_orders_backfill_days(
     if orders.get("status") != "success":
         return orders
     stats = _order_stats(days, recent=False, date_from=date_from, date_to=date_to)
+    trigger_post_backfill_rebuild(days, get_redis_client())
     return {**orders, "stats_rows": stats.get("rows", 0), "stats_status": stats.get("status")}
 
 
@@ -821,7 +823,10 @@ def ym_order_stats_recent() -> dict[str, Any]:
 def ym_order_stats_backfill_days(
     days: int = 14, date_from: str | None = None, date_to: str | None = None
 ) -> dict[str, Any]:
-    return _order_stats(days, recent=False, date_from=date_from, date_to=date_to)
+    res = _order_stats(days, recent=False, date_from=date_from, date_to=date_to)
+    if res.get("status") in {"success", "partial"}:
+        trigger_post_backfill_rebuild(days, get_redis_client())
+    return res
 
 
 @shared_task(name="tasks.ym_collect.ym_tariff_quotes_snapshot")
@@ -961,15 +966,28 @@ def _collect_report(
     safe = max(1, min(days, 730))
 
     def fetch(client: YmClient, now: datetime) -> list[dict[str, Any]]:
+        allow_business_wide = os.getenv("YM_ALLOW_BUSINESS_WIDE_ADS", "").strip().lower() in {
+            "1",
+            "true",
+            "yes",
+            "on",
+        }
+        shops: list[dict[str, Any]] = []
+        primary_shop_id = _campaign_id()
         if report_type == "shows-boost":
             shops = [
                 r for r in client.campaigns() if _campaign_business_id(r) == int(_business_id())
             ]
-            if len(shops) != 1 or str(shops[0].get("id")) != _campaign_id():
+            if (len(shops) != 1 or str(shops[0].get("id")) != _campaign_id()) and (
+                not allow_business_wide or len(shops) == 0
+            ):
                 raise ValueError(
                     "shows-boost report is business-wide; "
                     "cannot attribute it to one of multiple shops"
                 )
+            shop_ids = [int(s["id"]) for s in shops if s.get("id") is not None]
+            if shop_ids:
+                primary_shop_id = str(min(shop_ids))
         source = f"ym_{name.split('_')[1]}"
         explicit_from = _parse_optional_date(date_from)
         explicit_to = _parse_optional_date(date_to)
@@ -1009,12 +1027,27 @@ def _collect_report(
             report_rows = [
                 normalize_report_row(r) for r in client.generate_and_fetch_report(report_type, body)
             ]
-            win_records = [
-                {**row, "_campaignId": _campaign_id()}
-                for row in report_rows
-                if str(row.get("partnerId") or row.get("campaignId", _campaign_id()))
-                == _campaign_id()
-            ]
+            if report_type == "shows-boost" and allow_business_wide and len(shops) > 1:
+                win_records = []
+                for row in report_rows:
+                    explicit_cid = (
+                        row.get("SALE_CAMPAIGN_ID")
+                        or row.get("saleCampaignId")
+                        or row.get("partnerId")
+                        or row.get("campaignId")
+                    )
+                    if explicit_cid is not None and str(explicit_cid).strip() != "":
+                        if str(explicit_cid).strip() == _campaign_id():
+                            win_records.append({**row, "_campaignId": _campaign_id()})
+                    elif _campaign_id() == primary_shop_id:
+                        win_records.append({**row, "_campaignId": _campaign_id()})
+            else:
+                win_records = [
+                    {**row, "_campaignId": _campaign_id()}
+                    for row in report_rows
+                    if str(row.get("partnerId") or row.get("campaignId", _campaign_id()))
+                    == _campaign_id()
+                ]
             if flush is not None:
                 flush(win_records, start, end, req_start, req_end)
             else:
@@ -1112,7 +1145,7 @@ def ym_funnel_recent() -> dict[str, Any]:
 def ym_funnel_backfill_days(
     days: int = 14, date_from: str | None = None, date_to: str | None = None
 ) -> dict[str, Any]:
-    return _collect_report(
+    res = _collect_report(
         "ym_funnel_backfill_days",
         "shows-sales",
         days,
@@ -1122,6 +1155,9 @@ def ym_funnel_backfill_days(
         date_from=date_from,
         date_to=date_to,
     )
+    if res.get("status") in {"success", "partial"}:
+        trigger_post_backfill_rebuild(days, get_redis_client())
+    return res
 
 
 @shared_task(name="tasks.ym_collect.ym_ads_recent")
@@ -1137,7 +1173,7 @@ def ym_ads_recent() -> dict[str, Any]:
 def ym_ads_backfill_days(
     days: int = 30, date_from: str | None = None, date_to: str | None = None
 ) -> dict[str, Any]:
-    return _collect_report(
+    res = _collect_report(
         "ym_ads_backfill_days",
         "shows-boost",
         days,
@@ -1147,6 +1183,9 @@ def ym_ads_backfill_days(
         date_from=date_from,
         date_to=date_to,
     )
+    if res.get("status") in {"success", "partial"}:
+        trigger_post_backfill_rebuild(days, get_redis_client())
+    return res
 
 
 @shared_task(name="tasks.ym_collect.ym_backfill_pipeline")
@@ -1205,7 +1244,7 @@ def ym_finance_recent() -> dict[str, Any]:
 def ym_finance_backfill_days(
     days: int = 30, date_from: str | None = None, date_to: str | None = None
 ) -> dict[str, Any]:
-    return _collect_report(
+    res = _collect_report(
         "ym_finance_backfill_days",
         "united-netting",
         days,
@@ -1215,6 +1254,9 @@ def ym_finance_backfill_days(
         date_from=date_from,
         date_to=date_to,
     )
+    if res.get("status") in {"success", "partial"}:
+        trigger_post_backfill_rebuild(days, get_redis_client())
+    return res
 
 
 @shared_task(name="tasks.ym_collect.ym_balance_snapshot")

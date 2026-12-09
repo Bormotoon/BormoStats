@@ -782,11 +782,15 @@ class ArticleEconomicsService:
             mp_last_finance_at["wb"] = wb_last_finance_at
             mp_finance_error_msg["wb"] = wb_finance_error_msg
 
-            for aid in wb_accounts:
-                allocated_by_key[("wb", aid)] = engines[("wb", aid)].allocate()
-
             # WB Ads linking (mrt_ad_performance_daily is campaign-level; use mrt_ads_daily)
             wb_ads_linked_by_acc: dict[str, Decimal] = defaultdict(lambda: ZERO)
+            wb_fin_marketing_by_acc: dict[str, Decimal] = {
+                aid: sum(
+                    (row.get("marketing", ZERO) for row in engines[("wb", aid)].rows.values()),
+                    ZERO,
+                )
+                for aid in wb_accounts
+            }
             try:
                 wb_total_ads_sql = (
                     "SELECT account_id, sum(cost) AS total_cost FROM mrt_ads_daily FINAL "
@@ -801,13 +805,24 @@ class ArticleEconomicsService:
                     aid_val = str(r.get("account_id") or wb_accounts[0])
                     tot_ads = number(r["total_cost"])
                     linked = wb_ads_linked_by_acc[aid_val]
+                    already_recorded = wb_fin_marketing_by_acc.get(aid_val, ZERO)
                     if aid_val in reconciled_wb:
                         if linked:
-                            engines[("wb", aid_val)].rows["unallocated"]["marketing"] -= linked
+                            engines[("wb", aid_val)].rows["unallocated"]["marketing"] = max(
+                                ZERO,
+                                engines[("wb", aid_val)].rows["unallocated"]["marketing"] - linked,
+                            )
+                        uncovered_ads = max(ZERO, tot_ads - max(already_recorded, linked))
+                        if uncovered_ads:
+                            engines[("wb", aid_val)].rows["unallocated"]["marketing"] += (
+                                uncovered_ads
+                            )
+                            engines[("wb", aid_val)].raw_total -= uncovered_ads
                     else:
                         unalloc_ads = max(ZERO, tot_ads - linked)
                         if unalloc_ads:
                             engines[("wb", aid_val)].rows["unallocated"]["marketing"] += unalloc_ads
+                            engines[("wb", aid_val)].raw_total -= unalloc_ads
             except Exception:
                 LOGGER.exception(
                     "article_economics_wb_ads_failed",
@@ -815,6 +830,9 @@ class ArticleEconomicsService:
                     accounts=wb_accounts,
                 )
                 warnings.append("Не удалось загрузить расходы на рекламу WB из ClickHouse.")
+
+            for aid in wb_accounts:
+                allocated_by_key[("wb", aid)] = engines[("wb", aid)].allocate()
 
             for aid in wb_accounts:
                 linked_ads_by_key[("wb", aid)] = wb_ads_linked_by_acc[aid]
@@ -879,6 +897,10 @@ class ArticleEconomicsService:
 
             # Load raw_ym_finance operations directly for covered days
             ym_finance_days: dict[str, set[date]] = defaultdict(set)
+            ym_finance_fee_days: dict[str, set[date]] = defaultdict(set)
+            ym_finance_fee_skus: dict[tuple[str, date], set[str]] = defaultdict(set)
+            ym_fin_sku_marketing: dict[str, Decimal] = defaultdict(lambda: ZERO)
+            ym_fin_unalloc_marketing: dict[str, Decimal] = defaultdict(lambda: ZERO)
             ym_finance_rows_by_acc: dict[str, int] = defaultdict(int)
             ym_fin_ops_sql = (
                 "SELECT account_id, transaction_id, event_date, order_id, offer_id,"
@@ -928,26 +950,41 @@ class ArticleEconomicsService:
                             exp_field = "other_accruals"
                     offer_str = str(r.get("offer_id") or "").strip()
                     signed_expense = -amt
+                    is_fee_cat = cat in {"commission", "acquiring", "logistics"}
+                    if is_fee_cat:
+                        ym_finance_fee_days[aid_val].add(ev_d)
                     if offer_str:
                         sku_key = ym_offer_to_sku.get((aid_val, offer_str), offer_str)
                         engines[("ym", aid_val)].rows[sku_key][exp_field] += signed_expense
                         engines[("ym", aid_val)].raw_total += amt
+                        if is_fee_cat:
+                            ym_finance_fee_skus[(aid_val, ev_d)].add(sku_key)
+                        if exp_field == "marketing":
+                            ym_fin_sku_marketing[aid_val] += signed_expense
                     elif r.get("order_id") is not None and (
                         order_skus := ym_order_items.get((aid_val, str(r["order_id"])))
                     ):
                         if len(order_skus) == 1:
                             sku_key = order_skus[0][0]
                             engines[("ym", aid_val)].rows[sku_key][exp_field] += signed_expense
+                            if is_fee_cat:
+                                ym_finance_fee_skus[(aid_val, ev_d)].add(sku_key)
                         else:
                             weights = [w for _, w in order_skus]
                             for (sku_k, _), part in zip(
                                 order_skus, allocate(signed_expense, weights), strict=True
                             ):
                                 engines[("ym", aid_val)].rows[sku_k][exp_field] += part
+                                if is_fee_cat:
+                                    ym_finance_fee_skus[(aid_val, ev_d)].add(sku_k)
                         engines[("ym", aid_val)].raw_total += amt
+                        if exp_field == "marketing":
+                            ym_fin_sku_marketing[aid_val] += signed_expense
                     else:
                         engines[("ym", aid_val)].rows["unallocated"][exp_field] += signed_expense
                         engines[("ym", aid_val)].raw_total += amt
+                        if exp_field == "marketing":
+                            ym_fin_unalloc_marketing[aid_val] += signed_expense
                         op_label = f"{svc_type or tx_type or 'Прочее'} ({ev_d.isoformat()})"
                         ym_unattributed_ops[aid_val][op_label] += signed_expense
             except Exception:
@@ -1334,7 +1371,10 @@ class ArticleEconomicsService:
                     day_val = r["day"]
                     if isinstance(day_val, str):
                         day_val = date.fromisoformat(day_val[:10])
-                    has_real_fin = day_val in ym_finance_days[aid_val]
+                    has_real_fin = (
+                        str(r["product_id"]) in ym_finance_fee_skus.get((aid_val, day_val), set())
+                        or day_val in ym_finance_fee_days[aid_val]
+                    )
                     comm_p = (
                         Decimal(str(r.get("commission_pct") or 0)) if not has_real_fin else ZERO
                     )
@@ -1491,9 +1531,6 @@ class ArticleEconomicsService:
                     unreconciled_breakdown[f"ym:{aid_val}"] = float(delta)
                 reconciled_ym.add(aid_val)
 
-            for aid in ym_accounts:
-                allocated_by_key[("ym", aid)] = engines[("ym", aid)].allocate()
-
             # YM Ads linking (per-SKU from raw_ym_ads; avoid double-counting with finance)
             ym_ads_linked_by_acc: dict[str, Decimal] = defaultdict(lambda: ZERO)
             try:
@@ -1514,8 +1551,9 @@ class ArticleEconomicsService:
                     ym_ads_loaded = True
                     aid_val = str(r.get("account_id") or ym_accounts[0])
                     amt = number(r["cost"])
-                    if amt:
+                    if amt and ym_fin_sku_marketing[aid_val] == ZERO:
                         engines[("ym", aid_val)].rows[str(r["sku"])]["marketing"] += amt
+                        engines[("ym", aid_val)].raw_total -= amt
                         ym_ads_linked_by_acc[aid_val] += amt
 
                 ym_total_ads_sql = (
@@ -1530,14 +1568,30 @@ class ArticleEconomicsService:
                     ym_ads_loaded = True
                     aid_val = str(r.get("account_id") or ym_accounts[0])
                     tot_ads = number(r["total_cost"])
+                    fin_sku_mkt = ym_fin_sku_marketing[aid_val]
+                    fin_unalloc_mkt = ym_fin_unalloc_marketing[aid_val]
                     linked = ym_ads_linked_by_acc[aid_val]
                     if aid_val in reconciled_ym:
                         if linked:
-                            engines[("ym", aid_val)].rows["unallocated"]["marketing"] -= linked
+                            reclass = min(
+                                max(
+                                    ZERO, engines[("ym", aid_val)].rows["unallocated"]["marketing"]
+                                ),
+                                linked,
+                            )
+                            engines[("ym", aid_val)].rows["unallocated"]["marketing"] -= reclass
+                            engines[("ym", aid_val)].raw_total += reclass
+                        covered = fin_sku_mkt + max(fin_unalloc_mkt, linked)
+                        excess = max(ZERO, tot_ads - covered)
+                        if excess:
+                            engines[("ym", aid_val)].rows["unallocated"]["marketing"] += excess
+                            engines[("ym", aid_val)].raw_total -= excess
                     else:
-                        unalloc_ads = max(ZERO, tot_ads - linked)
+                        covered = fin_sku_mkt + max(fin_unalloc_mkt, linked)
+                        unalloc_ads = max(ZERO, tot_ads - covered)
                         if unalloc_ads:
                             engines[("ym", aid_val)].rows["unallocated"]["marketing"] += unalloc_ads
+                            engines[("ym", aid_val)].raw_total -= unalloc_ads
             except Exception:
                 LOGGER.exception(
                     "article_economics_ym_ads_failed",
@@ -1545,6 +1599,9 @@ class ArticleEconomicsService:
                     accounts=ym_accounts,
                 )
                 warnings.append("Не удалось загрузить расходы на рекламу ЯМ из ClickHouse.")
+
+            for aid in ym_accounts:
+                allocated_by_key[("ym", aid)] = engines[("ym", aid)].allocate()
 
             for aid in ym_accounts:
                 linked_ads_by_key[("ym", aid)] = ym_ads_linked_by_acc[aid]

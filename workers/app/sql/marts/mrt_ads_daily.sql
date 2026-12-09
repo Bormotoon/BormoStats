@@ -20,5 +20,5 @@ SELECT
   sum(a.bonus_compensated) AS bonus_compensated,
   any(a.promo_type) AS promo_type
 FROM stg_ads_daily a FINAL
-WHERE a.day >= today() - %(days)s
+WHERE a.day >= toDate(now(), 'Europe/Moscow') - %(days)s
 GROUP BY a.day, a.marketplace, a.account_id, a.campaign_id

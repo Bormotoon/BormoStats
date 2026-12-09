@@ -236,3 +236,26 @@ def handle_collector_rate_limit(
         "retry_after_seconds": retry_after,
         "completed_to": meta["completed_to"],
     }
+
+
+def trigger_post_backfill_rebuild(days: int, redis_client: Any = None) -> None:
+    """Enqueue transform and mart rebuilds after a backfill finishes, deduplicated for 30s."""
+    safe_days = max(1, int(days))
+    if redis_client is not None:
+        acquired = True
+        with contextlib.suppress(Exception):
+            acquired = bool(
+                redis_client.set(f"sync:post_backfill_rebuild:{safe_days}", "1", nx=True, ex=30)
+            )
+        if not acquired:
+            return
+    with contextlib.suppress(Exception):
+        celery_app.send_task(
+            "tasks.transforms.transform_backfill_days",
+            kwargs={"days": safe_days},
+        )
+        celery_app.send_task(
+            "tasks.marts.build_marts_backfill_days",
+            kwargs={"days": safe_days},
+            countdown=5,
+        )

@@ -35,4 +35,4 @@ SELECT
   payload AS meta_json,
   ingested_at
 FROM raw_ozon_ads_daily FINAL
-WHERE day >= today() - %(days)s
+WHERE day >= toDate(now(), 'Europe/Moscow') - %(days)s

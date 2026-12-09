@@ -39,4 +39,4 @@ SELECT
   payload AS meta_json,
   ingested_at
 FROM raw_wb_funnel_daily FINAL
-WHERE day >= today() - %(days)s
+WHERE day >= toDate(now(), 'Europe/Moscow') - %(days)s

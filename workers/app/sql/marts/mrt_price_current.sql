@@ -113,7 +113,7 @@ WITH
       -sum(logistics) - sum(reverse_logistics) AS logistics_sum,
       sumIf(quantity, doc_type = 'Продажа' AND sales > 0) AS units
     FROM raw_wb_sales_report FINAL
-    WHERE day >= today() - 60 AND nm_id > 0
+    WHERE day >= toDate(now(), 'Europe/Moscow') - 60 AND nm_id > 0
     GROUP BY account_id, nm_id
   ),
   wb_report_account AS
@@ -504,7 +504,7 @@ SELECT
   round(p.logistics_rub, 2) AS logistics_rub,
   round(commission_rub + acquiring_rub + logistics_rub, 2) AS fees_rub,
   if(ifNull(k.cost_price, 0) > 0, k.cost_price,
-    if(ifNull(l.cost_price, 0) > 0, l.cost_price,
+    if(ifNull(l.cost_price, 0) > 0 AND da.organization_id = 'default', l.cost_price,
       if(p.marketplace = 'ym' AND y.purchase_price > 0, y.purchase_price, NULL))) AS cost_price,
   if(p.marketplace = 'ym' AND NOT (
     (ifNull(z.fee_samples, 0) > 0 OR q.fee IS NOT NULL) AND
@@ -532,6 +532,8 @@ LEFT JOIN products AS i
   ON i.marketplace = p.marketplace AND i.account_id = p.account_id AND i.product_id = p.product_id
 LEFT JOIN costs AS k
   ON k.marketplace = p.marketplace AND k.account_id = p.account_id AND k.offer_id = p.offer_id
+LEFT JOIN (SELECT marketplace, account_id, organization_id FROM dim_account FINAL) AS da
+  ON da.marketplace = p.marketplace AND da.account_id = p.account_id
 LEFT JOIN legacy_costs AS l ON l.marketplace = p.marketplace AND l.product_id = p.product_id
 LEFT JOIN ym_stats AS z ON p.marketplace = 'ym' AND z.account_id = p.account_id AND z.offer_id = p.offer_id
 LEFT JOIN (SELECT * FROM raw_ym_tariff_quotes FINAL) AS q

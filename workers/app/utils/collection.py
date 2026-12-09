@@ -10,6 +10,7 @@ from app.utils.history_archive import archive_rows
 from app.utils.locking import LockNotAcquiredError, lock_scope
 from app.utils.metrics import observe_empty_payload, observe_rows
 from app.utils.runtime import get_ch_client, get_redis_client, log_task_run, new_run_context
+from app.utils.sync_control import trigger_post_backfill_rebuild
 from app.utils.watermarks import get_watermark, set_watermark
 
 
@@ -146,6 +147,7 @@ def collect_backfill(
             total_rows,
             f"{source} backfill ({safe_days} days)",
         )
+        trigger_post_backfill_rebuild(safe_days, redis_client)
         return {"status": "success", "rows": total_rows, "days": safe_days}
     except LockNotAcquiredError:
         return {"status": "skipped", "reason": "lock_not_acquired"}

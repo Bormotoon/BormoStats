@@ -110,6 +110,14 @@ WB_DATASETS: dict[str, dict[str, Any]] = {
         "backfill": True,
         "mandatory": False,
     },
+    "ads": {
+        "label": "Реклама и продвижение (WB Продвижение)",
+        "task": "tasks.wb_collect.wb_ads_daily",
+        "source": "wb_ads",
+        "default_interval": 180,
+        "backfill": True,
+        "mandatory": True,
+    },
 }
 
 OZON_DATASETS: dict[str, dict[str, Any]] = {
@@ -297,6 +305,14 @@ class SyncService:
     def status(self, marketplace: str = "ym") -> dict[str, Any]:
         if marketplace not in DATASETS_BY_MARKETPLACE:
             raise ValueError(f"Неподдерживаемый маркетплейс: {marketplace}")
+        org_account_ids: set[str] = set()
+        with contextlib.suppress(Exception):
+            acc_rows = self._ch.query(
+                "SELECT account_id FROM dim_account FINAL WHERE organization_id = {oid:String}",
+                parameters={"oid": self._org},
+            ).result_rows
+            org_account_ids = {str(r[0]) for r in acc_rows}
+
         runs_by_task: dict[str, dict[str, Any]] = {}
         last_success_by_task: dict[str, str] = {}
         try:
@@ -312,14 +328,19 @@ class SyncService:
                 " ORDER BY finished_at DESC LIMIT 300"
             ).result_rows
             for tname, rid, st, st_at, fin_at, r_cnt, msg, meta_raw in rows:
+                meta = {}
+                if meta_raw:
+                    try:
+                        meta = json.loads(str(meta_raw))
+                    except Exception:
+                        meta = {}
+                meta_aid = (
+                    str(meta.get("account_id") or "").strip() if isinstance(meta, dict) else ""
+                )
+                if meta_aid and meta_aid not in org_account_ids:
+                    continue
                 tname_s = str(tname)
                 if tname_s not in runs_by_task:
-                    meta = {}
-                    if meta_raw:
-                        try:
-                            meta = json.loads(str(meta_raw))
-                        except Exception:
-                            meta = {}
                     runs_by_task[tname_s] = {
                         "run_id": str(rid),
                         "status": _map_task_status(str(st)),
@@ -339,14 +360,25 @@ class SyncService:
             sales_mps = {
                 str(r[0])
                 for r in self._ch.query(
-                    "SELECT DISTINCT marketplace FROM stg_sales FINAL WHERE day >= today() - 30"
+                    "SELECT DISTINCT marketplace FROM stg_sales FINAL"
+                    " WHERE day >= toDate(now(), 'Europe/Moscow') - 30"
+                    " AND (marketplace, account_id) IN ("
+                    "   SELECT marketplace, account_id FROM dim_account FINAL"
+                    "   WHERE organization_id = {oid:String}"
+                    " )",
+                    parameters={"oid": self._org},
                 ).result_rows
             }
             fin_mps = {
                 str(r[0])
                 for r in self._ch.query(
                     "SELECT DISTINCT marketplace FROM mrt_finance_daily FINAL"
-                    " WHERE day >= today() - 30"
+                    " WHERE day >= toDate(now(), 'Europe/Moscow') - 30"
+                    " AND (marketplace, account_id) IN ("
+                    "   SELECT marketplace, account_id FROM dim_account FINAL"
+                    "   WHERE organization_id = {oid:String}"
+                    " )",
+                    parameters={"oid": self._org},
                 ).result_rows
             }
             for mp_code in DATASETS_BY_MARKETPLACE:
@@ -490,16 +522,16 @@ class SyncService:
                     }
                 )
 
-        if any_new_queued and any_backfill_selected:
+        if any_new_queued and not any_backfill_selected:
             celery.send_task(
                 "tasks.transforms.transform_backfill_days",
                 kwargs={"days": resolved_days},
-                countdown=15,
+                countdown=5,
             )
             celery.send_task(
                 "tasks.marts.build_marts_backfill_days",
                 kwargs={"days": resolved_days},
-                countdown=30,
+                countdown=10,
             )
 
         return {

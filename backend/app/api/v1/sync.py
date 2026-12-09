@@ -2,12 +2,13 @@
 
 from __future__ import annotations
 
+import contextlib
 from datetime import date
 from typing import Any
 
 from app.api.errors import API_ERROR_RESPONSES
 from app.core.auth import AdminAuth, ManagerAuth, ViewerAuth
-from app.core.deps import ChClientDependency, SettingsDependency
+from app.core.deps import ChClientDependency, SettingsDependency, open_redis_client
 from app.services.sync_service import SyncService
 from fastapi import APIRouter, Request
 from pydantic import BaseModel, Field
@@ -37,7 +38,9 @@ class SyncSettingsUpdateRequest(BaseModel):
     items: list[SyncSettingItem]
 
 
-def _redis_from_request(request: Request) -> Any:
+def _redis_from_request(request: Request, settings: SettingsDependency) -> Any:
+    with contextlib.suppress(Exception):
+        return open_redis_client(request.app, settings)
     return getattr(request.app.state, "redis_client", None)
 
 
@@ -49,9 +52,9 @@ def sync_status(
     request: Request,
     marketplace: str = "ym",
 ) -> dict[str, Any]:
-    return SyncService(ch, settings, auth.organization_id, _redis_from_request(request)).status(
-        marketplace=marketplace
-    )
+    return SyncService(
+        ch, settings, auth.organization_id, _redis_from_request(request, settings)
+    ).status(marketplace=marketplace)
 
 
 @router.post("/run")
@@ -62,7 +65,9 @@ def run_sync(
     auth: ManagerAuth,
     request: Request,
 ) -> dict[str, Any]:
-    return SyncService(ch, settings, auth.organization_id, _redis_from_request(request)).run_sync(
+    return SyncService(
+        ch, settings, auth.organization_id, _redis_from_request(request, settings)
+    ).run_sync(
         marketplace=payload.marketplace,
         datasets=payload.datasets,
         date_from=payload.date_from,
@@ -81,7 +86,7 @@ def get_sync_settings(
 ) -> dict[str, Any]:
     return {
         "items": SyncService(
-            ch, settings, auth.organization_id, _redis_from_request(request)
+            ch, settings, auth.organization_id, _redis_from_request(request, settings)
         ).get_settings(marketplace=marketplace)
     }
 
@@ -96,7 +101,7 @@ def update_sync_settings(
 ) -> dict[str, Any]:
     return {
         "items": SyncService(
-            ch, settings, auth.organization_id, _redis_from_request(request)
+            ch, settings, auth.organization_id, _redis_from_request(request, settings)
         ).update_settings(
             [item.model_dump() for item in payload.items],
             marketplace=payload.marketplace,

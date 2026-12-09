@@ -585,7 +585,12 @@ class ArticleEconomicsReport:
 
 @dataclass
 class ArticleEconomicsEngine:
-    """O(N + S) streaming accumulator for article-level unit economics."""
+    """Standalone in-memory O(N + S) calculator for article-level unit economics.
+
+    Used for fast in-memory aggregation and multi-account ABC classification
+    (separate from the Decimal-exact ``AccrualEconomics`` engine used by
+    ``ArticleEconomicsService`` and ``PnlService``).
+    """
 
     _items: dict[ArticleKey, ArticleAccumulator] = field(default_factory=dict)
     _offer_to_sku: dict[tuple[str, str], str] = field(default_factory=dict)

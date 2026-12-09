@@ -17,5 +17,5 @@ FROM raw_competitor_prices AS pr
 INNER JOIN raw_competitor_products AS p FINAL
     ON pr.marketplace = p.marketplace
     AND pr.product_id = p.product_id
-WHERE snapshot_ts >= today() - %(days)s
+WHERE snapshot_ts >= toDate(now(), 'Europe/Moscow') - %(days)s
 GROUP BY day, marketplace, product_id

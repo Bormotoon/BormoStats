@@ -10,6 +10,11 @@ from app.tasks import reviews as review_tasks
 from app.tasks import ym_collect
 
 
+@pytest.fixture(autouse=True)
+def _no_report_window_pause(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(ym_collect, "REPORT_WINDOW_PAUSE_SECONDS", 0.0)
+
+
 @pytest.mark.parametrize("report_type", ["shows-sales", "shows-boost", "united-netting"])
 def test_report_windows_and_required_body(
     monkeypatch: pytest.MonkeyPatch, report_type: str
@@ -83,11 +88,54 @@ def test_business_wide_ads_are_not_assigned_to_one_of_multiple_shops(
         args[4](Client(), datetime(2026, 11, 2, tzinfo=UTC))
         return {}
 
+    monkeypatch.setenv("YM_ALLOW_BUSINESS_WIDE_ADS", "false")
     monkeypatch.setattr(ym_collect, "YM_BUSINESS_ID", "111")
     monkeypatch.setattr(ym_collect, "YM_CAMPAIGN_ID", "222")
     monkeypatch.setattr(ym_collect, "_collect", collect)
     with pytest.raises(ValueError, match="business-wide"):
         ym_collect._collect_report("ym_ads_recent", "shows-boost", 3, "raw_ym_ads", [], lambda x: x)
+
+
+def test_business_wide_ads_allowed_attributes_by_campaign_and_primary_shop(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    captured: list[dict[str, Any]] = []
+
+    class Client:
+        def campaigns(self) -> list[dict[str, Any]]:
+            return [{"id": 222, "business": {"id": 111}}, {"id": 333, "business": {"id": 111}}]
+
+        def generate_and_fetch_report(self, kind: str, body: dict[str, Any]) -> list[Any]:
+            return [
+                {"SALE_CAMPAIGN_ID": "222", "COST": 10},
+                {"SALE_CAMPAIGN_ID": "333", "COST": 20},
+                {"COST": 30},
+            ]
+
+    def collect(*args: Any, **kwargs: Any) -> dict[str, Any]:
+        captured.extend(args[4](Client(), datetime(2026, 11, 2, tzinfo=UTC)))
+        return {}
+
+    monkeypatch.setenv("YM_ALLOW_BUSINESS_WIDE_ADS", "true")
+    monkeypatch.setattr(ym_collect, "YM_BUSINESS_ID", "111")
+    monkeypatch.setattr(ym_collect, "get_ch_client", lambda: object())
+    monkeypatch.setattr(
+        ym_collect,
+        "get_watermark",
+        lambda *_args, **_kwargs: datetime(2026, 11, 1, tzinfo=UTC),
+    )
+    monkeypatch.setattr(ym_collect, "_collect", collect)
+
+    # Primary shop (222 < 333) gets its own campaign rows + unattributed rows
+    monkeypatch.setattr(ym_collect, "YM_CAMPAIGN_ID", "222")
+    ym_collect._collect_report("ym_ads_recent", "shows-boost", 3, "raw_ym_ads", [], lambda x: x)
+    assert [r.get("cost") for r in captured] == [10, 30]
+
+    # Secondary shop (333) gets only its own campaign rows, not unattributed rows
+    captured.clear()
+    monkeypatch.setattr(ym_collect, "YM_CAMPAIGN_ID", "333")
+    ym_collect._collect_report("ym_ads_recent", "shows-boost", 3, "raw_ym_ads", [], lambda x: x)
+    assert [r.get("cost") for r in captured] == [20]
 
 
 def test_tariff_snapshot_builds_only_complete_offers(monkeypatch: pytest.MonkeyPatch) -> None:

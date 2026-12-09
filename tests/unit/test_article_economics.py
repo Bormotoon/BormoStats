@@ -263,7 +263,7 @@ class ArticleEconomicsTests(unittest.TestCase):
         svc = ArticleEconomicsService(MockCH(), "default")
         res = svc.build(date(2026, 9, 1), date(2026, 9, 30), marketplace="wb")
         items = res["items"]
-        self.assertEqual(len(items), 1)
+        self.assertEqual(len(items), 2)
         sku_row = next(r for r in items if r["sku"] == "12345")
 
         self.assertEqual(sku_row["marketplace"], "wb")
@@ -277,9 +277,11 @@ class ArticleEconomicsTests(unittest.TestCase):
 
         # Fallback sales are preserved without dumping delta into unallocated.other_accruals;
         # residual reconciliation difference on closed days is tracked in unreconciled_delta.
+        # Uncovered WB ads (40.0 from mrt_ads_daily) are added to unallocated.marketing.
         total_net = sum(r["net_accrued"] for r in items)
         self.assertAlmostEqual(total_net, 1270.0, places=2)
         self.assertAlmostEqual(res["total"]["net_accrued"], 1270.0, places=2)
+        self.assertAlmostEqual(res["total"]["marketing"], 40.0, places=2)
         self.assertAlmostEqual(res["total"]["other_accruals"], 0.0, places=2)
         self.assertAlmostEqual(res["unreconciled_delta"], 530.0, places=2)
         self.assertEqual(res["finance_status"], "partial")
@@ -538,9 +540,117 @@ class ArticleEconomicsTests(unittest.TestCase):
         self.assertEqual(acc2_row["revenue"], 1200.0)
         self.assertTrue(res["external_period_incomplete"])
         self.assertAlmostEqual(res["total"]["external"], 150.0, places=2)
-        # Marketing is not double-counted when mrt_finance_daily already reconciled net_accrued
-        self.assertEqual(acc1_row["marketing"], 0.0)
-        self.assertAlmostEqual(res["total"]["marketing"], 0.0, places=2)
+        # Uncovered WB ads from mrt_ads_daily are added to unallocated["marketing"]
+        # when raw_wb_sales_report has no marketing deduction
+        self.assertAlmostEqual(acc1_row["marketing"], 0.0, places=2)
+        self.assertAlmostEqual(res["total"]["marketing"], 50.0, places=2)
+
+    def test_ym_ads_not_double_counted_and_storage_only_day_keeps_estimated_fees(self):
+        class MockResult:
+            def __init__(self, rows=None, result_rows=None):
+                self._rows = rows or []
+                self.result_rows = result_rows or []
+
+            def named_results(self):
+                return iter(self._rows)
+
+        class MockYmCH:
+            def query(self, sql, **kwargs):
+                if "FROM dim_account" in sql:
+                    return MockResult(result_rows=[("ym", "ym1")])
+                if "FROM dim_product" in sql or "FROM raw_ym_offer_mappings" in sql:
+                    return MockResult(result_rows=[])
+                if (
+                    "FROM v_offer_cost" in sql
+                    or "FROM dim_offer_cost" in sql
+                    or "FROM dim_product_cost" in sql
+                ):
+                    return MockResult(result_rows=[])
+                if "FROM raw_ym_finance" in sql:
+                    return MockResult(
+                        [
+                            {
+                                "account_id": "ym1",
+                                "transaction_id": "t1",
+                                "event_date": date(2026, 9, 1),
+                                "order_id": None,
+                                "offer_id": "OFF-1",
+                                "transaction_type": "SERVICE",
+                                "service_type": "Буст продаж",
+                                "amount": -100.0,
+                                "payout": 0.0,
+                            },
+                            {
+                                "account_id": "ym1",
+                                "transaction_id": "t2",
+                                "event_date": date(2026, 9, 2),
+                                "order_id": None,
+                                "offer_id": None,
+                                "transaction_type": "SERVICE",
+                                "service_type": "Хранение",
+                                "amount": -20.0,
+                                "payout": 0.0,
+                            },
+                        ]
+                    )
+                if "FROM stg_sales AS s FINAL" in sql:
+                    return MockResult(
+                        [
+                            {
+                                "day": date(2026, 9, 2),
+                                "account_id": "ym1",
+                                "product_id": "OFF-1",
+                                "sales_qty": 1,
+                                "sales_rub": 1000.0,
+                                "buyer_sales_rub": 1000.0,
+                                "missing_buyer_sales": 0,
+                                "returns_qty": 0,
+                                "returns_rub": 0.0,
+                                "buyer_returns_rub": 0.0,
+                                "missing_buyer_returns": 0,
+                                "est_commission": 120.0,
+                                "est_acquiring": 15.0,
+                                "est_logistics": 50.0,
+                                "commission_pct": 12.0,
+                                "acquiring_rub": 15.0,
+                                "logistics_rub": 50.0,
+                            }
+                        ]
+                    )
+                if "FROM stg_sales" in sql:
+                    return MockResult(result_rows=[])
+                if "FROM mrt_finance_daily" in sql:
+                    return MockResult(
+                        [
+                            {
+                                "account_id": "ym1",
+                                "total_net_accrued": -120.0,
+                                "fin_days": 2,
+                                "last_day": date(2026, 9, 2),
+                            }
+                        ]
+                    )
+                if "FROM sys_task_runs" in sql:
+                    return MockResult(result_rows=[])
+                if "FROM raw_ym_ads" in sql:
+                    return MockResult([{"account_id": "ym1", "sku": "OFF-1", "cost": 100.0}])
+                if "FROM mrt_ads_daily" in sql:
+                    return MockResult([{"account_id": "ym1", "total_cost": 100.0}])
+                if "FROM dim_additional_expense" in sql:
+                    return MockResult(result_rows=[])
+                raise AssertionError(f"Unexpected query: {sql}")
+
+        res = ArticleEconomicsService(MockYmCH(), "default").build(
+            date(2026, 9, 1), date(2026, 9, 2), marketplace="ym"
+        )
+        row = next(r for r in res["items"] if r["sku"] == "OFF-1")
+        # Marketing from raw_ym_finance (100) must not be doubled by raw_ym_ads (100)
+        self.assertAlmostEqual(row["marketing"], 100.0, places=2)
+        self.assertAlmostEqual(res["total"]["marketing"], 100.0, places=2)
+        # Storage-only day 2026-09-02 must still use estimated commission/acquiring/logistics
+        self.assertAlmostEqual(row["commission"], 120.0, places=2)
+        self.assertAlmostEqual(row["acquiring"], 15.0, places=2)
+        self.assertAlmostEqual(row["logistics"], 50.0, places=2)
 
 
 if __name__ == "__main__":

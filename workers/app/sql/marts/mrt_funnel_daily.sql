@@ -11,5 +11,5 @@ SELECT
   if(sum(f.views) = 0, 0, sum(f.adds_to_cart) / sum(f.views)) AS cr_cart,
   now() AS updated_at
 FROM stg_funnel_daily f FINAL
-WHERE f.day >= today() - %(days)s
+WHERE f.day >= toDate(now(), 'Europe/Moscow') - %(days)s
 GROUP BY f.day, f.marketplace, f.account_id, f.product_id

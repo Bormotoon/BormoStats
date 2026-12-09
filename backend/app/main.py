@@ -45,7 +45,13 @@ from app.api.v1 import (
 )
 from app.core.auth import ViewerAuth
 from app.core.config import Settings, get_settings
-from app.core.deps import close_ch_client, close_query_cache, open_ch_client
+from app.core.deps import (
+    close_ch_client,
+    close_query_cache,
+    close_redis_client,
+    open_ch_client,
+    open_redis_client,
+)
 from app.core.logging import configure_logging
 from app.core.observability import ObservabilityMiddleware
 from app.core.ops_metrics import OperationalMetricsRefresher
@@ -61,7 +67,6 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, RedirectResponse, Response
 from prometheus_client import CONTENT_TYPE_LATEST, generate_latest
-from redis import Redis
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from common.secret_box import SecretBoxError
@@ -117,10 +122,7 @@ async def lifespan(application: FastAPI) -> AsyncIterator[None]:
         refresher.stop()
         close_ch_client(application)
         close_query_cache(application)
-        redis_client: Redis | None = getattr(application.state, "redis_client", None)
-        if redis_client is not None:
-            redis_client.close()
-            application.state.redis_client = None
+        close_redis_client(application)
 
 
 app = FastAPI(
@@ -214,17 +216,8 @@ def _check_clickhouse(cfg: Settings) -> None:
     open_ch_client(app, cfg).query("SELECT 1")
 
 
-_REDIS_LOCK = threading.Lock()
-
-
 def _check_redis(cfg: Settings) -> None:
-    with _REDIS_LOCK:
-        redis_client: Redis | None = getattr(app.state, "redis_client", None)
-        if redis_client is None:
-            redis_client = Redis.from_url(
-                cfg.authenticated_redis_url, socket_timeout=2, socket_connect_timeout=2
-            )
-            app.state.redis_client = redis_client
+    redis_client = open_redis_client(app, cfg)
     redis_client.ping()
 
 

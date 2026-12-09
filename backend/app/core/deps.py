@@ -19,6 +19,7 @@ from app.models.admin import AdminRequestContext
 from app.services.query_cache import QueryCache
 from fastapi import Depends, FastAPI, Request
 from prometheus_client import Counter, Histogram
+from redis import Redis
 
 LOGGER = structlog.get_logger(__name__)
 
@@ -36,6 +37,7 @@ CLICKHOUSE_QUERY_ERRORS = Counter(
 
 _CLIENT_LOCK = threading.Lock()
 _QUERY_CACHE_LOCK = threading.Lock()
+_REDIS_LOCK = threading.Lock()
 
 
 def get_app_settings() -> Settings:
@@ -138,6 +140,30 @@ def get_query_cache(
     settings: Settings = Depends(get_app_settings),
 ) -> QueryCache | None:
     return open_query_cache(request.app, settings)
+
+
+def open_redis_client(app: FastAPI, settings: Settings) -> Redis:
+    with _REDIS_LOCK:
+        client: Redis | None = getattr(app.state, "redis_client", None)
+        if client is None:
+            client = Redis.from_url(
+                settings.authenticated_redis_url,
+                socket_timeout=2,
+                socket_connect_timeout=2,
+            )
+            app.state.redis_client = client
+        return client
+
+
+def close_redis_client(app: FastAPI) -> None:
+    with _REDIS_LOCK:
+        client: Redis | None = getattr(app.state, "redis_client", None)
+        app.state.redis_client = None
+    if client is not None:
+        try:
+            client.close()
+        except Exception as exc:
+            LOGGER.warning("redis_client_close_failed", error=str(exc))
 
 
 def get_admin_request_context(request: Request) -> AdminRequestContext:

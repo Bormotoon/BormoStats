@@ -119,6 +119,7 @@ class Settings(BaseSettings):
     ym_stock_mode: str = Field(
         default="grouped", alias="YM_STOCK_MODE", pattern="^(grouped|partner)$"
     )
+    ym_allow_business_wide_ads: bool = Field(default=False, alias="YM_ALLOW_BUSINESS_WIDE_ADS")
 
     rate_limit_per_minute: str = Field(default="100/minute", alias="RATE_LIMIT_PER_MINUTE")
     admin_rate_limit_per_minute: str = Field(

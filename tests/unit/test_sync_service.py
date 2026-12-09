@@ -95,3 +95,52 @@ def test_sync_status_honest_for_wb_and_ozon_too() -> None:
     res_ozon = SyncService(ch_ozon, Settings(), "default").status("ozon")
     assert res_ozon["overall_status"] == "partial"
     assert "Отчёты о выкупах в СНГ" in res_ozon["incomplete_datasets"]
+
+
+def test_sync_status_filters_foreign_account_runs_and_scopes_queries() -> None:
+    import json
+
+    d = "2026-12-08"
+    tasks = [
+        (
+            "tasks.ym_collect.ym_orders_backfill_days",
+            "r-foreign",
+            "failed",
+            d,
+            d,
+            0,
+            "foreign err",
+            json.dumps({"account_id": "foreign-acc"}),
+        ),
+        (
+            "tasks.ym_collect.ym_orders_backfill_days",
+            "r-own",
+            "success",
+            d,
+            d,
+            42,
+            "",
+            json.dumps({"account_id": "own-acc"}),
+        ),
+    ]
+
+    class _TenantCh(_FakeCh):
+        def __init__(self) -> None:
+            super().__init__(task_rows=tasks, has_sales=True, has_fin=True)
+            self.queries: list[tuple[str, dict[str, Any] | None]] = []
+
+        def query(self, sql: str, parameters: dict[str, Any] | None = None) -> _FakeResult:
+            self.queries.append((sql, parameters))
+            if "SELECT account_id FROM dim_account" in sql:
+                return _FakeResult([("own-acc",)])
+            return super().query(sql, parameters)
+
+    ch = _TenantCh()
+    res = SyncService(ch, Settings(), "org-1").status("ym")
+    orders_ds = next(ds for ds in res["datasets"] if ds["dataset"] == "orders")
+    assert orders_ds["run_id"] == "r-own"
+    assert orders_ds["status"] == "completed"
+    sales_q = next(sql for sql, _ in ch.queries if "FROM stg_sales" in sql)
+    fin_q = next(sql for sql, _ in ch.queries if "FROM mrt_finance_daily" in sql)
+    assert "organization_id = {oid:String}" in sales_q
+    assert "organization_id = {oid:String}" in fin_q

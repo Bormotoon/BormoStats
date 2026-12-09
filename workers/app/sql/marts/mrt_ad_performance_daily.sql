@@ -40,5 +40,5 @@ SELECT
         0
     ) AS conversion_pct
 FROM stg_ads_daily FINAL
-WHERE day >= today() - %(days)s
+WHERE day >= toDate(now(), 'Europe/Moscow') - %(days)s
 GROUP BY day, marketplace, account_id, campaign_id

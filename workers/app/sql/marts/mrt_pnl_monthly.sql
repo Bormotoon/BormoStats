@@ -47,8 +47,11 @@ WITH
       s.marketplace AS marketplace,
       s.account_id AS account_id,
       sum(s.qty * if(ifNull(oc.cost_price_rub, 0) > 0, oc.cost_price_rub,
-        ifNull(c.cost_price_rub, 0))) AS cogs
+        if(da.organization_id = 'default', ifNull(c.cost_price_rub, 0), 0))) AS cogs
     FROM stg_sales AS s FINAL
+    LEFT JOIN dim_account AS da FINAL
+      ON s.marketplace = da.marketplace
+      AND s.account_id = da.account_id
     LEFT JOIN dim_product_cost AS c FINAL
       ON s.marketplace = c.marketplace
       AND s.product_id = toString(c.product_id)
