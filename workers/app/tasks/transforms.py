@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
+from app.celery_app import celery_app
 from app.sql.loader import load_sql
 from app.utils.celery_helpers import shared_task
 from app.utils.locking import LockNotAcquiredError
@@ -148,6 +149,12 @@ def transform_all_recent() -> dict[str, int | str]:
 
 
 @shared_task(name="tasks.transforms.transform_backfill_days")
-def transform_backfill_days(days: int = 14) -> dict[str, int | str]:
+def transform_backfill_days(days: int = 14, chain_marts: bool = False) -> dict[str, int | str]:
     safe_days = max(1, min(days, 730))
-    return _run_transform(days=safe_days, task_name="tasks.transforms.transform_backfill_days")
+    result = _run_transform(days=safe_days, task_name="tasks.transforms.transform_backfill_days")
+    if chain_marts and result.get("status") == "success":
+        celery_app.send_task(
+            "tasks.marts.build_marts_backfill_days",
+            kwargs={"days": safe_days},
+        )
+    return result

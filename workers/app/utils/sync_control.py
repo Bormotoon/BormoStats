@@ -5,6 +5,7 @@ from __future__ import annotations
 import contextlib
 from datetime import UTC, date, datetime, timedelta
 from typing import Any
+from zoneinfo import ZoneInfo
 
 import httpx
 from app.celery_app import celery_app
@@ -238,9 +239,18 @@ def handle_collector_rate_limit(
     }
 
 
-def trigger_post_backfill_rebuild(days: int, redis_client: Any = None) -> None:
-    """Enqueue transform and mart rebuilds after a backfill finishes, deduplicated for 30s."""
-    safe_days = max(1, int(days))
+def trigger_post_backfill_rebuild(
+    days: int,
+    redis_client: Any = None,
+    *,
+    start_day: date | None = None,
+) -> None:
+    """Enqueue transform (with chained mart rebuild) after a backfill, deduplicated for 30s."""
+    resolved_days = int(days)
+    if start_day is not None:
+        moscow_today = datetime.now(ZoneInfo("Europe/Moscow")).date()
+        resolved_days = max(resolved_days, (moscow_today - start_day).days + 1)
+    safe_days = max(1, min(resolved_days, 730))
     if redis_client is not None:
         acquired = True
         with contextlib.suppress(Exception):
@@ -252,10 +262,5 @@ def trigger_post_backfill_rebuild(days: int, redis_client: Any = None) -> None:
     with contextlib.suppress(Exception):
         celery_app.send_task(
             "tasks.transforms.transform_backfill_days",
-            kwargs={"days": safe_days},
-        )
-        celery_app.send_task(
-            "tasks.marts.build_marts_backfill_days",
-            kwargs={"days": safe_days},
-            countdown=5,
+            kwargs={"days": safe_days, "chain_marts": True},
         )

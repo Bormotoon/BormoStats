@@ -223,6 +223,11 @@ def _run_wb_daily_backfill(
                 total_rows,
                 f"{source} backfill {start_day.isoformat()}..{end_day.isoformat()}",
             )
+            trigger_post_backfill_rebuild(
+                max(1, (end_day - start_day).days + 1),
+                redis_client,
+                start_day=start_day,
+            )
             return {
                 "status": "success",
                 "rows": total_rows,
@@ -556,7 +561,7 @@ def wb_funnel_backfill_days(
                 total_rows,
                 f"wb funnel backfill {safe_days} days",
             )
-            trigger_post_backfill_rebuild(safe_days, redis_client)
+            trigger_post_backfill_rebuild(safe_days, redis_client, start_day=start_day)
             return {"status": "success", "rows": total_rows, "days": safe_days}
     except LockNotAcquiredError:
         return {"status": "skipped", "reason": "lock_not_acquired"}
@@ -743,7 +748,7 @@ def wb_finance_report_backfill_days(
     )
     result["days"] = safe_days
     if result.get("status") in {"success", "partial"}:
-        trigger_post_backfill_rebuild(safe_days, get_redis_client())
+        trigger_post_backfill_rebuild(safe_days, get_redis_client(), start_day=start_day)
     return result
 
 
@@ -904,7 +909,7 @@ def wb_ads_daily(
                 ch_client, task_name, run_id, started_at, "success", inserted, "wb ads daily"
             )
             if is_backfill:
-                trigger_post_backfill_rebuild(safe_days, redis_client)
+                trigger_post_backfill_rebuild(safe_days, redis_client, start_day=from_day)
             return {"status": "success", "rows": inserted, "days": safe_days}
     except LockNotAcquiredError:
         return {"status": "skipped", "reason": "lock_not_acquired"}

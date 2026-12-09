@@ -147,7 +147,7 @@ def collect_backfill(
             total_rows,
             f"{source} backfill ({safe_days} days)",
         )
-        trigger_post_backfill_rebuild(safe_days, redis_client)
+        trigger_post_backfill_rebuild(safe_days, redis_client, start_day=start_day)
         return {"status": "success", "rows": total_rows, "days": safe_days}
     except LockNotAcquiredError:
         return {"status": "skipped", "reason": "lock_not_acquired"}

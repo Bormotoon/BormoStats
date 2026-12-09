@@ -8,6 +8,7 @@ import os
 from contextvars import ContextVar
 from datetime import UTC, date, datetime, timedelta
 from typing import Any
+from zoneinfo import ZoneInfo
 
 from app.celery_app import celery_app
 from app.utils import marketplace_credentials as credentials
@@ -738,6 +739,16 @@ def _orders(
         client.close()
 
 
+def _resolve_backfill_start_day(days: int, date_from: str | None, date_to: str | None) -> date:
+    parsed_from = _parse_optional_date(date_from)
+    if parsed_from is not None:
+        parsed_to = _parse_optional_date(date_to)
+        return min(parsed_from, parsed_to) if parsed_to is not None else parsed_from
+    return datetime.now(ZoneInfo("Europe/Moscow")).date() - timedelta(
+        days=max(1, min(days, 365)) - 1
+    )
+
+
 @shared_task(name="tasks.ym_collect.ym_orders_recent")
 @credentials.marketplace_task("ym")
 def ym_orders_recent() -> dict[str, Any]:
@@ -753,7 +764,11 @@ def ym_orders_backfill_days(
     if orders.get("status") != "success":
         return orders
     stats = _order_stats(days, recent=False, date_from=date_from, date_to=date_to)
-    trigger_post_backfill_rebuild(days, get_redis_client())
+    trigger_post_backfill_rebuild(
+        days,
+        get_redis_client(),
+        start_day=_resolve_backfill_start_day(days, date_from, date_to),
+    )
     return {**orders, "stats_rows": stats.get("rows", 0), "stats_status": stats.get("status")}
 
 
@@ -825,7 +840,11 @@ def ym_order_stats_backfill_days(
 ) -> dict[str, Any]:
     res = _order_stats(days, recent=False, date_from=date_from, date_to=date_to)
     if res.get("status") in {"success", "partial"}:
-        trigger_post_backfill_rebuild(days, get_redis_client())
+        trigger_post_backfill_rebuild(
+            days,
+            get_redis_client(),
+            start_day=_resolve_backfill_start_day(days, date_from, date_to),
+        )
     return res
 
 
@@ -1156,7 +1175,11 @@ def ym_funnel_backfill_days(
         date_to=date_to,
     )
     if res.get("status") in {"success", "partial"}:
-        trigger_post_backfill_rebuild(days, get_redis_client())
+        trigger_post_backfill_rebuild(
+            days,
+            get_redis_client(),
+            start_day=_resolve_backfill_start_day(days, date_from, date_to),
+        )
     return res
 
 
@@ -1184,7 +1207,11 @@ def ym_ads_backfill_days(
         date_to=date_to,
     )
     if res.get("status") in {"success", "partial"}:
-        trigger_post_backfill_rebuild(days, get_redis_client())
+        trigger_post_backfill_rebuild(
+            days,
+            get_redis_client(),
+            start_day=_resolve_backfill_start_day(days, date_from, date_to),
+        )
     return res
 
 
@@ -1255,7 +1282,11 @@ def ym_finance_backfill_days(
         date_to=date_to,
     )
     if res.get("status") in {"success", "partial"}:
-        trigger_post_backfill_rebuild(days, get_redis_client())
+        trigger_post_backfill_rebuild(
+            days,
+            get_redis_client(),
+            start_day=_resolve_backfill_start_day(days, date_from, date_to),
+        )
     return res
 
 

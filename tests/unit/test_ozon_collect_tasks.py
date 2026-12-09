@@ -145,3 +145,160 @@ def test_ozon_tasks_return_skipped_when_lock_not_acquired(
         "status": "skipped",
         "reason": "lock_not_acquired",
     }
+
+
+def test_ozon_cis_buyouts_daily_chunks_90_days(monkeypatch) -> None:
+    from app.tasks import ozon_collect
+
+    calls: list[tuple[date, date]] = []
+
+    class FakeOzon:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return False
+
+        def finance_buyouts(self, from_day: date, to_day: date):
+            calls.append((from_day, to_day))
+            assert (to_day - from_day).days < 31
+            return {"products": []}
+
+    @contextmanager
+    def _ok_lock(**_kwargs: object):
+        yield MagicMock()
+
+    rebuild_calls: list[tuple[int, date | None]] = []
+    from types import SimpleNamespace
+
+    from app.utils import marketplace_credentials
+
+    monkeypatch.setattr(
+        marketplace_credentials,
+        "snapshot",
+        lambda: {"ozon": SimpleNamespace(available=True, source="env", account_id="acc1")},
+    )
+    monkeypatch.setattr(marketplace_credentials, "permits", lambda *_a: True)
+    monkeypatch.setattr(ozon_collect, "_ozon_client", lambda: FakeOzon())
+    monkeypatch.setattr(ozon_collect, "get_ch_client", lambda: MagicMock())
+    monkeypatch.setattr(ozon_collect, "get_redis_client", lambda: MagicMock())
+    monkeypatch.setattr(ozon_collect, "lock_scope", _ok_lock)
+    monkeypatch.setattr(ozon_collect, "insert_rows", lambda *_a, **_kw: 0)
+    monkeypatch.setattr(ozon_collect, "log_task_run", lambda *_a, **_kw: None)
+    monkeypatch.setattr(
+        ozon_collect, "ensure_marketplace_account_registered", lambda *_a, **_kw: None
+    )
+    monkeypatch.setattr(
+        ozon_collect,
+        "trigger_post_backfill_rebuild",
+        lambda days, _redis=None, *, start_day=None: rebuild_calls.append((days, start_day)),
+    )
+
+    res = ozon_collect.ozon_cis_buyouts_daily(days=90, account_id="acc1")
+    assert res["status"] == "success"
+    assert len(calls) >= 3
+    assert all((end - start).days <= 29 for start, end in calls)
+    assert rebuild_calls and rebuild_calls[0][1] == calls[0][0]
+
+
+def test_wb_ads_daily_chunks_90_days(monkeypatch) -> None:
+    from datetime import date
+
+    from app.tasks import wb_collect
+
+    from collectors.wb.client import WbApiClient
+
+    post_intervals: list[tuple[date, date]] = []
+    client = WbApiClient("s", "a", "f", "p")
+    monkeypatch.setattr(
+        client.advert,
+        "post",
+        lambda _path, headers=None, json=None: (
+            post_intervals.append(
+                (
+                    date.fromisoformat(json[0]["interval"]["begin"]),
+                    date.fromisoformat(json[0]["interval"]["end"]),
+                )
+            )
+            or []
+        ),
+    )
+
+    class FakeWb:
+        def promotion_campaigns(self):
+            return [{"advertId": 101, "name": "C1", "status": 9}]
+
+        def promotion_fullstats(self, cids, d1, d2):
+            return client.promotion_fullstats(cids, d1, d2)
+
+        def close(self):
+            return None
+
+    @contextmanager
+    def _ok_lock(**_kwargs: object):
+        yield MagicMock()
+
+    rebuild_calls: list[tuple[int, date | None]] = []
+    from types import SimpleNamespace
+
+    from app.utils import marketplace_credentials
+
+    monkeypatch.setattr(
+        marketplace_credentials,
+        "snapshot",
+        lambda: {"wb": SimpleNamespace(available=True, source="env", account_id="wb1")},
+    )
+    monkeypatch.setattr(marketplace_credentials, "permits", lambda *_a: True)
+    monkeypatch.setattr(wb_collect, "_wb_client", lambda _scope=None: FakeWb())
+    monkeypatch.setattr(wb_collect, "get_ch_client", lambda: MagicMock())
+    monkeypatch.setattr(wb_collect, "get_redis_client", lambda: MagicMock())
+    monkeypatch.setattr(wb_collect, "lock_scope", _ok_lock)
+    monkeypatch.setattr(wb_collect, "insert_rows", lambda *_a, **_kw: 0)
+    monkeypatch.setattr(wb_collect, "log_task_run", lambda *_a, **_kw: None)
+    monkeypatch.setattr(
+        wb_collect, "ensure_marketplace_account_registered", lambda *_a, **_kw: None
+    )
+    monkeypatch.setattr(
+        wb_collect,
+        "trigger_post_backfill_rebuild",
+        lambda days, _redis=None, *, start_day=None: rebuild_calls.append((days, start_day)),
+    )
+
+    res = wb_collect.wb_ads_daily(days=90, account_id="wb1")
+    assert res["status"] == "success"
+    assert len(post_intervals) >= 3
+    assert all((end - start).days <= 30 for start, end in post_intervals)
+    assert rebuild_calls and rebuild_calls[0][1] is not None
+
+
+def test_trigger_post_backfill_rebuild_chains_marts(monkeypatch) -> None:
+    from datetime import datetime, timedelta
+    from zoneinfo import ZoneInfo
+
+    from app.tasks import transforms
+    from app.utils import sync_control
+
+    sent: list[tuple[str, dict]] = []
+    monkeypatch.setattr(
+        sync_control.celery_app,
+        "send_task",
+        lambda name, kwargs=None, **_kw: sent.append((name, kwargs or {})),
+    )
+    monkeypatch.setattr(
+        transforms.celery_app,
+        "send_task",
+        lambda name, kwargs=None, **_kw: sent.append((name, kwargs or {})),
+    )
+
+    old_start = datetime.now(ZoneInfo("Europe/Moscow")).date() - timedelta(days=45)
+    sync_control.trigger_post_backfill_rebuild(10, redis_client=None, start_day=old_start)
+    assert sent == [("tasks.transforms.transform_backfill_days", {"days": 46, "chain_marts": True})]
+
+    sent.clear()
+    monkeypatch.setattr(
+        transforms,
+        "_run_transform",
+        lambda days, task_name: {"status": "success", "days": days, "run_id": "r1"},
+    )
+    transforms.transform_backfill_days(days=46, chain_marts=True)
+    assert sent == [("tasks.marts.build_marts_backfill_days", {"days": 46})]

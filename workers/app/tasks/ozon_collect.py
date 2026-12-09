@@ -12,6 +12,7 @@ from zoneinfo import ZoneInfo
 import httpx
 from app.utils import marketplace_credentials as credentials
 from app.utils.celery_helpers import shared_task
+from app.utils.chunking import date_chunks
 from app.utils.collection import collect_snapshot, insert_rows
 from app.utils.locking import LockNotAcquiredError, lock_scope
 from app.utils.metrics import observe_empty_payload
@@ -348,7 +349,7 @@ def ozon_postings_backfill_days(
         )
         result["days"] = safe_days
         if result.get("status") in {"success", "partial"}:
-            trigger_post_backfill_rebuild(safe_days, get_redis_client())
+            trigger_post_backfill_rebuild(safe_days, get_redis_client(), start_day=from_ts.date())
         return result
     except LockNotAcquiredError:
         return {"status": "skipped", "reason": "lock_not_acquired"}
@@ -589,13 +590,12 @@ def ozon_finance_balance_backfill_days(
     days: int = 30, account_id: str = OZON_ACCOUNT_ID
 ) -> dict[str, Any]:
     safe_days = max(1, min(days, 730))
+    from_day = _ozon_today() - timedelta(days=safe_days)
     try:
-        result = _collect_finance_balance(
-            account_id=account_id, from_day=_ozon_today() - timedelta(days=safe_days)
-        )
+        result = _collect_finance_balance(account_id=account_id, from_day=from_day)
         result["days"] = safe_days
         if result.get("status") in {"success", "partial"}:
-            trigger_post_backfill_rebuild(safe_days, get_redis_client())
+            trigger_post_backfill_rebuild(safe_days, get_redis_client(), start_day=from_day)
         return result
     except LockNotAcquiredError:
         return {"status": "skipped", "reason": "lock_not_acquired"}
@@ -652,7 +652,7 @@ def ozon_finance_backfill_days(
         )
         result["days"] = safe_days
         if result.get("status") in {"success", "partial"}:
-            trigger_post_backfill_rebuild(safe_days, get_redis_client())
+            trigger_post_backfill_rebuild(safe_days, get_redis_client(), start_day=start_day)
         return result
     except LockNotAcquiredError:
         return {"status": "skipped", "reason": "lock_not_acquired"}
@@ -754,6 +754,7 @@ def ozon_ads_daily(
         to_day = _ozon_today() - timedelta(days=1)
         from_day = to_day - timedelta(days=lookback_days - 1)
 
+    is_backfill = days is not None or date_from is not None
     redis_client = get_redis_client()
     try:
         with lock_scope(
@@ -762,14 +763,19 @@ def ozon_ads_daily(
             account_id=account_id,
             ttl_seconds=900,
             auto_renew=True,
-        ):
+        ) as lock:
             ch_client = get_ch_client()
             try:
-                records = performance.daily_stats(from_day, to_day)
-                if not records:
-                    observe_empty_payload("ozon_ads")
-                rows = parse_ads_daily(records, run_id=run_id, account_id=account_id)
-                inserted = insert_rows(ch_client, "raw_ozon_ads_daily", RAW_OZON_ADS_COLUMNS, rows)
+                inserted = 0
+                for chunk_from, chunk_to in date_chunks(from_day, to_day, chunk_days=30):
+                    lock.ensure_held()
+                    records = performance.daily_stats(chunk_from, chunk_to)
+                    if not records:
+                        observe_empty_payload("ozon_ads")
+                    rows = parse_ads_daily(records, run_id=run_id, account_id=account_id)
+                    inserted += insert_rows(
+                        ch_client, "raw_ozon_ads_daily", RAW_OZON_ADS_COLUMNS, rows
+                    )
                 log_task_run(
                     ch_client,
                     task_name,
@@ -779,6 +785,12 @@ def ozon_ads_daily(
                     inserted,
                     "ozon ads daily",
                 )
+                if is_backfill:
+                    trigger_post_backfill_rebuild(
+                        max(1, (to_day - from_day).days + 1),
+                        redis_client,
+                        start_day=from_day,
+                    )
                 return {
                     "status": "success",
                     "rows": inserted,
@@ -1061,59 +1073,70 @@ def ozon_cis_buyouts_daily(
     else:
         to_day = _ozon_today() - timedelta(days=1)
         from_day = to_day - timedelta(days=max(1, days or 14))
+    is_backfill = days is not None or date_from is not None
+    redis_client = get_redis_client()
     try:
+        inserted = 0
         with (
             lock_scope(
-                redis_client=get_redis_client(),
+                redis_client=redis_client,
                 source="ozon_cis_buyouts_daily",
                 account_id=account_id,
                 ttl_seconds=600,
                 auto_renew=True,
-            ),
+            ) as lock,
             ozon,
         ):
-            payload = ozon.finance_buyouts(from_day, to_day)
-        items = payload.get("products") or [] if isinstance(payload, dict) else []
-        rows = []
-        for item in items:
-            if not isinstance(item, dict):
-                continue
-            posting_number = str(item.get("posting_number") or "")
-            sku = int(item.get("sku") or 0)
-            day_str = str(item.get("day") or item.get("date") or to_day.isoformat())[:10]
-            d = date.fromisoformat(day_str)
-            offer_id = str(item.get("offer_id") or "")
-            name = str(item.get("name") or item.get("title") or "")
-            quantity = int(item.get("quantity") or 1)
-            seller_price = float(
-                item.get("seller_price_per_instance") or item.get("seller_price") or 0.0
-            )
-            amount = float(item.get("amount") or 0.0)
-            commission = float(item.get("commission") or 0.0)
-            payout = float(item.get("payout") or (amount - commission))
-            rows.append(
-                {
-                    "run_id": run_id,
-                    "account_id": account_id,
-                    "day": d,
-                    "posting_number": posting_number,
-                    "sku": sku,
-                    "offer_id": offer_id,
-                    "product_name": name,
-                    "quantity": quantity,
-                    "seller_price": seller_price,
-                    "amount": amount,
-                    "commission": commission,
-                    "payout": payout,
-                    "payload": json.dumps(item, ensure_ascii=False),
-                }
-            )
-        inserted = insert_rows(
-            ch_client, "raw_ozon_cis_buyouts", RAW_OZON_CIS_BUYOUTS_COLUMNS, rows
-        )
+            for chunk_from, chunk_to in date_chunks(from_day, to_day, chunk_days=30):
+                lock.ensure_held()
+                payload = ozon.finance_buyouts(chunk_from, chunk_to)
+                items = payload.get("products") or [] if isinstance(payload, dict) else []
+                rows = []
+                for item in items:
+                    if not isinstance(item, dict):
+                        continue
+                    posting_number = str(item.get("posting_number") or "")
+                    sku = int(item.get("sku") or 0)
+                    day_str = str(item.get("day") or item.get("date") or chunk_to.isoformat())[:10]
+                    d = date.fromisoformat(day_str)
+                    offer_id = str(item.get("offer_id") or "")
+                    name = str(item.get("name") or item.get("title") or "")
+                    quantity = int(item.get("quantity") or 1)
+                    seller_price = float(
+                        item.get("seller_price_per_instance") or item.get("seller_price") or 0.0
+                    )
+                    amount = float(item.get("amount") or 0.0)
+                    commission = float(item.get("commission") or 0.0)
+                    payout = float(item.get("payout") or (amount - commission))
+                    rows.append(
+                        {
+                            "run_id": run_id,
+                            "account_id": account_id,
+                            "day": d,
+                            "posting_number": posting_number,
+                            "sku": sku,
+                            "offer_id": offer_id,
+                            "product_name": name,
+                            "quantity": quantity,
+                            "seller_price": seller_price,
+                            "amount": amount,
+                            "commission": commission,
+                            "payout": payout,
+                            "payload": json.dumps(item, ensure_ascii=False),
+                        }
+                    )
+                inserted += insert_rows(
+                    ch_client, "raw_ozon_cis_buyouts", RAW_OZON_CIS_BUYOUTS_COLUMNS, rows
+                )
         log_task_run(
             ch_client, task_name, run_id, started_at, "success", inserted, "ozon cis buyouts"
         )
+        if is_backfill:
+            trigger_post_backfill_rebuild(
+                max(1, (to_day - from_day).days + 1),
+                redis_client,
+                start_day=from_day,
+            )
         return {"status": "success", "rows": inserted}
     except LockNotAcquiredError:
         return {"status": "skipped", "reason": "lock_not_acquired"}

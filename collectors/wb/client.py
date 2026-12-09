@@ -92,21 +92,25 @@ class WbApiClient:
     def promotion_fullstats(
         self, campaign_ids: list[int], date_from: date, date_to: date
     ) -> list[dict[str, Any]]:
-        """Daily statistics for WB promotion campaigns over [date_from, date_to]."""
-        if not campaign_ids:
+        """Daily statistics for WB promotion campaigns over [date_from, date_to] (chunked <=31d)."""
+        if not campaign_ids or date_from > date_to:
             return []
         stats: list[dict[str, Any]] = []
-        interval = {"begin": date_from.isoformat(), "end": date_to.isoformat()}
-        for idx in range(0, len(campaign_ids), 100):
-            chunk = campaign_ids[idx : idx + 100]
-            body = [{"id": cid, "interval": interval} for cid in chunk]
-            payload = self.advert.post(
-                endpoints.ADVERT_FULLSTATS_PATH,
-                headers=self._advert_headers(),
-                json=body,
-            )
-            if isinstance(payload, list):
-                stats.extend(item for item in payload if isinstance(item, dict))
+        cur_from = date_from
+        while cur_from <= date_to:
+            cur_to = min(cur_from + timedelta(days=30), date_to)
+            interval = {"begin": cur_from.isoformat(), "end": cur_to.isoformat()}
+            for idx in range(0, len(campaign_ids), 100):
+                chunk = campaign_ids[idx : idx + 100]
+                body = [{"id": cid, "interval": interval} for cid in chunk]
+                payload = self.advert.post(
+                    endpoints.ADVERT_FULLSTATS_PATH,
+                    headers=self._advert_headers(),
+                    json=body,
+                )
+                if isinstance(payload, list):
+                    stats.extend(item for item in payload if isinstance(item, dict))
+            cur_from = cur_to + timedelta(days=1)
         return stats
 
     # -- Finance --

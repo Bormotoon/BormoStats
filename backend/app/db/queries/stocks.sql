@@ -65,6 +65,19 @@ sales_14d AS (
       SELECT marketplace, account_id FROM dim_account FINAL WHERE organization_id = %(organization_id)s
     )
   GROUP BY marketplace, account_id, product_id
+),
+product_totals AS (
+  SELECT
+    s.marketplace,
+    s.account_id,
+    s.product_id,
+    sum(s.stock_end) AS total_product_stock
+  FROM scoped AS s
+  INNER JOIN latest AS l
+    ON s.marketplace = l.marketplace
+    AND s.account_id = l.account_id
+    AND s.day = l.current_day
+  GROUP BY s.marketplace, s.account_id, s.product_id
 )
 SELECT
   s.day AS day,
@@ -86,13 +99,27 @@ SELECT
   round(coalesce(any(s14.avg_daily_sales_14d), 0), 2) AS avg_daily_sales_14d,
   if(
     coalesce(any(s14.avg_daily_sales_14d), 0) > 0,
-    round(sum(s.stock_end) / any(s14.avg_daily_sales_14d), 1),
+    round(coalesce(any(pt.total_product_stock), sum(s.stock_end)) / any(s14.avg_daily_sales_14d), 1),
     CAST(NULL, 'Nullable(Float64)')
   ) AS days_until_stockout,
   if(
     coalesce(any(s14.avg_daily_sales_14d), 0) > 0
-      AND sum(s.stock_end) < any(s14.avg_daily_sales_14d) * 21,
-    toUInt32(greatest(ceil(any(s14.avg_daily_sales_14d) * 30 - sum(s.stock_end)), 0)),
+      AND coalesce(any(pt.total_product_stock), sum(s.stock_end)) < any(s14.avg_daily_sales_14d) * 21,
+    toUInt32(
+      greatest(
+        ceil(
+          greatest(
+            any(s14.avg_daily_sales_14d) * 30 - coalesce(any(pt.total_product_stock), sum(s.stock_end)),
+            0
+          ) * if(
+            coalesce(any(pt.total_product_stock), 0) > 0,
+            sum(s.stock_end) / any(pt.total_product_stock),
+            1.0
+          )
+        ),
+        0
+      )
+    ),
     toUInt32(0)
   ) AS reorder_qty,
   if(%(include_costs)s = 1 AND any(c.cost_price_rub) > 0, any(c.cost_price_rub),
@@ -122,6 +149,10 @@ LEFT JOIN sales_14d AS s14
   ON s.marketplace = s14.marketplace
   AND s.account_id = s14.account_id
   AND s.product_id = s14.product_id
+LEFT JOIN product_totals AS pt
+  ON s.marketplace = pt.marketplace
+  AND s.account_id = pt.account_id
+  AND s.product_id = pt.product_id
 GROUP BY s.day, s.marketplace, s.account_id, s.product_id, s.warehouse_id
 ORDER BY stock_end ASC, s.marketplace, s.product_id
 LIMIT %(limit)s
