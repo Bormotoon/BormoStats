@@ -14,12 +14,16 @@ EXPORT_RETENTION_DAYS = 7
 DATASETS: dict[str, str] = {
     # dataset -> SQL file under backend/app/db/queries (client-side %(name)s params)
     "sales_daily": "sales.sql",
+    "sales_monthly": "sales_monthly.sql",
+    "finance_daily": "finance_daily.sql",
     "stocks_current": "stocks.sql",
     "funnel_daily": "funnel.sql",
     "ads_daily": "ads.sql",
     "kpis": "kpis.sql",
 }
-DATE_RANGE_DATASETS = frozenset({"sales_daily", "funnel_daily", "ads_daily"})
+DATE_RANGE_DATASETS = frozenset(
+    {"sales_daily", "sales_monthly", "finance_daily", "funnel_daily", "ads_daily"}
+)
 JOB_COLUMNS: tuple[tuple[str, str], ...] = (
     ("export_id", "String"),
     ("organization_id", "String"),

@@ -89,6 +89,20 @@ TRUNCATE_TABLES = (
     "dim_review_settings",
     "dim_review_template",
     "sys_review_sync",
+    "raw_wb_ads_daily",
+    "raw_wb_sales_report",
+    "raw_ozon_finance_balance",
+    "raw_marketplace_balance",
+    "mrt_finance_daily",
+    "mrt_pnl_monthly",
+    "mrt_profit_daily",
+    "mrt_supply_planning_daily",
+    "mrt_ad_performance_daily",
+    "mrt_abc_xyz_analysis",
+    "sys_sync_settings",
+    "dim_ad_campaign",
+    "dim_ad_rule",
+    "dim_additional_expense",
 )
 
 

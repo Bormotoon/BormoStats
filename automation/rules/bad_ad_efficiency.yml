@@ -7,8 +7,8 @@ query: |
     sum(cost) AS cost_14d,
     sum(revenue) AS revenue_14d,
     sum(orders) AS orders_14d
-  FROM mrt_ads_daily
-  WHERE day >= today() - 14
+  FROM mrt_ads_daily FINAL
+  WHERE day >= toDate(now(), 'Europe/Moscow') - 14
   GROUP BY marketplace, account_id, campaign_id
 condition: row.get("cost_14d", 0) > 0 and row.get("orders_14d", 0) == 0
 params: {}

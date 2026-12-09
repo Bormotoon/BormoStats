@@ -1,6 +1,6 @@
 INSERT INTO mrt_competitor_category_daily
 SELECT
-    toDate(now()) AS day,
+    toDate(now(), 'Europe/Moscow') AS day,
     p.marketplace,
     p.category_id,
     anyLast(p.category_name) AS category_name,
@@ -20,7 +20,7 @@ INNER JOIN (
         argMax(price_rub, snapshot_ts) AS price_rub,
         argMax(in_stock, snapshot_ts) AS in_stock
     FROM raw_competitor_prices
-    WHERE snapshot_ts >= yesterday()
+    WHERE snapshot_ts >= toDate(now(), 'Europe/Moscow') - 1
     GROUP BY marketplace, product_id
 ) AS pr
     ON p.marketplace = pr.marketplace

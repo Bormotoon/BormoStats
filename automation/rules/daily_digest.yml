@@ -4,8 +4,8 @@ query: |
     trigger_type,
     countIf(status = 'open') AS open_count,
     countIf(status = 'open' AND priority = 'high') AS high_count
-  FROM dim_actionable_task
-  WHERE created_at >= today()
+  FROM dim_actionable_task FINAL
+  WHERE created_at >= toDate(now(), 'Europe/Moscow')
   GROUP BY trigger_type
 condition: row.get("open_count", 0) > 0
 params: {}

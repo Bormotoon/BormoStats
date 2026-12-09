@@ -394,7 +394,8 @@ def collect_data_quality_metrics(
     rows: dict[str, int] = {}
     for table_name in FRESHNESS_TABLES:
         result = client.query(
-            f"SELECT max(updated_at), countIf(day = today() - 1) FROM {table_name}"
+            f"SELECT max(updated_at), countIf(day = toDate(now(), 'Europe/Moscow') - 1) "
+            f"FROM {table_name}"
         ).result_rows
         last_updated = _to_utc(result[0][0]) if result else None
         freshness[table_name] = (
@@ -406,7 +407,7 @@ def collect_data_quality_metrics(
     for table_name, column in NULL_RATE_COLUMNS:
         result = client.query(
             f"SELECT if(count() = 0, 0, countIf(isNull({column}) OR toString({column}) = '')"
-            f" / count()) FROM {table_name} WHERE day >= today() - 7"
+            f" / count()) FROM {table_name} WHERE day >= toDate(now(), 'Europe/Moscow') - 7"
         ).result_rows
         null_rate[(table_name, column)] = float(result[0][0]) if result else 0.0
 
@@ -422,11 +423,12 @@ def collect_data_quality_metrics(
     }
     ym_other_rows = client.query(
         "SELECT countIf(other != 0) FROM mrt_finance_daily FINAL "
-        "WHERE marketplace = 'ym' AND day >= today() - 7"
+        "WHERE marketplace = 'ym' AND day >= toDate(now(), 'Europe/Moscow') - 7"
     ).result_rows
     ym_incomplete_returns = client.query(
         "SELECT countIf(position(meta_json, 'return_without_observed_delivery') > 0) "
-        "FROM stg_sales FINAL WHERE marketplace = 'ym' AND day >= today() - 7"
+        "FROM stg_sales FINAL "
+        "WHERE marketplace = 'ym' AND day >= toDate(now(), 'Europe/Moscow') - 7"
     ).result_rows
     failed_actions = client.query(
         "SELECT countIf(status = 'failed') FROM sys_marketplace_actions "

@@ -28,6 +28,11 @@ _ADMIN_PREFIXES = (
     "/api/v1/marketplace-credentials",
     "/api/v1/bidder",
     "/api/v1/repricer",
+    "/api/v1/sync",
+    "/api/v1/pricing",
+    "/api/v1/costs",
+    "/api/v1/ai",
+    "/api/v1/reviews",
 )
 # password guessing: sign-in attempts get their own, much smaller bucket per client
 LOGIN_PATH = "/api/v1/auth/login"

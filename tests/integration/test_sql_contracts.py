@@ -113,6 +113,11 @@ def test_article_economics_and_daily_pnl_sql_contracts_all_marketplaces(
         assert not any("Не удалось загрузить" in w for w in pnl_warnings), pnl_warnings
         assert pnl.get("errors", []) == []
     finally:
+        client.command(
+            "ALTER TABLE dim_account DELETE "
+            "WHERE account_id IN ('wb-contract', 'ozon-contract', 'ym-contract')",
+            settings={"mutations_sync": 2},
+        )
         client.close()
 
 
@@ -147,4 +152,78 @@ def test_pnl_service_realization_tax_sql_contracts_all_marketplaces(
         mps = {r.marketplace for r in rows}
         assert {"wb", "ozon", "ym"}.issubset(mps)
     finally:
+        client.command(
+            "ALTER TABLE dim_account DELETE WHERE account_id IN ('wb-tax', 'ozon-tax', 'ym-tax')",
+            settings={"mutations_sync": 2},
+        )
+        client.command(
+            "ALTER TABLE mrt_pnl_monthly DELETE "
+            "WHERE account_id IN ('wb-tax', 'ozon-tax', 'ym-tax')",
+            settings={"mutations_sync": 2},
+        )
+        client.close()
+
+
+def test_stocks_sql_multi_warehouse_reorder_and_days_until_stockout(
+    integration_runtime: Any,
+) -> None:
+    from datetime import date, timedelta
+
+    from common.exports import QUERIES_DIR
+
+    client = integration_runtime.ch_client()
+    today = date.today()
+    try:
+        client.command(
+            "INSERT INTO dim_account (account_id, marketplace, title, organization_id) "
+            "VALUES ('wb-multiwh', 'wb', 'WB MultiWH', 'default')"
+        )
+        for wh_id in (1001, 1002, 1003):
+            client.command(
+                "INSERT INTO mrt_stock_daily "
+                "(day, marketplace, account_id, product_id, warehouse_id, stock_end) "
+                "VALUES ({d:Date}, 'wb', 'wb-multiwh', 'sku-multi-1', {wh:Int64}, 50)",
+                parameters={"d": today, "wh": wh_id},
+            )
+        # 5 units/day * 14 days = 70 units across the 14-day window before today
+        for offset in range(1, 15):
+            client.command(
+                "INSERT INTO mrt_sales_daily "
+                "(day, marketplace, account_id, product_id, qty, revenue) "
+                "VALUES ({d:Date}, 'wb', 'wb-multiwh', 'sku-multi-1', 5, 500.0)",
+                parameters={"d": today - timedelta(days=offset)},
+            )
+        sql = (QUERIES_DIR / "stocks.sql").read_text(encoding="utf-8")
+        res = client.query(
+            sql,
+            parameters={
+                "as_of": today.isoformat(),
+                "marketplace": "wb",
+                "account_id": "wb-multiwh",
+                "organization_id": "default",
+                "include_costs": 0,
+                "limit": 50,
+                "offset": 0,
+            },
+        )
+        cols = list(res.column_names)
+        rows = [dict(zip(cols, r, strict=False)) for r in res.result_rows]
+        assert len(rows) == 3
+        for row in rows:
+            assert row["avg_daily_sales_14d"] == 5.0
+            assert row["days_until_stockout"] == 30.0
+            assert row["reorder_qty"] == 0
+    finally:
+        client.command(
+            "ALTER TABLE dim_account DELETE WHERE account_id = 'wb-multiwh'",
+            settings={"mutations_sync": 2},
+        )
+        client.command(
+            "ALTER TABLE mrt_stock_daily DELETE WHERE account_id = 'wb-multiwh'",
+            settings={"mutations_sync": 2},
+        )
+        client.command(
+            "ALTER TABLE mrt_sales_daily DELETE WHERE account_id = 'wb-multiwh'",
+            settings={"mutations_sync": 2},
+        )
         client.close()

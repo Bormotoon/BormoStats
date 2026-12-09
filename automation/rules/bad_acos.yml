@@ -8,8 +8,8 @@ query: |
     acos,
     revenue,
     cost
-  FROM mrt_ads_daily
-  WHERE day = today() - 1
+  FROM mrt_ads_daily FINAL
+  WHERE day = toDate(now(), 'Europe/Moscow') - 1
 condition: row.get("revenue", 0) > 0 and row.get("acos", 0) > params.get("max_acos", 0.3)
 params:
   max_acos: 0.3

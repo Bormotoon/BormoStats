@@ -11,5 +11,5 @@ SELECT
   count() AS checks_count,
   now()
 FROM raw_serp_positions
-WHERE search_ts >= yesterday()
+WHERE search_ts >= toDate(now(), 'Europe/Moscow') - 1
 GROUP BY day, marketplace, account_id, keyword, product_id

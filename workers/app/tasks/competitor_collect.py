@@ -258,15 +258,18 @@ def build_marts() -> dict[str, object]:
 
     try:
         ch_client.command(
-            "ALTER TABLE mrt_competitor_daily DELETE WHERE day = yesterday()",
+            "ALTER TABLE mrt_competitor_daily DELETE "
+            "WHERE day >= toDate(now(), 'Europe/Moscow') - 2",
             settings={"mutations_sync": 2},
         )
         ch_client.command(
-            "ALTER TABLE mrt_competitor_category_daily DELETE WHERE day = yesterday()",
+            "ALTER TABLE mrt_competitor_category_daily DELETE "
+            "WHERE day = toDate(now(), 'Europe/Moscow')",
             settings={"mutations_sync": 2},
         )
         ch_client.command(
-            "ALTER TABLE mrt_competitor_keyword_daily DELETE WHERE day = yesterday()",
+            "ALTER TABLE mrt_competitor_keyword_daily DELETE "
+            "WHERE day = toDate(now(), 'Europe/Moscow')",
             settings={"mutations_sync": 2},
         )
 
