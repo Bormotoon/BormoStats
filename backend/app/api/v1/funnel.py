@@ -495,8 +495,8 @@ def _query_funnel_related(
             AND day < toDate(%(date_from)s)
           {cost_union}
           UNION ALL
-          SELECT 'ads' AS kind, day, account_id, toString(product_id) AS sku,
-                 0. AS qty, toFloat64(cost) AS amount
+          SELECT 'ads' AS kind, day, account_id, toString(campaign_id) AS sku,
+                 0. AS qty, toFloat64(cost_rub) AS amount
           FROM mrt_ad_performance_daily FINAL
           WHERE marketplace = %(marketplace)s AND account_id IN scoped
             AND day BETWEEN %(date_from)s AND %(date_to)s
@@ -730,23 +730,43 @@ def _query_funnel_finance(
             )
 
         # Advertising for WB / YM
-        ad_sql = f"""SELECT
-          p.account_id AS account_id,
-          toString(p.day) AS day,
-          toString(p.product_id) AS sku,
-          p.campaign_id AS campaign_id,
-          toFloat64(sum(p.cost)) AS amount,
-          any(c.type) AS kind,
-          any(c.title) AS title
-        FROM mrt_ad_performance_daily AS p FINAL
-        LEFT JOIN dim_ad_campaign AS c FINAL
-          ON p.marketplace = c.marketplace
-          AND p.account_id = c.account_id
-          AND p.campaign_id = c.campaign_id
-        WHERE p.marketplace = %(marketplace)s AND p.account_id IN ({scoped})
-          AND p.day BETWEEN %(start)s AND %(stop)s
-        GROUP BY p.account_id, p.day, p.product_id, p.campaign_id
-        ORDER BY day ASC, account_id ASC, sku ASC"""
+        if mp == "ym":
+            ad_sql = f"""SELECT
+              p.account_id AS account_id,
+              toString(p.day) AS day,
+              toString(p.product_id) AS sku,
+              p.campaign_id AS campaign_id,
+              toFloat64(sum(if(p.cost_cash_rub > 0 OR p.cost_bonuses > 0,
+                               p.cost_cash_rub, p.cost))) AS amount,
+              any(c.type) AS kind,
+              any(c.title) AS title
+            FROM raw_ym_ads AS p FINAL
+            LEFT JOIN dim_ad_campaign AS c FINAL
+              ON c.marketplace = 'ym'
+              AND p.account_id = c.account_id
+              AND p.campaign_id = c.campaign_id
+            WHERE p.account_id IN ({scoped})
+              AND p.day BETWEEN %(start)s AND %(stop)s
+            GROUP BY p.account_id, p.day, p.product_id, p.campaign_id
+            ORDER BY day ASC, account_id ASC, sku ASC"""
+        else:
+            ad_sql = f"""SELECT
+              p.account_id AS account_id,
+              toString(p.day) AS day,
+              '' AS sku,
+              p.campaign_id AS campaign_id,
+              toFloat64(sum(p.cost_rub)) AS amount,
+              any(c.type) AS kind,
+              any(c.title) AS title
+            FROM mrt_ad_performance_daily AS p FINAL
+            LEFT JOIN dim_ad_campaign AS c FINAL
+              ON p.marketplace = c.marketplace
+              AND p.account_id = c.account_id
+              AND p.campaign_id = c.campaign_id
+            WHERE p.marketplace = %(marketplace)s AND p.account_id IN ({scoped})
+              AND p.day BETWEEN %(start)s AND %(stop)s
+            GROUP BY p.account_id, p.day, p.campaign_id
+            ORDER BY day ASC, account_id ASC, campaign_id ASC"""
         ad_records = client.query(ad_sql, parameters=params).named_results()
         advertising = [
             dict(

@@ -312,6 +312,12 @@ def _seed_finwhale_pre_fix_state(ch: Any) -> tuple[str, date, date]:
 
 
 def _assert_finwhale_economics(report: dict[str, Any]) -> dict[str, dict[str, Any]]:
+    warnings = report.get("warnings") or []
+    for bad_msg in (
+        "Не удалось загрузить себестоимость",
+        "Не удалось загрузить расходы на рекламу",
+    ):
+        assert not any(bad_msg in w for w in warnings), f"Unexpected CH warning: {warnings}"
     by_sku = {row["offer_id"]: row for row in report["items"]}
     expected_skus = {
         "13003HR",

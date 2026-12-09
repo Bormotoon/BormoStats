@@ -107,11 +107,12 @@ class ArticleEconomicsService:
         }
         all_cards_fallback: dict[str, dict[str, Any]] = {str(r["product_id"]): r for r in catalogue}
 
-        # 2. Costs: offer-level and product-level
+        # 2. Costs: offer-level (keyed by product_id in v_offer_cost) and organization offer_id
         offer_costs: dict[tuple[str, str, str], Decimal] = {}
         try:
             for r in self.ch.query(
-                "SELECT marketplace, account_id, offer_id, cost_price_rub FROM v_offer_cost"
+                "SELECT marketplace, account_id, toString(product_id), cost_price_rub"
+                " FROM v_offer_cost"
                 " WHERE (marketplace, account_id) IN {accounts:Array(Tuple(String, String))}",
                 parameters=params,
             ).result_rows:
@@ -150,6 +151,8 @@ class ArticleEconomicsService:
                 warnings.append("Не удалось загрузить глобальную себестоимость из ClickHouse.")
 
         def resolve_cost(mp: str, acc: str, offer: str, sku: str) -> Decimal | None:
+            if (mp, acc, sku) in offer_costs:
+                return offer_costs[(mp, acc, sku)]
             if (mp, acc, offer) in offer_costs:
                 return offer_costs[(mp, acc, offer)]
             if offer in dim_offer_costs:
@@ -782,24 +785,9 @@ class ArticleEconomicsService:
             for aid in wb_accounts:
                 allocated_by_key[("wb", aid)] = engines[("wb", aid)].allocate()
 
-            # WB Ads linking (avoid double-counting when net_accrued already includes ad charges)
+            # WB Ads linking (mrt_ad_performance_daily is campaign-level; use mrt_ads_daily)
             wb_ads_linked_by_acc: dict[str, Decimal] = defaultdict(lambda: ZERO)
             try:
-                wb_perf_sql = (
-                    "SELECT account_id, toString(product_id) AS sku, sum(cost) AS cost "
-                    "FROM mrt_ad_performance_daily FINAL "
-                    "WHERE marketplace = 'wb' AND account_id IN {wb_accounts:Array(String)} "
-                    "AND day BETWEEN {start:Date} AND {stop:Date} "
-                    "GROUP BY account_id, product_id"
-                )
-                for r in self.ch.query(wb_perf_sql, parameters=wb_params).named_results():
-                    wb_ads_loaded = True
-                    aid_val = str(r.get("account_id") or wb_accounts[0])
-                    amt = number(r["cost"])
-                    if amt:
-                        engines[("wb", aid_val)].rows[str(r["sku"])]["marketing"] += amt
-                        wb_ads_linked_by_acc[aid_val] += amt
-
                 wb_total_ads_sql = (
                     "SELECT account_id, sum(cost) AS total_cost FROM mrt_ads_daily FINAL "
                     "WHERE marketplace = 'wb' AND account_id IN {wb_accounts:Array(String)} "
@@ -1506,15 +1494,21 @@ class ArticleEconomicsService:
             for aid in ym_accounts:
                 allocated_by_key[("ym", aid)] = engines[("ym", aid)].allocate()
 
-            # YM Ads linking (avoid double-counting when net_accrued already includes ad charges)
+            # YM Ads linking (per-SKU from raw_ym_ads; avoid double-counting with finance)
             ym_ads_linked_by_acc: dict[str, Decimal] = defaultdict(lambda: ZERO)
             try:
                 ym_perf_sql = (
-                    "SELECT account_id, toString(product_id) AS sku, sum(cost) AS cost "
-                    "FROM mrt_ad_performance_daily FINAL "
-                    "WHERE marketplace = 'ym' AND account_id IN {ym_accounts:Array(String)} "
-                    "AND day BETWEEN {start:Date} AND {stop:Date} "
-                    "GROUP BY account_id, product_id"
+                    "SELECT a.account_id AS account_id, "
+                    "toString(if(m.market_sku > 0, m.market_sku, a.product_id)) AS sku, "
+                    "sum(if(a.cost_cash_rub > 0 OR a.cost_bonuses > 0, a.cost_cash_rub, a.cost)) "
+                    "AS cost "
+                    "FROM raw_ym_ads AS a FINAL "
+                    "LEFT JOIN (SELECT account_id, offer_id, market_sku "
+                    "FROM raw_ym_offer_mappings FINAL WHERE market_sku > 0) AS m "
+                    "ON m.account_id = a.account_id AND m.offer_id = a.offer_id "
+                    "WHERE a.account_id IN {ym_accounts:Array(String)} "
+                    "AND a.day BETWEEN {start:Date} AND {stop:Date} "
+                    "GROUP BY a.account_id, sku"
                 )
                 for r in self.ch.query(ym_perf_sql, parameters=ym_params).named_results():
                     ym_ads_loaded = True

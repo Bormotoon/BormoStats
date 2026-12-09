@@ -207,7 +207,7 @@ class ArticleEconomicsTests(unittest.TestCase):
                         ]
                     )
                 if "FROM v_offer_cost" in sql:
-                    return MockResult(result_rows=[("wb", "default", "WB-ITEM-1", 100.0)])
+                    return MockResult(result_rows=[("wb", "default", "12345", 100.0)])
                 if "FROM dim_offer_cost" in sql or "FROM dim_product_cost" in sql:
                     return MockResult(result_rows=[])
                 if "FROM raw_wb_sales_report" in sql:
@@ -263,10 +263,8 @@ class ArticleEconomicsTests(unittest.TestCase):
         svc = ArticleEconomicsService(MockCH(), "default")
         res = svc.build(date(2026, 9, 1), date(2026, 9, 30), marketplace="wb")
         items = res["items"]
-        self.assertTrue(len(items) >= 2)  # SKU row + unallocated row
+        self.assertEqual(len(items), 1)
         sku_row = next(r for r in items if r["sku"] == "12345")
-        unallocated_row = next(r for r in items if r["sku"] == "unallocated")
-        self.assertEqual(unallocated_row["marketplace"], "wb")
 
         self.assertEqual(sku_row["marketplace"], "wb")
         self.assertEqual(sku_row["offer_id"], "WB-ITEM-1")
@@ -275,14 +273,14 @@ class ArticleEconomicsTests(unittest.TestCase):
         self.assertEqual(sku_row["revenue"], 1600.0)
         # Cost price: 100 * 3 units = 300
         self.assertEqual(sku_row["cogs"], 300.0)
-        self.assertEqual(sku_row["marketing"], 25.0)
+        self.assertEqual(sku_row["marketing"], 0.0)
 
         # Fallback sales are preserved without dumping delta into unallocated.other_accruals;
         # residual reconciliation difference on closed days is tracked in unreconciled_delta.
         total_net = sum(r["net_accrued"] for r in items)
         self.assertAlmostEqual(total_net, 1270.0, places=2)
         self.assertAlmostEqual(res["total"]["net_accrued"], 1270.0, places=2)
-        self.assertAlmostEqual(unallocated_row["other_accruals"], 0.0, places=2)
+        self.assertAlmostEqual(res["total"]["other_accruals"], 0.0, places=2)
         self.assertAlmostEqual(res["unreconciled_delta"], 530.0, places=2)
         self.assertEqual(res["finance_status"], "partial")
 
@@ -313,7 +311,7 @@ class ArticleEconomicsTests(unittest.TestCase):
                         ]
                     )
                 if "FROM v_offer_cost" in sql:
-                    return MockResult(result_rows=[("ym", "default", "YM-OFFER-1", 200.0)])
+                    return MockResult(result_rows=[("ym", "default", "YM-001", 200.0)])
                 if "FROM dim_offer_cost" in sql or "FROM dim_product_cost" in sql:
                     return MockResult(result_rows=[])
                 if "FROM raw_ym_offer_mappings" in sql or "FROM sys_task_runs" in sql:
@@ -384,7 +382,7 @@ class ArticleEconomicsTests(unittest.TestCase):
                             }
                         ]
                     )
-                if "FROM mrt_ad_performance_daily" in sql:
+                if "FROM raw_ym_ads" in sql:
                     return MockResult([{"sku": "YM-001", "cost": 50.0}])
                 if "FROM mrt_ads_daily" in sql:
                     return MockResult([{"total_cost": 80.0}])
@@ -472,8 +470,8 @@ class ArticleEconomicsTests(unittest.TestCase):
                 if "FROM v_offer_cost" in sql:
                     return MockResult(
                         result_rows=[
-                            ("wb", "acc1", "OFF-1", 100.0),
-                            ("wb", "acc2", "OFF-2", 200.0),
+                            ("wb", "acc1", "111", 100.0),
+                            ("wb", "acc2", "111", 200.0),
                         ]
                     )
                 if "FROM dim_offer_cost" in sql or "FROM dim_product_cost" in sql:
@@ -541,7 +539,7 @@ class ArticleEconomicsTests(unittest.TestCase):
         self.assertTrue(res["external_period_incomplete"])
         self.assertAlmostEqual(res["total"]["external"], 150.0, places=2)
         # Marketing is not double-counted when mrt_finance_daily already reconciled net_accrued
-        self.assertEqual(acc1_row["marketing"], 50.0)
+        self.assertEqual(acc1_row["marketing"], 0.0)
         self.assertAlmostEqual(res["total"]["marketing"], 0.0, places=2)
 
 
