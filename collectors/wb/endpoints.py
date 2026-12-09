@@ -35,6 +35,9 @@ ADVERT_BASE_URL = "https://advert-api.wildberries.ru"
 STOCKS_WRITE_PATH = "/api/v3/stocks/{warehouse_id}"  # PUT {"stocks": [{"chrtId", "amount"}]}
 PRICES_UPLOAD_PATH = "/api/v2/upload/task"  # POST {"data": [{"nmID", "price"}]}
 BIDS_PATH = "/api/advert/v1/bids"  # PATCH {"bids": [{"advert_id", "nm_bids": [...]}]}
+ADVERT_COUNT_PATH = "/adv/v1/promotion/count"
+ADVERT_LIST_PATH = "/adv/v1/promotion/adverts"
+ADVERT_FULLSTATS_PATH = "/adv/v2/fullstats"
 
 # Catalogue (history store): product cards and seller prices
 CONTENT_BASE_URL = "https://content-api.wildberries.ru"

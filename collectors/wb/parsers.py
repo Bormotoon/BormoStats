@@ -250,6 +250,78 @@ def build_wb_products(
     return documents
 
 
+def parse_wb_campaigns(
+    records: list[dict[str, Any]], *, account_id: str = "default"
+) -> list[dict[str, Any]]:
+    now = datetime.now(UTC).replace(tzinfo=None)
+    rows: list[dict[str, Any]] = []
+    for item in records:
+        cid = item.get("advertId") or item.get("id")
+        if cid is None:
+            continue
+        raw_status = item.get("status")
+        if raw_status == 9:
+            status = "active"
+        elif raw_status == 11:
+            status = "paused"
+        elif raw_status == 7:
+            status = "archived"
+        else:
+            status = str(raw_status or "unknown")
+        daily_budget = item.get("dailyBudget")
+        cpm = item.get("cpm")
+        rows.append(
+            {
+                "campaign_id": str(cid),
+                "marketplace": "wb",
+                "account_id": account_id,
+                "title": str(item.get("name") or item.get("campaignName") or f"WB #{cid}"),
+                "status": status,
+                "daily_budget": float(daily_budget) if daily_budget is not None else None,
+                "current_cpm": float(cpm) if cpm is not None else None,
+                "current_cpc": None,
+                "created_at": now,
+                "updated_at": now,
+            }
+        )
+    return rows
+
+
+def parse_wb_ads_daily(
+    records: list[dict[str, Any]], *, run_id: str, account_id: str = "default"
+) -> list[dict[str, Any]]:
+    rows: list[dict[str, Any]] = []
+    for item in records:
+        cid = item.get("advertId") or item.get("id")
+        if cid is None:
+            continue
+        days = item.get("days")
+        if not isinstance(days, list):
+            continue
+        for day_item in days:
+            if not isinstance(day_item, dict):
+                continue
+            day_raw = day_item.get("date") or day_item.get("day")
+            if not day_raw:
+                continue
+            day_val = _to_datetime(day_raw).date()
+            rows.append(
+                {
+                    "run_id": run_id,
+                    "account_id": account_id,
+                    "day": day_val,
+                    "campaign_id": str(cid),
+                    "impressions": _safe_int(day_item.get("views") or day_item.get("impressions")),
+                    "clicks": _safe_int(day_item.get("clicks")),
+                    "cost": _safe_float(day_item.get("sum") or day_item.get("cost")),
+                    "orders": _safe_int(day_item.get("orders")),
+                    "revenue": _safe_float(day_item.get("sum_price") or day_item.get("revenue")),
+                    "payload": json.dumps(day_item, ensure_ascii=True),
+                }
+            )
+    return rows
+
+
 def parse_sales_report_lines(
     records: list[dict[str, Any]], run_id: str, account_id: str
 ) -> list[dict[str, Any]]:

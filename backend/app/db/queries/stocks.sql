@@ -50,6 +50,21 @@ latest AS (
   SELECT marketplace, account_id, max(day) AS current_day
   FROM scoped
   GROUP BY marketplace, account_id
+),
+sales_14d AS (
+  SELECT
+    marketplace,
+    account_id,
+    product_id,
+    sum(qty) / 14.0 AS avg_daily_sales_14d
+  FROM mrt_sales_daily FINAL
+  WHERE day >= toDate(%(as_of)s) - 14 AND day < toDate(%(as_of)s)
+    AND (%(marketplace)s = '' OR marketplace = %(marketplace)s)
+    AND (%(account_id)s = '' OR account_id = %(account_id)s)
+    AND (marketplace, account_id) IN (
+      SELECT marketplace, account_id FROM dim_account FINAL WHERE organization_id = %(organization_id)s
+    )
+  GROUP BY marketplace, account_id, product_id
 )
 SELECT
   s.day AS day,
@@ -68,6 +83,18 @@ SELECT
   any(n.article) AS offer_id,
   any(n.image) AS image_url,
   sum(s.stock_end) AS stock_end,
+  round(coalesce(any(s14.avg_daily_sales_14d), 0), 2) AS avg_daily_sales_14d,
+  if(
+    coalesce(any(s14.avg_daily_sales_14d), 0) > 0,
+    round(sum(s.stock_end) / any(s14.avg_daily_sales_14d), 1),
+    CAST(NULL, 'Nullable(Float64)')
+  ) AS days_until_stockout,
+  if(
+    coalesce(any(s14.avg_daily_sales_14d), 0) > 0
+      AND sum(s.stock_end) < any(s14.avg_daily_sales_14d) * 21,
+    toUInt32(greatest(ceil(any(s14.avg_daily_sales_14d) * 30 - sum(s.stock_end)), 0)),
+    toUInt32(0)
+  ) AS reorder_qty,
   if(%(include_costs)s = 1 AND any(c.cost_price_rub) > 0, any(c.cost_price_rub),
      if(%(include_costs)s = 1 AND any(lc.cost_price_rub) > 0, any(lc.cost_price_rub), NULL)) AS cost_price_rub,
   if(%(include_costs)s = 1 AND cost_price_rub IS NOT NULL, round(sum(s.stock_end) * cost_price_rub, 2), NULL) AS stock_value_rub
@@ -91,6 +118,10 @@ LEFT JOIN warehouses AS w
   ON s.marketplace = w.marketplace
   AND s.account_id = w.account_id
   AND ifNull(s.warehouse_id, -1) = w.warehouse_id
+LEFT JOIN sales_14d AS s14
+  ON s.marketplace = s14.marketplace
+  AND s.account_id = s14.account_id
+  AND s.product_id = s14.product_id
 GROUP BY s.day, s.marketplace, s.account_id, s.product_id, s.warehouse_id
 ORDER BY stock_end ASC, s.marketplace, s.product_id
 LIMIT %(limit)s

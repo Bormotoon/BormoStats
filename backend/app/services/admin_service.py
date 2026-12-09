@@ -139,9 +139,11 @@ class AdminService:
             ("wb", "sales"): "tasks.wb_collect.wb_sales_backfill_days",
             ("wb", "orders"): "tasks.wb_collect.wb_orders_backfill_days",
             ("wb", "funnel"): "tasks.wb_collect.wb_funnel_backfill_days",
+            ("wb", "ads"): "tasks.wb_collect.wb_ads_daily",
             ("ozon", "postings"): "tasks.ozon_collect.ozon_postings_backfill_days",
             ("ozon", "finance"): "tasks.ozon_collect.ozon_finance_backfill_days",
             ("ozon", "balance"): "tasks.ozon_collect.ozon_finance_balance_backfill_days",
+            ("ozon", "ads"): "tasks.ozon_collect.ozon_ads_daily",
             ("wb", "finance"): "tasks.wb_collect.wb_finance_report_backfill_days",
             ("ym", "orders"): "tasks.ym_collect.ym_orders_backfill_days",
             ("ym", "sales"): "tasks.ym_collect.ym_orders_backfill_days",
@@ -151,11 +153,12 @@ class AdminService:
             ("marts", "build"): "tasks.marts.build_marts_backfill_days",
         }
         task_name = mapping[(payload.marketplace.value, payload.dataset.value)]
+        use_kwargs = payload.marketplace.value == "ozon" and payload.dataset.value == "ads"
         return self._queue_task(
             action="backfill",
             task_name=task_name,
-            args=[payload.days],
-            kwargs={},
+            args=[] if use_kwargs else [payload.days],
+            kwargs={"days": payload.days} if use_kwargs else {},
             audit=audit,
             parameters=payload.model_dump(mode="json"),
         )

@@ -61,6 +61,7 @@ STAT_SPECS: dict[str, StatSpec] = {
         observed_column="snapshot_ts",
     ),
     "raw_wb_funnel_daily": StatSpec("wb", ("day", "nm_id"), "day"),
+    "raw_wb_ads_daily": StatSpec("wb", ("day", "campaign_id"), "day"),
     "raw_ozon_postings": StatSpec("ozon", ("posting_number",), "created_at"),
     "raw_ozon_posting_items": StatSpec(
         "ozon", ("posting_number", "ozon_product_id"), "ingested_at"

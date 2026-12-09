@@ -26,6 +26,7 @@ from app.utils.sync_control import (
     get_dataset_sync_settings,
     handle_collector_rate_limit,
     parse_optional_date,
+    trigger_post_backfill_rebuild,
 )
 from app.utils.watermarks import set_watermark
 
@@ -37,6 +38,8 @@ from collectors.wb.parsers import (
     parse_sales,
     parse_sales_report_lines,
     parse_stocks,
+    parse_wb_ads_daily,
+    parse_wb_campaigns,
 )
 from common.finance import FINANCE_CATEGORIES
 
@@ -139,10 +142,12 @@ def _wb_client(capability: str) -> WbApiClient | None:
     statistics_token = credentials.value("WB_TOKEN_STATISTICS")
     analytics_token = credentials.value("WB_TOKEN_ANALYTICS")
     finance_token = credentials.value("WB_TOKEN_FINANCE")
+    promotion_token = credentials.value("WB_TOKEN_PROMOTION")
     required_token = {
         "statistics": statistics_token,
         "analytics": analytics_token,
         "finance": finance_token or statistics_token,
+        "promotion": promotion_token,
     }[capability]
     if not required_token:
         return None
@@ -150,6 +155,7 @@ def _wb_client(capability: str) -> WbApiClient | None:
         statistics_token=statistics_token,
         analytics_token=analytics_token,
         finance_token=finance_token,
+        promotion_token=promotion_token,
     )
 
 
@@ -550,6 +556,7 @@ def wb_funnel_backfill_days(
                 total_rows,
                 f"wb funnel backfill {safe_days} days",
             )
+            trigger_post_backfill_rebuild(safe_days, redis_client)
             return {"status": "success", "rows": total_rows, "days": safe_days}
     except LockNotAcquiredError:
         return {"status": "skipped", "reason": "lock_not_acquired"}
@@ -735,6 +742,8 @@ def wb_finance_report_backfill_days(
         backfill_days=safe_days,
     )
     result["days"] = safe_days
+    if result.get("status") in {"success", "partial"}:
+        trigger_post_backfill_rebuild(safe_days, get_redis_client())
     return result
 
 
@@ -764,6 +773,141 @@ def wb_balance_snapshot(account_id: str = WB_ACCOUNT_ID) -> dict[str, Any]:
         insert_rows(ch_client, "raw_marketplace_balance", RAW_MARKETPLACE_BALANCE_COLUMNS, [row])
         log_task_run(ch_client, task_name, run_id, started_at, "success", 1, "wb balance")
         return {"status": "success", "balance": row["balance"], "for_withdraw": row["for_withdraw"]}
+    except Exception as exc:
+        log_task_run(ch_client, task_name, run_id, started_at, "failed", 0, str(exc))
+        raise
+    finally:
+        wb.close()
+
+
+RAW_WB_ADS_DAILY_COLUMNS = [
+    "run_id",
+    "account_id",
+    "day",
+    "campaign_id",
+    "impressions",
+    "clicks",
+    "cost",
+    "orders",
+    "revenue",
+    "payload",
+]
+
+DIM_AD_CAMPAIGN_COLUMNS = [
+    "campaign_id",
+    "marketplace",
+    "account_id",
+    "title",
+    "status",
+    "daily_budget",
+    "current_cpm",
+    "current_cpc",
+    "created_at",
+    "updated_at",
+]
+
+
+@shared_task(name="tasks.wb_collect.wb_campaigns_snapshot")
+@credentials.marketplace_task("wb")
+def wb_campaigns_snapshot(account_id: str = WB_ACCOUNT_ID) -> dict[str, Any]:
+    task_name = "tasks.wb_collect.wb_campaigns_snapshot"
+    run_id, started_at = new_run_context()
+    wb = _wb_client("promotion")
+    ch_client = get_ch_client()
+    if wb is None:
+        log_task_run(ch_client, task_name, run_id, started_at, "skipped", 0, "missing WB tokens")
+        return {"status": "skipped", "reason": "missing WB tokens"}
+    ensure_marketplace_account_registered(ch_client, "wb", account_id)
+    try:
+        with lock_scope(
+            redis_client=get_redis_client(),
+            source="wb_campaigns",
+            account_id=account_id,
+            ttl_seconds=600,
+            auto_renew=True,
+        ):
+            records = wb.promotion_campaigns()
+            rows = parse_wb_campaigns(records, account_id=account_id)
+            inserted = insert_rows(ch_client, "dim_ad_campaign", DIM_AD_CAMPAIGN_COLUMNS, rows)
+            log_task_run(
+                ch_client, task_name, run_id, started_at, "success", inserted, "wb campaigns"
+            )
+            return {"status": "success", "rows": inserted}
+    except LockNotAcquiredError:
+        return {"status": "skipped", "reason": "lock_not_acquired"}
+    except Exception as exc:
+        log_task_run(ch_client, task_name, run_id, started_at, "failed", 0, str(exc))
+        raise
+    finally:
+        wb.close()
+
+
+@shared_task(name="tasks.wb_collect.wb_ads_daily")
+@credentials.marketplace_task("wb")
+def wb_ads_daily(
+    days: int | None = None,
+    account_id: str = WB_ACCOUNT_ID,
+    date_from: str | None = None,
+    date_to: str | None = None,
+) -> dict[str, Any]:
+    task_name = "tasks.wb_collect.wb_ads_daily"
+    run_id, started_at = new_run_context()
+    ch_client = get_ch_client()
+    is_backfill = days is not None or date_from is not None
+    if not is_backfill:
+        cfg = get_dataset_sync_settings(ch_client, "wb", "ads", default_overlap_days=7)
+        if not cfg["enabled"]:
+            return {"status": "skipped", "reason": "disabled_in_sync_settings"}
+        lookback_days = max(7, cfg["overlap_days"])
+    else:
+        lookback_days = max(1, min(days or 7, 365))
+
+    wb = _wb_client("promotion")
+    if wb is None:
+        log_task_run(ch_client, task_name, run_id, started_at, "skipped", 0, "missing WB tokens")
+        return {"status": "skipped", "reason": "missing WB tokens"}
+    ensure_marketplace_account_registered(ch_client, "wb", account_id)
+
+    today = _moscow_today()
+    parsed_from = parse_optional_date(date_from)
+    parsed_to = parse_optional_date(date_to)
+    end_day = parsed_to or today
+    if parsed_from is not None:
+        from_day = min(parsed_from, end_day)
+        safe_days = max(1, (end_day - from_day).days + 1)
+    else:
+        safe_days = max(1, min(lookback_days, 365))
+        from_day = end_day - timedelta(days=safe_days - 1)
+
+    redis_client = get_redis_client()
+    try:
+        with lock_scope(
+            redis_client=redis_client,
+            source="wb_ads",
+            account_id=account_id,
+            ttl_seconds=900,
+            auto_renew=True,
+        ):
+            campaigns = wb.promotion_campaigns()
+            campaign_rows = parse_wb_campaigns(campaigns, account_id=account_id)
+            if campaign_rows:
+                insert_rows(ch_client, "dim_ad_campaign", DIM_AD_CAMPAIGN_COLUMNS, campaign_rows)
+            campaign_ids = [
+                int(c["advertId"] or c["id"])
+                for c in campaigns
+                if (c.get("advertId") or c.get("id")) is not None
+            ]
+            stats = wb.promotion_fullstats(campaign_ids, from_day, end_day)
+            rows = parse_wb_ads_daily(stats, run_id=run_id, account_id=account_id)
+            inserted = insert_rows(ch_client, "raw_wb_ads_daily", RAW_WB_ADS_DAILY_COLUMNS, rows)
+            log_task_run(
+                ch_client, task_name, run_id, started_at, "success", inserted, "wb ads daily"
+            )
+            if is_backfill:
+                trigger_post_backfill_rebuild(safe_days, redis_client)
+            return {"status": "success", "rows": inserted, "days": safe_days}
+    except LockNotAcquiredError:
+        return {"status": "skipped", "reason": "lock_not_acquired"}
     except Exception as exc:
         log_task_run(ch_client, task_name, run_id, started_at, "failed", 0, str(exc))
         raise

@@ -12,10 +12,17 @@ ALLOWED_BACKFILLS: dict[tuple[str, str], int] = {
     ("wb", "sales"): 90,
     ("wb", "orders"): 90,
     ("wb", "funnel"): 364,
+    ("wb", "ads"): 365,
     ("ozon", "postings"): 730,
     ("ozon", "finance"): 730,
     ("ozon", "balance"): 730,
+    ("ozon", "ads"): 365,
     ("wb", "finance"): 730,
+    ("ym", "orders"): 365,
+    ("ym", "sales"): 365,
+    ("ym", "funnel"): 365,
+    ("ym", "finance"): 730,
+    ("ym", "ads"): 730,
     ("marts", "build"): 730,
 }
 
@@ -28,11 +35,11 @@ def parse_args() -> argparse.Namespace:
         default=os.getenv("ADMIN_BASE_URL", f"http://localhost:{default_backend_port}"),
     )
     parser.add_argument("--api-key", default=os.getenv("ADMIN_API_KEY", ""))
-    parser.add_argument("--marketplace", required=True, choices=["wb", "ozon", "marts"])
+    parser.add_argument("--marketplace", required=True, choices=["wb", "ozon", "ym", "marts"])
     parser.add_argument(
         "--dataset",
         required=True,
-        choices=["sales", "orders", "funnel", "postings", "finance", "balance", "build"],
+        choices=["sales", "orders", "funnel", "postings", "finance", "balance", "ads", "build"],
     )
     parser.add_argument("--days", type=int, default=14)
     return parser.parse_args()

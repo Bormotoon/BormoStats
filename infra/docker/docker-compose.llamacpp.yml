@@ -1,16 +1,16 @@
 services:
   backend:
     environment:
-      - REDIS_URL=redis://bormostats-prod-redis-1:6379/0
-      - CH_HOST=bormostats-prod-clickhouse-1
+      - REDIS_URL=redis://redis:6379/0
+      - CH_HOST=clickhouse
     networks:
       - private
       - vibe-coding_default
 
   worker:
     environment:
-      - REDIS_URL=redis://bormostats-prod-redis-1:6379/0
-      - CH_HOST=bormostats-prod-clickhouse-1
+      - REDIS_URL=redis://redis:6379/0
+      - CH_HOST=clickhouse
     networks:
       - ops
       - private

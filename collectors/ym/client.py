@@ -15,9 +15,10 @@ import httpx
 import structlog
 
 from collectors.common.http_client import JsonHttpClient
-from collectors.common.retry import parse_retry_after_seconds
+from collectors.common.retry import parse_retry_after_seconds, sleep_seconds
 from collectors.ym import endpoints
 from collectors.ym.errors import YmApiError, YmAuthError, YmRateLimitError, YmReportValidationError
+from common.url_safety import validate_outbound_url
 
 LOGGER = structlog.get_logger(__name__)
 
@@ -349,8 +350,26 @@ class YmClient:
     def _download_report(
         self, url: str, output_format: str, *, report_type: str = ""
     ) -> list[dict[str, Any]]:
-        response = httpx.get(url, timeout=120)
-        response.raise_for_status()
+        validate_outbound_url(url, resolve=False)
+        response: httpx.Response | None = None
+        last_exc: Exception | None = None
+        for attempt in range(3):
+            try:
+                response = httpx.get(url, timeout=120)
+                if getattr(response, "status_code", 200) >= 500 and attempt < 2:
+                    sleep_seconds(float(2**attempt))
+                    continue
+                response.raise_for_status()
+                break
+            except httpx.TransportError as exc:
+                last_exc = exc
+                if attempt < 2:
+                    sleep_seconds(float(2**attempt))
+                    continue
+                raise
+        if response is None:
+            assert last_exc is not None
+            raise last_exc
         content = response.content
         files: list[bytes] = [content]
         if zipfile.is_zipfile(io.BytesIO(content)):

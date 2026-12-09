@@ -28,7 +28,7 @@ Run these before opening a pull request:
 
 ```bash
 make lint
-./.venv/bin/black --check .
+./.venv/bin/ruff format --check .
 make typecheck
 make test
 ./.venv/bin/python scripts/perf_smoke.py

@@ -45,6 +45,14 @@ beat_schedule = {
         "task": "tasks.wb_collect.wb_funnel_roll",
         "schedule": crontab(minute="5", hour="*/1"),
     },
+    "wb_campaigns_snapshot": {
+        "task": "tasks.wb_collect.wb_campaigns_snapshot",
+        "schedule": crontab(minute="22", hour="*/2"),
+    },
+    "wb_ads_daily": {
+        "task": "tasks.wb_collect.wb_ads_daily",
+        "schedule": crontab(minute="42", hour="*/3"),
+    },
     "wb_sales_backfill_14d": {
         "task": "tasks.wb_collect.wb_sales_backfill_days",
         "schedule": crontab(minute="10", hour="3"),

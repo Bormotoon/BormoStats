@@ -11,20 +11,24 @@ SELECT
     s.day,
     s.marketplace,
     s.account_id,
-    toUInt64OrZero(s.product_id) AS product_id,
+    s.product_id,
     any(s.nm_id) AS nm_id,
     any(s.ozon_product_id) AS ozon_product_id,
     coalesce(anyLast(p.name), '') AS product_name,
     sum(s.price_gross * s.qty) AS revenue_rub,
     sum(ifNull(s.payout, 0)) AS payout_rub,
     if(anyLast(oc.cost_price_rub) > 0, anyLast(oc.cost_price_rub),
-        coalesce(anyLast(c.cost_price_rub), 0)) AS cost_price_rub,
+        if(anyLast(da.organization_id) = 'default',
+            coalesce(anyLast(c.cost_price_rub), 0), 0)) AS cost_price_rub,
     sum(s.qty) * cost_price_rub AS total_cost_rub,
     payout_rub - total_cost_rub AS profit_rub,
     if(revenue_rub > 0, profit_rub / revenue_rub * 100, 0) AS margin_pct,
     toUInt32(sumIf(s.qty, s.is_return = 0)) AS quantity,
     toUInt32(-sumIf(s.qty, s.is_return = 1)) AS return_qty
 FROM stg_sales AS s FINAL
+LEFT JOIN dim_account AS da FINAL
+    ON s.marketplace = da.marketplace
+    AND s.account_id = da.account_id
 LEFT JOIN dim_product_cost AS c FINAL
     ON s.marketplace = c.marketplace
     AND s.product_id = toString(c.product_id)

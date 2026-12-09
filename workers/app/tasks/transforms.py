@@ -68,6 +68,7 @@ def _run_transform(days: int, task_name: str) -> dict[str, int | str]:
             client.command(_load("wb_orders_to_stg.sql"), parameters={"days": days})
             client.command(_load("wb_stocks_to_stg.sql"), parameters={"days": days})
             client.command(_load("wb_funnel_to_stg.sql"), parameters={"days": days})
+            client.command(_load("wb_ads_to_stg.sql"), parameters={"days": ads_days})
             client.command(_load("ozon_sales_to_stg.sql"), parameters={"days": days})
             client.command(_load("ozon_orders_to_stg.sql"), parameters={"days": days})
             client.command(_load("ozon_stocks_to_stg.sql"), parameters={"days": days})

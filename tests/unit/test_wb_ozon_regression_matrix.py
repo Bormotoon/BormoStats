@@ -479,7 +479,7 @@ def test_7_sync_service_supports_wb_ozon_and_all(monkeypatch: pytest.MonkeyPatch
     wb_status = svc.status(marketplace="wb")
     assert wb_status["marketplace"] == "wb"
     wb_ds_keys = {d["dataset"] for d in wb_status["datasets"]}
-    assert wb_ds_keys == {"stocks", "orders", "finance", "funnel"}
+    assert wb_ds_keys == {"stocks", "orders", "finance", "funnel", "ads"}
     assert "wb" in wb_status["marketplaces_summary"]
 
     ozon_status = svc.status(marketplace="ozon")

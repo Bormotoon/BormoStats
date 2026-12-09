@@ -12,9 +12,11 @@ BACKFILL_MAX_DAYS: dict[tuple[str, str], int] = {
     ("wb", "sales"): 90,
     ("wb", "orders"): 90,
     ("wb", "funnel"): 364,
+    ("wb", "ads"): 365,
     ("ozon", "postings"): 730,
     ("ozon", "finance"): 730,
     ("ozon", "balance"): 730,
+    ("ozon", "ads"): 365,
     # WB keeps realization reports from 2025-01-01; the task clamps earlier days
     ("wb", "finance"): 730,
     ("ym", "orders"): 365,

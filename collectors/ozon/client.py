@@ -455,12 +455,32 @@ class OzonPerformanceClient:
 
     def campaigns(self) -> list[dict[str, Any]]:
         """Campaign type, placement and bid strategy from Performance metadata."""
-        payload = self._get(endpoints.PERFORMANCE_CAMPAIGNS_PATH, {})
-        if not isinstance(payload, dict) or not isinstance(payload.get("list"), list):
-            raise ValueError("Performance campaign metadata response has no list")
-        records = _dict_items(payload["list"])
-        total_raw = payload.get("total")
-        total = int(total_raw) if total_raw is not None else len(records)
-        if total > len(records):
-            raise ValueError("Performance returned an incomplete campaign list")
+        records: list[dict[str, Any]] = []
+        page = 1
+        page_size = 100
+        seen_ids: set[str] = set()
+        while True:
+            payload = self._get(
+                endpoints.PERFORMANCE_CAMPAIGNS_PATH,
+                {"page": page, "pageSize": page_size},
+            )
+            if not isinstance(payload, dict) or not isinstance(payload.get("list"), list):
+                raise ValueError("Performance campaign metadata response has no list")
+            batch = _dict_items(payload["list"])
+            if not batch:
+                break
+            added = 0
+            for item in batch:
+                cid = str(item.get("id") or "")
+                if cid and cid in seen_ids:
+                    continue
+                if cid:
+                    seen_ids.add(cid)
+                records.append(item)
+                added += 1
+            total_raw = payload.get("total")
+            total = int(total_raw) if total_raw is not None else len(records)
+            if len(records) >= total or added == 0 or len(batch) < page_size:
+                break
+            page += 1
         return records

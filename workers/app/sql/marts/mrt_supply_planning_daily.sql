@@ -45,7 +45,7 @@ SELECT
   today_msk AS day,
   sa.marketplace,
   sa.account_id,
-  toUInt64OrZero(sa.product_id) AS product_id,
+  sa.product_id AS product_id,
   coalesce(anyLast(p.name), '') AS product_name,
   any(sa.avg_sales_7d) AS avg_sales_7d,
   any(sa.avg_sales_14d) AS avg_sales_14d,

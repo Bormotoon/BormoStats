@@ -21,6 +21,7 @@ from app.utils.sync_control import (
     get_dataset_sync_settings,
     handle_collector_rate_limit,
     parse_optional_date,
+    trigger_post_backfill_rebuild,
 )
 from app.utils.watermarks import get_watermark, set_watermark
 
@@ -346,6 +347,8 @@ def ozon_postings_backfill_days(
             backfill_days=safe_days,
         )
         result["days"] = safe_days
+        if result.get("status") in {"success", "partial"}:
+            trigger_post_backfill_rebuild(safe_days, get_redis_client())
         return result
     except LockNotAcquiredError:
         return {"status": "skipped", "reason": "lock_not_acquired"}
@@ -591,6 +594,8 @@ def ozon_finance_balance_backfill_days(
             account_id=account_id, from_day=_ozon_today() - timedelta(days=safe_days)
         )
         result["days"] = safe_days
+        if result.get("status") in {"success", "partial"}:
+            trigger_post_backfill_rebuild(safe_days, get_redis_client())
         return result
     except LockNotAcquiredError:
         return {"status": "skipped", "reason": "lock_not_acquired"}
@@ -646,6 +651,8 @@ def ozon_finance_backfill_days(
             backfill_days=safe_days,
         )
         result["days"] = safe_days
+        if result.get("status") in {"success", "partial"}:
+            trigger_post_backfill_rebuild(safe_days, get_redis_client())
         return result
     except LockNotAcquiredError:
         return {"status": "skipped", "reason": "lock_not_acquired"}
@@ -881,6 +888,41 @@ def ozon_campaigns_snapshot(account_id: str = OZON_ACCOUNT_ID) -> dict[str, Any]
         tuples = campaign_metadata_rows(records, run_id=run_id, account_id=account_id)
         rows = [dict(zip(RAW_OZON_CAMPAIGNS_COLUMNS, t, strict=False)) for t in tuples]
         inserted = insert_rows(ch_client, "raw_ozon_campaigns", RAW_OZON_CAMPAIGNS_COLUMNS, rows)
+        now = datetime.now(UTC).replace(tzinfo=None)
+        dim_cols = [
+            "campaign_id",
+            "marketplace",
+            "account_id",
+            "title",
+            "status",
+            "daily_budget",
+            "current_cpm",
+            "current_cpc",
+            "created_at",
+            "updated_at",
+        ]
+        dim_rows = [
+            {
+                "campaign_id": str(r["id"]),
+                "marketplace": "ozon",
+                "account_id": account_id,
+                "title": str(r.get("title") or f"Ozon #{r['id']}"),
+                "status": "active"
+                if str(r.get("state") or "") == "CAMPAIGN_STATE_RUNNING"
+                else "paused",
+                "daily_budget": float(r["dailyBudget"]) / 1_000_000.0
+                if r.get("dailyBudget") is not None
+                else None,
+                "current_cpm": None,
+                "current_cpc": None,
+                "created_at": now,
+                "updated_at": now,
+            }
+            for r in records
+            if r.get("id") is not None
+        ]
+        if dim_rows:
+            insert_rows(ch_client, "dim_ad_campaign", dim_cols, dim_rows)
         log_task_run(
             ch_client, task_name, run_id, started_at, "success", inserted, "ozon campaigns snapshot"
         )

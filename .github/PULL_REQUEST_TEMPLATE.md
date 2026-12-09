@@ -5,7 +5,7 @@
 ## Validation
 
 - [ ] `make lint`
-- [ ] `black --check`
+- [ ] `ruff format --check .`
 - [ ] `make typecheck`
 - [ ] `make test`
 - [ ] relevant docs updated

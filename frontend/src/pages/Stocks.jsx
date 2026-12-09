@@ -123,7 +123,19 @@ export default function Stocks() {
         </div>
         <DataTable
           rows={rows}
-          preferredColumns={["day", "image_url", "offer_id", "title", "marketplace", "product_id", "warehouse_name", "stock_end"]}
+          preferredColumns={[
+            "day",
+            "image_url",
+            "offer_id",
+            "title",
+            "marketplace",
+            "product_id",
+            "warehouse_name",
+            "stock_end",
+            "avg_daily_sales_14d",
+            "days_until_stockout",
+            "reorder_qty",
+          ]}
           exportName={`Остатки ${ruDate(asOf)}`}
           rowClassName={(row) => (isLow(row) ? "bg-[var(--color-error-container)]/60" : "")}
         />

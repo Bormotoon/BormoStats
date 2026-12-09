@@ -15,18 +15,24 @@ MOSCOW_TZ = ZoneInfo("Europe/Moscow")
 
 class WbApiClient:
     def __init__(
-        self, statistics_token: str, analytics_token: str, finance_token: str = ""
+        self,
+        statistics_token: str,
+        analytics_token: str,
+        finance_token: str = "",
+        promotion_token: str = "",
     ) -> None:
         self.statistics_token = statistics_token
         self.analytics_token = analytics_token
         # a token with the "Финансы" category; the statistics token often carries it too
         self.finance_token = finance_token or statistics_token
+        self.promotion_token = promotion_token
         self.statistics = JsonHttpClient(endpoints.STATISTICS_BASE_URL, marketplace="wb")
         self.analytics = JsonHttpClient(endpoints.ANALYTICS_BASE_URL, marketplace="wb")
         # one request per minute per method: the finance report may take minutes
         self.finance = JsonHttpClient(
             endpoints.FINANCE_BASE_URL, marketplace="wb", read_timeout_seconds=120.0
         )
+        self.advert = JsonHttpClient(endpoints.ADVERT_BASE_URL, marketplace="wb")
 
     def __enter__(self) -> WbApiClient:
         return self
@@ -42,6 +48,7 @@ class WbApiClient:
         self.statistics.close()
         self.analytics.close()
         self.finance.close()
+        self.advert.close()
 
     def _statistics_headers(self) -> dict[str, str]:
         return {"Authorization": self.statistics_token}
@@ -51,6 +58,56 @@ class WbApiClient:
 
     def _finance_headers(self) -> dict[str, str]:
         return {"Authorization": self.finance_token}
+
+    def _advert_headers(self) -> dict[str, str]:
+        return {"Authorization": self.promotion_token}
+
+    # -- Promotion / Ads --
+
+    def promotion_campaigns(self) -> list[dict[str, Any]]:
+        """List WB promotion campaigns via count + adverts endpoints."""
+        count_payload = self.advert.get(endpoints.ADVERT_COUNT_PATH, headers=self._advert_headers())
+        advert_ids: list[int] = []
+        if isinstance(count_payload, dict):
+            for group in count_payload.get("adverts") or []:
+                if not isinstance(group, dict):
+                    continue
+                for item in group.get("advert_list") or []:
+                    if isinstance(item, dict) and item.get("advertId") is not None:
+                        advert_ids.append(int(item["advertId"]))
+        if not advert_ids:
+            return []
+        campaigns: list[dict[str, Any]] = []
+        for idx in range(0, len(advert_ids), 50):
+            chunk = advert_ids[idx : idx + 50]
+            payload = self.advert.post(
+                endpoints.ADVERT_LIST_PATH,
+                headers=self._advert_headers(),
+                json=chunk,
+            )
+            if isinstance(payload, list):
+                campaigns.extend(item for item in payload if isinstance(item, dict))
+        return campaigns
+
+    def promotion_fullstats(
+        self, campaign_ids: list[int], date_from: date, date_to: date
+    ) -> list[dict[str, Any]]:
+        """Daily statistics for WB promotion campaigns over [date_from, date_to]."""
+        if not campaign_ids:
+            return []
+        stats: list[dict[str, Any]] = []
+        interval = {"begin": date_from.isoformat(), "end": date_to.isoformat()}
+        for idx in range(0, len(campaign_ids), 100):
+            chunk = campaign_ids[idx : idx + 100]
+            body = [{"id": cid, "interval": interval} for cid in chunk]
+            payload = self.advert.post(
+                endpoints.ADVERT_FULLSTATS_PATH,
+                headers=self._advert_headers(),
+                json=body,
+            )
+            if isinstance(payload, list):
+                stats.extend(item for item in payload if isinstance(item, dict))
+        return stats
 
     # -- Finance --
 
