@@ -75,10 +75,10 @@ starts in **dry-run**, and requires an explicit global switch (`MARKETPLACE_ACTI
 ### 📊 Multi-Marketplace Analytics & Finance
 
 - **Three marketplaces in one model**: **Wildberries**, **Ozon**, and **Yandex Market** with per-account and cross-marketplace filtering
-- **Article Unit Economics (`/#/economics`)**: $O(N + S)$ streaming engine with **66 expandable columns** (16-column compact vs. 66-column full Excel-style view, custom column picker, domestic RF vs. EAEU/CIS buyouts, SKU-linked ads, unallocated expenses row, realization tax, operating & net profit, ROI, and ABC class)
+- **Article Unit Economics (`/#/economics`)**: $O(N + S)$ streaming engine with **66 expandable columns** (18-column compact vs. 66-column full Excel-style view, custom column picker, domestic RF vs. EAEU/CIS buyouts, SKU-linked ads, unallocated expenses row, realization tax, operating & net profit, ROI, and ABC class)
 - **Universal Funnel & Cohort Economics (`/#/funnel`)**: 50+ funnel, ad (Auto vs. CPC), stock turnover, 90-day buyout rate, and unit-economics forecast metrics, plus manual `.xlsx`/`.csv` funnel report import
 - **Finance & Historical Valuation (`as_of`)**: cabinet balances, daily accruals broken down by commission, acquiring, logistics, reverse logistics, storage, acceptance, penalties, and payouts; point-in-time stock and COGS valuation (`as_of`)
-- **Daily & Monthly P&L + Realization Taxes (`/#/pnl`, `/#/taxes`)**: dated and monthly indirect expenses, Ozon factoring adjustments, realization tax calculation (`confirmed` closed reports vs. `estimated` open days), USN 6% + 1% over 300k RUB calculator, and monthly sales summary
+- **Daily & Monthly P&L + Realization Taxes (`/#/pnl`, `/#/taxes`, `/#/sales-monthly`)**: dated and monthly indirect expenses, Ozon factoring adjustments, realization tax calculation (`confirmed` closed reports vs. `estimated` open days), USN 6% + 1% over 300k RUB calculator, and monthly sales summary up to 730 days
 - **ABC/XYZ** assortment matrix (revenue share × weekly demand stability) & **30-day KPIs**
 - **Excel everywhere**: per-column filters (`> 100`, `10-20`), sorting, and instant `.xlsx` export of any table
 
@@ -105,7 +105,7 @@ starts in **dry-run**, and requires an explicit global switch (`MARKETPLACE_ACTI
 ### 🗄️ Data Platform & Integrations
 
 - **Incremental collectors** with watermarks (`sys_watermarks`), exponential retries, circuit breaker, resumable backfill on API rate limits (`HTTP 429`/`420`), per-account sync controls, and secret redaction across `wb`, `ozon`, and `ym` Celery queues
-- **Three-layer ClickHouse warehouse**: `raw_*` → `stg_*` → `mrt_*` (55 versioned migrations with verified rollback scripts)
+- **Three-layer ClickHouse warehouse**: `raw_*` → `stg_*` → `mrt_*` (61 versioned migrations with verified rollback scripts)
 - **Git-like History Store (`/#/history`)**: append-only archive (`hist_objects`, `hist_commits`, `hist_refs`, `hist_changes`) of every product-card snapshot and every ingested raw row — inspect the exact state of any card or report at any Moscow timestamp
 - **PIM (`/#/pim`)**: product catalog, brands, categories, inline editing, and AI SEO description generator for WB, Ozon, and YM
 - **Integrations (`/#/integrations`)**: unified stock push endpoint (`POST /api/v1/integrations/stock/update`) for 1C / МойСклад (supporting YM `grouped` and `partner` warehouse modes) and HMAC-signed webhooks
@@ -151,7 +151,7 @@ starts in **dry-run**, and requires an explicit global switch (`MARKETPLACE_ACTI
 <td><img src="docs/screenshots/en/reviews.png" alt="Reviews page"><br><sub><b>Reviews</b> — unanswered reviews from WB, Ozon, and YM, AI reply drafts, rating templates, and auto-replies</sub></td>
 </tr>
 <tr>
-<td><img src="docs/screenshots/en/stocks.png" alt="Stocks page"><br><sub><b>Stocks</b> — inventory by marketplace and warehouse, top products, and low-stock highlights</sub></td>
+<td><img src="docs/screenshots/en/stocks.png" alt="Stocks page"><br><sub><b>Stocks</b> — inventory by marketplace and warehouse, 14-day sales velocity, days until stockout, and reorder recommendations</sub></td>
 <td><img src="docs/screenshots/en/ads.png" alt="Ads page"><br><sub><b>Ads</b> — spend, ad revenue, clicks, orders, ACOS, and ROMI per campaign and day</sub></td>
 </tr>
 </table>
@@ -303,7 +303,7 @@ BormoStats/
 ├── workers/            Celery app, beat schedule, tasks, SQL transforms and marts
 ├── collectors/         WB, Ozon, Yandex Market and competitor API clients, parsers, retry/circuit breaker
 ├── common/             Shared engines: article unit economics, P&L realization tax, finance mapping, XLSX parser
-├── warehouse/          ClickHouse migrations (0001–0051 with rollbacks) and reference DDL
+├── warehouse/          ClickHouse migrations (0001–0061 with rollbacks) and reference DDL
 ├── frontend/           React 19 SPA, Playwright E2E tests, unit tests, README screenshot generator
 ├── automation/         YAML rules engine and Telegram actions
 ├── browser_extension/  Competitor & SERP overlay for WB, Ozon, and Yandex Market product pages
@@ -338,7 +338,7 @@ curl -k -H "X-API-Key: $BORMOSTATS_KEY" \
 | Area | Endpoints |
 |---|---|
 | Unit Economics | `GET /economics` *(66-column per-SKU unit economics across WB, Ozon, YM; requires Manager+)* |
-| Analytics | `GET /sales/daily`, `/funnel/daily`, `/ads/daily`, `/stocks/current` *(supports `as_of`)*, `/kpis`, `/abc-xyz`, `/freshness` |
+| Analytics | `GET /sales/daily`, `/sales/monthly`, `/funnel/daily`, `/ads/daily`, `/stocks/current` *(supports `as_of`)*, `/kpis`, `/abc-xyz`, `/freshness` |
 | Cohort Funnel & Import | `GET /funnel/ozon`, `/funnel/ozon/related`, `/funnel/ozon/finance`; `POST /funnel/ozon/import` *(supports `wb`, `ozon`, `ym`)* |
 | Finance & P&L | `GET /finance/daily` *(supports `as_of`)*, `/finance/balance`, `/pnl`, `/pnl/daily`, `/pnl/expenses` (`GET`/`POST`/`DELETE`) |
 | Prices | `GET /pricing/breakdown`, `/pricing/compare`, `/pricing/status`, `/pricing/wb-documents`; `PUT /pricing/target/{mp}/{offer}`; `POST /pricing/targets/import`, `/pricing/targets/keep`, `/pricing/costs/import` |
@@ -354,7 +354,7 @@ curl -k -H "X-API-Key: $BORMOSTATS_KEY" \
 | Admin *(master key)* | `GET /admin/watermarks`, `/admin/task-runs`; `POST /admin/backfill`, `/admin/transforms/*`, `/admin/marts/*`, `/admin/maintenance/*` |
 
 Common query parameters: `marketplace` (`wb` / `ozon` / `ym`), `account_id`, `date_from` / `date_to`
-(up to 92 days), `as_of`, `limit` / `offset`. Errors follow a uniform envelope:
+(up to 730 days), `as_of`, `limit` / `offset`. Errors follow a uniform envelope:
 `{"detail": "...", "error": {"code": "...", "message": "..."}}`.
 
 </details>
@@ -389,6 +389,7 @@ All settings come from `.env`; the annotated templates are [`.env.example`](.env
 | `LLAMA_CPP_URL`, `LLAMA_CPP_API_KEY`, `LLAMA_CPP_MODEL`, `LLAMA_CPP_TIMEOUT_SECONDS` | Local / self-hosted `llama.cpp` server (`/v1/chat/completions`, API key optional) for rating- and comment-aware review auto-replies |
 | `COMPETITOR_TRACKED_NM_IDS`, `COMPETITOR_TRACKED_OZON_IDS`, `COMPETITOR_TRACKED_KEYWORDS` | Optional competitor tracking |
 | `MARKETPLACE_ACTIONS_ENABLED` | Global kill switch for live bid / price / review changes (default `false`) |
+| `REVIEW_AUTO_REPLY_ACTIONS_ENABLED` | Dedicated kill switch for `llama.cpp` review auto-replies (default `false`) |
 | `HISTORY_ENABLED` | Archive every product-card change and ingested row in `hist_*` (default `true`) |
 
 </details>
@@ -447,7 +448,7 @@ make init ENV=dev
 make lint            # Ruff check
 make format-check    # Ruff format check
 make typecheck       # MyPy, strict mode (backend, workers, collectors, automation, warehouse, scripts, common)
-make migrate-verify  # Verify ClickHouse migration manifest and rollback scripts (0001–0051)
+make migrate-verify  # Verify ClickHouse migration manifest and rollback scripts (0001–0061)
 make test            # pytest: 700+ unit, worker, and ClickHouse/Redis integration tests
 make check-frontend  # npm ci + npm audit + production build of the web UI
 cd frontend && npm test           # Frontend unit tests (node --test)

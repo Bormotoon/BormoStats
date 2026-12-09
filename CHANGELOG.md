@@ -8,22 +8,54 @@
 
 ## [1.5.0] — 2026-12-09
 
-**Опциональные автоматические ответы на отзывы на основе `llama.cpp` с учётом оценки (1–5) и текста комментария (миграция `0058`).**
+**Опциональные автоответы на отзывы на основе `llama.cpp`, коллектор рекламы Wildberries, планирование поставок (прогноз до обнуления и дозаказ), помесячные продажи, расширение окна аналитики до 730 дней, унификация часового пояса `Europe/Moscow` и оркестрация витрин (миграции `0058`, `0060`–`0061`).**
+
+Обновление: сначала сделайте резервную копию ClickHouse (`make backup`), затем примените миграции `0058`, `0060`–`0061` (`make migrate`) и пересоберите стек (`make up`).
 
 ### Добавлено
 
-- **Миграция ClickHouse (`0058_llama_cpp_review_auto_replies`)**:
+- **Автоответы на отзывы на базе `llama.cpp` (миграция `0058_llama_cpp_review_auto_replies`)**:
   - В `dim_review_settings` добавлены колонки `llama_cpp_enabled`, `auto_with_text_enabled` и `text_mode_1..text_mode_5` (с откатом в `rollbacks/0058_llama_cpp_review_auto_replies.sql`); таблица добавлена в `EXPECTED_SCHEMA` (`data_quality.py`).
-- **Двухступенчатый промпт-движок и клиент `llama.cpp` (`common/reviews.py`, `backend/app/services/ai_service.py`)**:
-  - Внедрён системный промпт `REVIEW_SYSTEM_PROMPT` с защитой от prompt-инъекций (`<review>...</review>`) и матрица инструкций `RATING_GUIDELINES` для всех 10 комбинаций `(rating 1..5, has_text True/False)`.
-  - Добавлен режим `llama_cpp`, нормализация URL `_normalize_chat_completions_url`, поддержка работы без `api_key` (`allow_empty_key=True`), фабрика `AiReplyClient.from_env(...)` и очистка `<think>...</think>` / префиксов в `clean_reply`.
-  - В `Settings` и `.env*.example` добавлены `LLAMA_CPP_URL`, `LLAMA_CPP_API_KEY`, `LLAMA_CPP_MODEL`, `LLAMA_CPP_TIMEOUT_SECONDS`.
-- **Хранилище, воркер и API отзывов (`common/review_store.py`, `workers/app/tasks/reviews.py`, `backend/app/services/review_service.py`)**:
-  - `pending_auto_reviews` и `auto_reply_text` поддерживают отзывы как без текста, так и с текстом (`text`, `pros`, `cons`), фиксируя источник `auto_llama_cpp`.
-  - В `/api/v1/reviews/summary`, `/api/v1/reviews/settings` и `/api/v1/reviews/{mp}/{id}/draft` добавлена поддержка `llama_cpp`.
-- **Интерфейс и локализация (`Reviews.jsx`, `SettingsPanel.jsx`, `i18n.jsx`)**:
-  - На вкладке «Автоответы» в `Reviews.jsx` добавлены переключатели `llama_cpp_enabled` и `auto_with_text_enabled` и отдельная матрица режимов для отзывов без комментария и с комментарием.
-  - В боковую панель `SettingsPanel.jsx` добавлен быстрый переключатель автоответов `llama.cpp` с переводами RU/EN.
+  - Двухступенчатый промпт-движок `REVIEW_SYSTEM_PROMPT` с защитой от prompt-инъекций (`<review>...</review>`) и матрица инструкций `RATING_GUIDELINES` для всех 10 комбинаций `(rating 1..5, has_text True/False)`; клиент `llama.cpp` (`LLAMA_CPP_URL`, `LLAMA_CPP_API_KEY`, `LLAMA_CPP_MODEL`, `LLAMA_CPP_TIMEOUT_SECONDS`), отдельный рубильник `REVIEW_AUTO_REPLY_ACTIONS_ENABLED` и Compose-оверлей `infra/docker/docker-compose.llamacpp.yml`.
+  - На вкладке «Автоответы» в `Reviews.jsx` и в `SettingsPanel.jsx` добавлены переключатели `llama.cpp` и режимов ответов на отзывы с комментарием и без (RU/EN).
+- **Коллектор рекламы Wildberries и синхронизация кампаний Ozon (миграция `0060_wb_ads_and_cleanup`)**:
+  - Добавлена миграция `0060_wb_ads_and_cleanup.sql` (+ откат), трансформация `wb_ads_to_stg.sql`, методы промо-API в `WbApiClient`, задачи `wb_campaigns_snapshot` и `wb_ads_daily` в расписании Celery Beat, архивирование истории и обслуживание.
+  - Бэкфилл рекламы WB и Ozon интегрирован в `SyncService`, `AdminService`, `scripts/backfill.py` и `AdminActions.jsx`.
+  - В `OzonPerformanceClient.campaigns()` добавлена пагинация и синхронизация `dim_ad_campaign` в `ozon_campaigns_snapshot`.
+- **Планирование поставок и строковый `product_id` (миграция `0061_supply_and_profit_product_id_string`)**:
+  - В `mrt_supply_planning_daily` и `mrt_profit_daily` тип `product_id` переведён на `String` (миграция `0061` + откат).
+  - В `GET /api/v1/stocks/current`, `stocks.sql` (с CTE `product_totals` по суммарному остатку аккаунта на всех складах) и `Stocks.jsx` добавлены метрики `avg_daily_sales_14d`, `days_until_stockout` и `reorder_qty`.
+- **Помесячные продажи, окно 730 дней и экспорт**:
+  - Лимит окна запросов `MAX_DATE_WINDOW_DAYS` увеличен до `730` дней (`DateRangePicker.jsx` до 730 дней); глобальные фильтры `FiltersBar` + `DateRangePicker` включены на страницах `Economics`, `PnL`, `Taxes` и `SalesMonthly` с сохранением в `Layout.jsx`.
+  - Добавлен эндпоинт `GET /api/v1/sales/monthly` (`sales_monthly.sql`), на который переведена страница `SalesMonthly.jsx`; датасеты `sales_monthly` и `finance_daily` добавлены в `common/exports.py`.
+
+### Изменено и исправлено
+
+- **Оркестрация витрин, чанкание коллекторов и `Europe/Moscow`**:
+  - Перестроение витрин `build_marts_backfill_days` связано цепочкой после `transform_backfill_days` (`chain_marts=True`) для исключения коллизий блокировок `rebuild_pipeline`; во всех backfill-задачах WB/Ozon/YM глубина считается от текущей даты по `Europe/Moscow`.
+  - Реализовано разбиение диапазонов >30/31 дня на чанки в `ozon_cis_buyouts_daily`, `ozon_ads_daily` и `WbApiClient.promotion_fullstats`.
+  - Часовой пояс `Europe/Moscow` и модификатор `FINAL` унифицированы в SQL-трансформациях, витринах, `competitor_collect.py`, `data_quality.py` и правилах `automation/rules/*.yml`.
+- **Юнит-экономика, P&L, Налоги, Воронка и PIM**:
+  - В `ArticleEconomicsService` устранено двойное списание рекламы ЯМ и выполнена безусловная реклассификация маркетинговых расходов ЯМ; добавлена поддержка `YM_ALLOW_BUSINESS_WIDE_ADS` для мультишоп-кабинетов ЯМ; fallback `dim_product_cost` ограничен `organization_id == 'default'`; изолирован кэш `SyncService` между арендаторами.
+  - В `PnlService` исправлены запросы к `raw_wb_sales_report` и `raw_ozon_cis_buyouts`; в `Taxes.jsx` расчёт базы УСН учитывает продажи и возвраты, добавлена карточка `net_accrued`.
+  - В `PimService` добавлен JOIN `dim_product` с `dim_product_pim`, в `Pim.jsx` — URL-кодирование параметров `PATCH`; в воронку `WB`/`YM` добавлены `stock`/`stockFbs` и атрибуция рекламы ЯМ через `raw_ym_ads` + маппинги офферов.
+- **Биддер, загрузка отчётов ЯМ, rate limit и тесты**:
+  - В `parse_wb_campaigns` добавлено извлечение CPM из `autoParams`, `unitedParams` и `params`; `plan_bid_change` поддерживает правила при `current_cpm is None`; в `Bidder.jsx` добавлено уведомление о read-only режиме для Ozon.
+  - В `YmClient._download_report` добавлена валидация URL и ретраи; в `backend/app/core/ratelimit.py` расширен `_ADMIN_PREFIXES` (`/api/v1/sync`, `/pricing`, `/costs`, `/ai`, `/reviews`).
+  - В `tests/integration/conftest.py` добавлена очистка 14 новых таблиц в `TRUNCATE_TABLES` и контрактные тесты `stocks.sql` по нескольким складам.
+
+## [1.4.4] — 2026-12-09
+
+**Самовосстановление исторических данных юнит-экономики Яндекс Маркета, проверка контрактов и исправления конфигурации (миграция `0059`).**
+
+### Исправлено и добавлено
+
+- **Миграция ClickHouse (`0059_rebuild_ym_marts_and_backfill_buyer_price`)**:
+  - Перестроение витрин ЯМ и бэкфилл `buyer_price` / `buyer_revenue` для исторических заказов, многотоварных распределений комиссий и расчётов в `ArticleEconomicsService`, `DailyPnlService`, `mrt_price_current.sql` и `ym_sales_to_stg.sql`.
+- **SQL-схемы, конфигурация и контракты**:
+  - Выровнены запросы `v_offer_cost` и рекламных показателей с актуальной схемой ClickHouse (`funnel.py`, `ArticleEconomicsService`).
+  - В `Settings` (`backend/app/core/config.py`) поддержано пустое значение переменной `REVIEW_AUTO_REPLY_ACTIONS_ENABLED`.
+  - Добавлены контрактные интеграционные тесты `ArticleEconomicsService` и `DailyPnlService` для `wb`, `ozon` и `ym` (`tests/integration/test_sql_contracts.py`, `test_ym_finwhale_repro.py`).
 
 ## [1.4.3] — 2026-12-09
 

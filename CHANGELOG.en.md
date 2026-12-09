@@ -7,22 +7,54 @@ All notable changes to this project are documented here. The project follows
 
 ## [1.5.0] — 2026-12-09
 
-**Optional `llama.cpp`-powered review auto-replies aware of both rating (1–5) and comment text (Migration `0058`).**
+**Optional `llama.cpp` review auto-replies, Wildberries ads collector, supply planning (days-until-stockout & reorder recommendations), monthly sales API, 730-day analytics window, `Europe/Moscow` timezone standardization, and mart rebuild orchestration (Migrations `0058`, `0060`–`0061`).**
+
+Upgrading: take a ClickHouse backup first (`make backup`), then apply migrations `0058`, `0060`–`0061` (`make migrate`) and rebuild the stack (`make up`).
 
 ### Added
 
-- **ClickHouse migration (`0058_llama_cpp_review_auto_replies`)**:
+- **Optional `llama.cpp` Review Auto-Replies (Migration `0058_llama_cpp_review_auto_replies`)**:
   - Added `llama_cpp_enabled`, `auto_with_text_enabled`, and `text_mode_1..text_mode_5` to `dim_review_settings` (with rollback in `rollbacks/0058_llama_cpp_review_auto_replies.sql`); added `dim_review_settings` to `EXPECTED_SCHEMA` (`data_quality.py`).
-- **Two-stage prompt engine & `llama.cpp` client (`common/reviews.py`, `backend/app/services/ai_service.py`)**:
-  - Added `REVIEW_SYSTEM_PROMPT` with `<review>...</review>` prompt-injection isolation and `RATING_GUIDELINES` covering all 10 `(rating 1..5, has_text True/False)` combinations.
-  - Added `llama_cpp` mode, `_normalize_chat_completions_url`, optional `api_key` support (`allow_empty_key=True`), `AiReplyClient.from_env(...)`, and `<think>...</think>` / prefix stripping in `clean_reply`.
-  - Added `LLAMA_CPP_URL`, `LLAMA_CPP_API_KEY`, `LLAMA_CPP_MODEL`, and `LLAMA_CPP_TIMEOUT_SECONDS` to `Settings` and `.env*.example`.
-- **Store, worker & Reviews API (`common/review_store.py`, `workers/app/tasks/reviews.py`, `backend/app/services/review_service.py`)**:
-  - Updated `pending_auto_reviews` and `auto_reply_text` to handle both rating-only and commented reviews (`text`, `pros`, `cons`), recording `auto_llama_cpp` as `reply_source`.
-  - Added `llama_cpp` support to `/api/v1/reviews/summary`, `/api/v1/reviews/settings`, and `/api/v1/reviews/{mp}/{id}/draft`.
-- **Frontend UI & RU/EN i18n (`Reviews.jsx`, `SettingsPanel.jsx`, `i18n.jsx`)**:
-  - Added `llama_cpp_enabled` and `auto_with_text_enabled` toggles plus separate per-rating mode selectors for rating-only and commented reviews in `Reviews.jsx`.
-  - Added a quick `llama.cpp` review auto-reply toggle in `SettingsPanel.jsx` with RU/EN translations.
+  - Two-stage `REVIEW_SYSTEM_PROMPT` with `<review>...</review>` prompt-injection isolation and `RATING_GUIDELINES` for all 10 `(rating 1..5, has_text True/False)` combinations; `llama.cpp` client (`LLAMA_CPP_URL`, `LLAMA_CPP_API_KEY`, `LLAMA_CPP_MODEL`, `LLAMA_CPP_TIMEOUT_SECONDS`), dedicated `REVIEW_AUTO_REPLY_ACTIONS_ENABLED` kill switch, and `infra/docker/docker-compose.llamacpp.yml` overlay.
+  - Added `llama.cpp` toggles and rating-only vs. commented review mode matrices in `Reviews.jsx` and `SettingsPanel.jsx` with RU/EN i18n.
+- **Wildberries Ads Collector & Ozon Campaign Sync (Migration `0060_wb_ads_and_cleanup`)**:
+  - Added migration `0060_wb_ads_and_cleanup.sql` (+ rollback), `wb_ads_to_stg.sql`, `WbApiClient` promotion endpoints, `wb_campaigns_snapshot` and `wb_ads_daily` Celery Beat tasks, history archiving, and maintenance cleanup.
+  - Wired WB and Ozon ads backfill into `SyncService`, `AdminService`, `scripts/backfill.py`, and `AdminActions.jsx`.
+  - Added `OzonPerformanceClient.campaigns()` pagination and `dim_ad_campaign` sync in `ozon_campaigns_snapshot`.
+- **Supply Planning & String `product_id` Migration (Migration `0061_supply_and_profit_product_id_string`)**:
+  - Migrated `product_id` to `String` in `mrt_supply_planning_daily` and `mrt_profit_daily` (`0061` + rollback).
+  - Exposed `avg_daily_sales_14d`, `days_until_stockout`, and `reorder_qty` in `GET /api/v1/stocks/current`, `stocks.sql` (using a `product_totals` CTE across all account warehouses), and `Stocks.jsx`.
+- **Monthly Sales, 730-Day Window & Expanded Exports**:
+  - Raised `MAX_DATE_WINDOW_DAYS` to `730` (`DateRangePicker.jsx` up to 730 days); enabled `FiltersBar` + `DateRangePicker` on `Economics`, `PnL`, `Taxes`, and `SalesMonthly` with global filter persistence in `Layout.jsx`.
+  - Added `GET /api/v1/sales/monthly` (`sales_monthly.sql`) and switched `SalesMonthly.jsx` to it; added `sales_monthly` and `finance_daily` to `common/exports.py`.
+
+### Changed & Fixed
+
+- **Mart Rebuild Orchestration, Collector Chunking & `Europe/Moscow` Alignment**:
+  - Chained `build_marts_backfill_days` after `transform_backfill_days` (`chain_marts=True`) to eliminate `rebuild_pipeline` lock collisions; computed backfill depth relative to `Europe/Moscow` today across WB, Ozon, and YM tasks.
+  - Added >30d/31d date-range chunking in `ozon_cis_buyouts_daily`, `ozon_ads_daily`, and `WbApiClient.promotion_fullstats`.
+  - Standardized `Europe/Moscow` timezone and `FINAL` across SQL transforms, marts, `competitor_collect.py`, `data_quality.py`, and `automation/rules/*.yml`.
+- **Unit Economics, P&L, Taxes, Funnel & PIM**:
+  - Fixed YM ads double-counting and applied unconditional YM ads marketing reclassification in `ArticleEconomicsService`; added `YM_ALLOW_BUSINESS_WIDE_ADS` for multi-shop YM; scoped `dim_product_cost` fallback to `organization_id == 'default'`; isolated `SyncService` tenant cache.
+  - Fixed `PnlService` SQL queries (`raw_wb_sales_report`, `raw_ozon_cis_buyouts`); updated `Taxes.jsx` USN tax base to include sales + returns and added the `net_accrued` card.
+  - Joined `dim_product` with `dim_product_pim` in `PimService` and URL-encoded `PATCH` params in `Pim.jsx`; added `stock`/`stockFbs` to WB/YM funnel finance and YM funnel ads attribution via `raw_ym_ads` + offer mappings.
+- **Bidder, YM Downloads, Rate Limiting & Tests**:
+  - Extracted WB campaign CPM fallbacks (`autoParams`, `unitedParams`, `params`) in `parse_wb_campaigns`; allowed `plan_bid_change` when `current_cpm` is `None`; added Ozon read-only notice in `Bidder.jsx`.
+  - Added URL validation + retries in `YmClient._download_report`; expanded `_ADMIN_PREFIXES` in `ratelimit.py` (`/api/v1/sync`, `/pricing`, `/costs`, `/ai`, `/reviews`).
+  - Added 14 new tables to `TRUNCATE_TABLES` in `tests/integration/conftest.py` and multi-warehouse `stocks.sql` contract tests.
+
+## [1.4.4] — 2026-12-09
+
+**Legacy Yandex Market unit-economics self-healing, SQL contract verification, and config fixes (Migration `0059`).**
+
+### Fixed & Added
+
+- **ClickHouse Migration (`0059_rebuild_ym_marts_and_backfill_buyer_price`)**:
+  - Rebuilt YM marts and backfilled `buyer_price` / `buyer_revenue` for historical orders, multi-SKU fee allocation, and calculations across `ArticleEconomicsService`, `DailyPnlService`, `mrt_price_current.sql`, and `ym_sales_to_stg.sql`.
+- **Schema Alignment, Config & Contract Tests**:
+  - Aligned `v_offer_cost` and ad performance queries with the ClickHouse schema (`funnel.py`, `ArticleEconomicsService`).
+  - Accepted empty `REVIEW_AUTO_REPLY_ACTIONS_ENABLED` in `Settings` (`backend/app/core/config.py`).
+  - Added cross-marketplace contract tests for `ArticleEconomicsService` and `DailyPnlService` across `wb`, `ozon`, and `ym` (`tests/integration/test_sql_contracts.py`, `test_ym_finwhale_repro.py`).
 
 ## [1.4.3] — 2026-12-09
 
