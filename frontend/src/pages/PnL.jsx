@@ -115,7 +115,7 @@ export default function PnL() {
   // gross margin of the whole period: an average of monthly percentages would weigh a
   // month with little revenue as much as the best month
   const avgMargin = netRevenue ? (totalGross / netRevenue) * 100 : 0;
-  const noCosts = pnl.length > 0 && total("cogs_rub") === 0;
+  const noCosts = pnl.length > 0 && totalCogs === 0 && totalRevenue > 0;
 
   return (
     <div className="space-y-4">
@@ -167,7 +167,8 @@ export default function PnL() {
       {noCosts && (
         <div className="rounded-xl border border-[var(--color-warning,orange)]/40 p-3 text-sm">
           Себестоимость товаров не заведена, поэтому прибыль посчитана без неё: это то, что остаётся
-          после всех удержаний маркетплейсов и рекламы. Задайте себестоимость (API <code>/api/v1/costs</code>),
+          после всех удержаний маркетплейсов и рекламы. Задайте себестоимость (раздел{" "}
+          <a href="#/pricing?tab=costs" className="underline font-medium">Цены → Себестоимость</a>),
           и она вычтется автоматически.
         </div>
       )}

@@ -118,8 +118,8 @@ export default function DateRangePicker({ dateFrom, dateTo, onChange }) {
           <button type="button" onClick={() => choosePreset(7)}>7{text.days}</button>
           <button type="button" onClick={() => choosePreset(28)}>4{text.weeks}</button>
           <button type="button" onClick={() => choosePreset('quarter')}>3{text.months}</button>
-          <form onSubmit={e => { e.preventDefault(); const days = Number(custom); if (Number.isInteger(days) && days > 0 && days <= 36500) choosePreset(days); }}>
-            <input aria-label={text.custom} type="number" min="1" max="36500" placeholder={`42${text.days}`} value={custom} onChange={e => setCustom(e.target.value)} />
+          <form onSubmit={e => { e.preventDefault(); const days = Number(custom); if (Number.isInteger(days) && days > 0 && days <= 730) choosePreset(days); }}>
+            <input aria-label={text.custom} type="number" min="1" max="730" placeholder={`42${text.days}`} value={custom} onChange={e => setCustom(e.target.value)} />
           </form>
         </div>
       </aside>

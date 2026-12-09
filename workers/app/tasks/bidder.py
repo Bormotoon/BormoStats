@@ -94,12 +94,12 @@ def current_cpm(client: Client, rule: BidRule) -> float | None:
 
 
 def plan_bid_change(rule: BidRule, current: float | None) -> PlannedAction | None:
-    if current is None or rule.target_cpm <= 0:
+    if rule.target_cpm <= 0:
         return None
     new_cpm = rule.target_cpm
     if rule.max_cpm > 0:
         new_cpm = min(new_cpm, rule.max_cpm)
-    if abs(new_cpm - current) < MIN_BID_DELTA:
+    if current is not None and abs(new_cpm - current) < MIN_BID_DELTA:
         return None
     return PlannedAction(
         organization_id=rule.organization_id,

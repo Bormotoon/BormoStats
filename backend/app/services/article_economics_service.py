@@ -1556,6 +1556,19 @@ class ArticleEconomicsService:
                         engines[("ym", aid_val)].raw_total -= amt
                         ym_ads_linked_by_acc[aid_val] += amt
 
+                for aid_val in ym_accounts:
+                    linked = ym_ads_linked_by_acc[aid_val]
+                    if aid_val in reconciled_ym and linked:
+                        reclass = min(
+                            max(
+                                ZERO,
+                                engines[("ym", aid_val)].rows["unallocated"]["marketing"],
+                            ),
+                            linked,
+                        )
+                        engines[("ym", aid_val)].rows["unallocated"]["marketing"] -= reclass
+                        engines[("ym", aid_val)].raw_total += reclass
+
                 ym_total_ads_sql = (
                     "SELECT account_id, sum(cost) AS total_cost FROM mrt_ads_daily FINAL "
                     "WHERE marketplace = 'ym' AND account_id IN {ym_accounts:Array(String)} "
@@ -1572,15 +1585,6 @@ class ArticleEconomicsService:
                     fin_unalloc_mkt = ym_fin_unalloc_marketing[aid_val]
                     linked = ym_ads_linked_by_acc[aid_val]
                     if aid_val in reconciled_ym:
-                        if linked:
-                            reclass = min(
-                                max(
-                                    ZERO, engines[("ym", aid_val)].rows["unallocated"]["marketing"]
-                                ),
-                                linked,
-                            )
-                            engines[("ym", aid_val)].rows["unallocated"]["marketing"] -= reclass
-                            engines[("ym", aid_val)].raw_total += reclass
                         covered = fin_sku_mkt + max(fin_unalloc_mkt, linked)
                         excess = max(ZERO, tot_ads - covered)
                         if excess:

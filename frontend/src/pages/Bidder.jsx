@@ -235,7 +235,7 @@ export default function Bidder() {
 
 
                 <div className="flex flex-col gap-2">
-                  {campaign.marketplace !== "ym" && <label className="text-xs font-semibold text-[var(--color-on-surface-variant)]">
+                  {campaign.marketplace === "wb" && <label className="text-xs font-semibold text-[var(--color-on-surface-variant)]">
                     Артикул WB (nm_id) для ставки
                     <input
                       type="text"
@@ -248,6 +248,11 @@ export default function Bidder() {
                       className="mt-1 w-full px-2 py-1 rounded border border-[var(--color-outline)] bg-[var(--color-surface)] text-sm font-mono"
                     />
                   </label>}
+                  {campaign.marketplace === "ozon" && (
+                    <div className="text-xs text-[var(--color-on-surface-variant)] bg-[var(--color-surface-container)] rounded px-2.5 py-2">
+                      Управление ставками Ozon Performance через API находится в режиме чтения.
+                    </div>
+                  )}
                   <DryRunToggle rule={rule} disabled={isSaving} onChange={(v) => upsertRule(campaign, "dry_run", v)} />
                 </div>
 

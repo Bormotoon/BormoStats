@@ -250,6 +250,37 @@ def build_wb_products(
     return documents
 
 
+def _extract_wb_campaign_cpm(item: dict[str, Any]) -> float | None:
+    if item.get("cpm") is not None:
+        return float(item["cpm"])
+    auto_params = item.get("autoParams")
+    if isinstance(auto_params, dict):
+        if auto_params.get("cpm") is not None:
+            return float(auto_params["cpm"])
+        nm_cpm = auto_params.get("nmCPM")
+        if (
+            isinstance(nm_cpm, list)
+            and nm_cpm
+            and isinstance(nm_cpm[0], dict)
+            and nm_cpm[0].get("cpm") is not None
+        ):
+            return float(nm_cpm[0]["cpm"])
+    united = item.get("unitedParams")
+    if isinstance(united, list) and united and isinstance(united[0], dict):
+        for key in ("searchCPM", "catalogCPM"):
+            if united[0].get(key) is not None:
+                return float(united[0][key])
+    params = item.get("params")
+    if (
+        isinstance(params, list)
+        and params
+        and isinstance(params[0], dict)
+        and params[0].get("price") is not None
+    ):
+        return float(params[0]["price"])
+    return None
+
+
 def parse_wb_campaigns(
     records: list[dict[str, Any]], *, account_id: str = "default"
 ) -> list[dict[str, Any]]:
@@ -269,7 +300,7 @@ def parse_wb_campaigns(
         else:
             status = str(raw_status or "unknown")
         daily_budget = item.get("dailyBudget")
-        cpm = item.get("cpm")
+        cpm = _extract_wb_campaign_cpm(item)
         rows.append(
             {
                 "campaign_id": str(cid),
@@ -278,7 +309,7 @@ def parse_wb_campaigns(
                 "title": str(item.get("name") or item.get("campaignName") or f"WB #{cid}"),
                 "status": status,
                 "daily_budget": float(daily_budget) if daily_budget is not None else None,
-                "current_cpm": float(cpm) if cpm is not None else None,
+                "current_cpm": cpm,
                 "current_cpc": None,
                 "created_at": now,
                 "updated_at": now,

@@ -6,14 +6,18 @@ import { request, subscribeSettings, getSettings } from "../utils/api.js";
 const STALE_AFTER_MS = 2 * 60 * 60 * 1000;
 
 const PAGE_SCOPE = {
+  "/dashboard": { label: "Сводка", marts: ["mrt_sales_daily", "mrt_finance_daily", "mrt_ads_daily"], sources: ["ym_orders", "ym_finance", "ym_ads"] },
   "/finance": { label: "Финансы", marts: ["mrt_finance_daily"], sources: ["ym_finance", "united-netting"] },
   "/pnl": { label: "P&L", marts: ["mrt_finance_daily", "mrt_sales_daily"], sources: ["ym_finance", "united-netting", "ym_orders"] },
   "/sales": { label: "Продажи", marts: ["mrt_sales_daily"], sources: ["ym_orders"] },
-  "/sales-monthly": { label: "Продажи по месяцам", marts: ["mrt_sales_daily"], sources: ["ym_orders"] },
+  "/salesMonthly": { label: "Продажи по месяцам", marts: ["mrt_sales_daily"], sources: ["ym_orders"] },
   "/ads": { label: "Реклама", marts: ["mrt_ads_daily"], sources: ["ym_ads", "shows-boost"] },
   "/economics": { label: "Экономика по артикулам", marts: ["mrt_sales_daily", "mrt_finance_daily", "mrt_ads_daily"], sources: ["ym_orders", "ym_finance", "ym_ads"] },
   "/stocks": { label: "Остатки", marts: ["mrt_stock_daily"], sources: ["ym_stocks"] },
   "/funnel": { label: "Воронка", marts: ["mrt_funnel_daily"], sources: ["ym_funnel"] },
+  "/taxes": { label: "Налоги", marts: ["mrt_finance_daily", "mrt_sales_daily"], sources: ["ym_finance", "ym_orders"] },
+  "/pricing": { label: "Цены и себестоимость", marts: ["mrt_sales_daily", "mrt_stock_daily"], sources: ["ym_orders", "ym_stocks"] },
+  "/abcXyz": { label: "ABC/XYZ анализ", marts: ["mrt_abc_xyz_analysis", "mrt_sales_daily"], sources: ["ym_orders"] },
 };
 
 function latest(marts, allowedTables) {

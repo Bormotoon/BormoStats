@@ -652,6 +652,114 @@ class ArticleEconomicsTests(unittest.TestCase):
         self.assertAlmostEqual(row["acquiring"], 15.0, places=2)
         self.assertAlmostEqual(row["logistics"], 50.0, places=2)
 
+    def test_ym_ads_reclass_runs_even_when_mrt_ads_daily_empty(self):
+        class MockResult:
+            def __init__(self, rows=(), result_rows=()):
+                self._rows = rows
+                self.result_rows = result_rows or rows
+
+            def named_results(self):
+                return iter(self._rows)
+
+        class MockYmEmptyMartCH:
+            def query(self, sql, **kwargs):
+                if "FROM dim_account" in sql:
+                    return MockResult(result_rows=[("ym", "ym1")])
+                if (
+                    "FROM v_offer_cost" in sql
+                    or "FROM dim_offer_cost" in sql
+                    or "FROM dim_product_cost" in sql
+                ):
+                    return MockResult(result_rows=[])
+                if "FROM dim_product" in sql:
+                    return MockResult(
+                        [
+                            {
+                                "marketplace": "ym",
+                                "account_id": "ym1",
+                                "product_id": "101",
+                                "offer_id": "OFF-1",
+                                "title": "YM Product",
+                                "image_url": None,
+                            }
+                        ]
+                    )
+                if "FROM raw_ym_ads" in sql:
+                    return MockResult([{"account_id": "ym1", "sku": "101", "cost": 100.0}])
+                if (
+                    "FROM raw_ym_offer_mappings" in sql
+                    or "FROM raw_ym_orders" in sql
+                    or "FROM raw_ym_order_stats" in sql
+                ):
+                    return MockResult(result_rows=[])
+                if "FROM raw_ym_finance" in sql:
+                    return MockResult(
+                        [
+                            {
+                                "account_id": "ym1",
+                                "transaction_id": "t-boost",
+                                "event_date": date(2026, 9, 1),
+                                "order_id": None,
+                                "offer_id": "",
+                                "transaction_type": "charge",
+                                "service_type": "BOOST_OF_SALES",
+                                "amount": -100.0,
+                                "payout": 0.0,
+                            }
+                        ]
+                    )
+                if "FROM stg_sales AS s FINAL" in sql:
+                    return MockResult(
+                        [
+                            {
+                                "day": date(2026, 9, 1),
+                                "account_id": "ym1",
+                                "product_id": "101",
+                                "sales_qty": 1,
+                                "sales_rub": 1000.0,
+                                "buyer_sales_rub": 1000.0,
+                                "missing_buyer_sales": 0,
+                                "returns_qty": 0,
+                                "returns_rub": 0.0,
+                                "buyer_returns_rub": 0.0,
+                                "missing_buyer_returns": 0,
+                                "est_commission": 0.0,
+                                "est_acquiring": 0.0,
+                                "est_logistics": 0.0,
+                                "commission_pct": 0.0,
+                                "acquiring_rub": 0.0,
+                                "logistics_rub": 0.0,
+                            }
+                        ]
+                    )
+                if "FROM mrt_finance_daily" in sql:
+                    return MockResult(
+                        [
+                            {
+                                "account_id": "ym1",
+                                "total_net_accrued": -100.0,
+                                "fin_days": 1,
+                                "last_day": date(2026, 9, 1),
+                            }
+                        ]
+                    )
+                if "FROM mrt_ads_daily" in sql:
+                    return MockResult([])
+                if (
+                    "FROM sys_task_runs" in sql
+                    or "FROM dim_additional_expense" in sql
+                    or "FROM stg_sales" in sql
+                ):
+                    return MockResult(result_rows=[])
+                return MockResult(result_rows=[])
+
+        res = ArticleEconomicsService(MockYmEmptyMartCH(), "default").build(
+            date(2026, 9, 1), date(2026, 9, 1), marketplace="ym"
+        )
+        row = next(r for r in res["items"] if r["sku"] == "101")
+        self.assertAlmostEqual(row["marketing"], 100.0, places=2)
+        self.assertAlmostEqual(res["total"]["marketing"], 100.0, places=2)
+
 
 if __name__ == "__main__":
     unittest.main()

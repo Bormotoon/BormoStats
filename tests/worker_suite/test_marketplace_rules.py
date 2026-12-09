@@ -56,7 +56,11 @@ def test_bid_plan_clamps_to_max_and_skips_noops() -> None:
     assert action is not None
     assert action.after_value == 200.0 and action.before_value == 150.0
     assert plan_bid_change(_bid_rule(), current=200.0) is None
-    assert plan_bid_change(_bid_rule(), current=None) is None
+    none_current = plan_bid_change(_bid_rule(), current=None)
+    assert none_current is not None
+    assert none_current.before_value is None
+    assert none_current.after_value == 200.0
+    assert plan_bid_change(_bid_rule(target_cpm=0.0), current=None) is None
 
 
 NOW = datetime(2026, 10, 17, 12, 0, tzinfo=UTC)

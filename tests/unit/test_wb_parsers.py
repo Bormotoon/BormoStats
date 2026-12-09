@@ -2,7 +2,13 @@ from __future__ import annotations
 
 from datetime import date, datetime
 
-from collectors.wb.parsers import parse_funnel, parse_orders, parse_sales, parse_stocks
+from collectors.wb.parsers import (
+    parse_funnel,
+    parse_orders,
+    parse_sales,
+    parse_stocks,
+    parse_wb_campaigns,
+)
 
 
 def test_parse_sales_marks_return_rows() -> None:
@@ -209,3 +215,28 @@ def test_parse_stocks_maps_wb_warehouses_report_rows() -> None:
     # one row per size: warehouses are summed and the warehouse becomes ambiguous
     assert by_chrt[333]["amount"] == 7
     assert by_chrt[333]["warehouse_id"] is None
+
+
+def test_parse_wb_campaigns_extracts_cpm_fallbacks() -> None:
+    rows = parse_wb_campaigns(
+        [
+            {"advertId": 1, "status": 9, "cpm": 120},
+            {"advertId": 2, "status": 9, "autoParams": {"cpm": 230}},
+            {"advertId": 3, "status": 11, "autoParams": {"nmCPM": [{"nm": 10, "cpm": 340}]}},
+            {"advertId": 4, "status": 9, "unitedParams": [{"searchCPM": 450}]},
+            {"advertId": 5, "status": 9, "unitedParams": [{"catalogCPM": 560}]},
+            {"advertId": 6, "status": 7, "params": [{"price": 670}]},
+            {"advertId": 7, "status": 9},
+        ],
+        account_id="wb-1",
+    )
+    by_id = {r["campaign_id"]: r["current_cpm"] for r in rows}
+    assert by_id == {
+        "1": 120.0,
+        "2": 230.0,
+        "3": 340.0,
+        "4": 450.0,
+        "5": 560.0,
+        "6": 670.0,
+        "7": None,
+    }

@@ -15,7 +15,7 @@ export default function SalesMonthly() {
 
   const effectiveQuery = searchParams.get("dateFrom")
     ? query
-    : { ...query, date_from: isoDay(-365) };
+    : { ...query, date_from: isoDay(-364) };
 
   useEffect(() => {
     let cancelled = false;

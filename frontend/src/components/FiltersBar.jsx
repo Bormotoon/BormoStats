@@ -36,7 +36,8 @@ export default function FiltersBar({ pageId }) {
   if (pageId === "taskRuns") return <TaskRunsLimit searchParams={searchParams} setSearchParams={setSearchParams} t={t} />;
   if (!PERIOD_PAGES.has(pageId)) return null;
 
-  const dateFrom = searchParams.get("dateFrom") || isoDay(DEFAULT_DATE_FROM_OFFSET);
+  const defaultFrom = pageId === "salesMonthly" ? isoDay(-364) : isoDay(DEFAULT_DATE_FROM_OFFSET);
+  const dateFrom = searchParams.get("dateFrom") || defaultFrom;
   const dateTo = searchParams.get("dateTo") || isoDay(0);
   const today = isoDay(0);
 
