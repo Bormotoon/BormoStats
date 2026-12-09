@@ -348,6 +348,14 @@ def test_normalize_report_row_handles_none_keys_and_logs_without_secrets(
     with pytest.raises(YmReportValidationError):
         parse_shows_sales([{"DAY": None, "OFFER_ID": "13003HR"}], "run-1", "149161721")
 
+    for raw_day in ("07-11-2026", "07.11.2026"):
+        parsed_day = parse_shows_sales(
+            [{"DAY": raw_day, "OFFER_ID": "13003HR", "SHOWS": "10"}],
+            "run-1",
+            "149161721",
+        )
+        assert parsed_day[0]["day"].isoformat() == "2026-11-07"
+
     captured = capsys.readouterr()
     assert "Api-Key" not in captured.out + captured.err
 

@@ -33,11 +33,21 @@ for credential_key in MARKETPLACE_CREDENTIAL_KEYS:
     if credential_key in os.environ:
         os.environ[credential_key] = configured_credential(os.environ[credential_key])
 
+_redis_password = os.getenv("REDIS_PASSWORD", "")
+_redis_username = os.getenv("REDIS_USERNAME", "")
 REDIS_URL = build_redis_url(
-    os.getenv("REDIS_URL", "redis://localhost:6379/0"),
-    os.getenv("REDIS_PASSWORD", ""),
-    os.getenv("REDIS_USERNAME", ""),
+    os.getenv("CELERY_BROKER_URL") or os.getenv("REDIS_URL") or "redis://localhost:6379/0",
+    _redis_password,
+    _redis_username,
 )
+if os.getenv("CELERY_BROKER_URL"):
+    os.environ["CELERY_BROKER_URL"] = REDIS_URL
+if os.getenv("CELERY_RESULT_BACKEND"):
+    os.environ["CELERY_RESULT_BACKEND"] = build_redis_url(
+        os.environ["CELERY_RESULT_BACKEND"],
+        _redis_password,
+        _redis_username,
+    )
 METRICS_ROLE = detect_metrics_role()
 # Longest webhook retry countdown is one hour; Redis must not re-deliver ETA tasks early.
 VISIBILITY_TIMEOUT_SECONDS = 2 * 3600

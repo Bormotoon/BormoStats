@@ -387,6 +387,21 @@ def _split_ads_cash_and_bonuses(record: dict[str, Any]) -> tuple[float, float, f
     return cost_cash, cost_bonuses, bonus_accrued, bonus_compensated
 
 
+def _parse_report_day(day_value: Any) -> date | None:
+    raw = str(day_value).strip()[:10]
+    if not raw:
+        return None
+    try:
+        return date.fromisoformat(raw)
+    except ValueError:
+        for fmt in ("%d.%m.%Y", "%d-%m-%Y", "%Y/%m/%d"):
+            try:
+                return datetime.strptime(raw, fmt).date()
+            except ValueError:
+                continue
+    return None
+
+
 def _report_rows(
     records: list[dict[str, Any]], run_id: str, account_id: str, kind: str
 ) -> list[dict[str, Any]]:
@@ -414,26 +429,22 @@ def _report_rows(
                 expected_type="date|str",
                 actual_type=type(day_value).__name__,
             )
-        try:
-            day = date.fromisoformat(str(day_value)[:10])
-        except ValueError:
-            try:
-                day = datetime.strptime(str(day_value)[:10], "%d.%m.%Y").date()
-            except ValueError:
-                LOGGER.warning(
-                    "ym_report_invalid_date",
-                    report_type=kind,
-                    parameter="day",
-                    expected_type="ISO8601|dd.mm.yyyy",
-                    actual_type=type(day_value).__name__,
-                )
-                raise YmReportValidationError(
-                    f"Yandex report row has invalid date: {day_value!r}",
-                    report_type=kind,
-                    parameter="day",
-                    expected_type="ISO8601|dd.mm.yyyy",
-                    actual_type=type(day_value).__name__,
-                ) from None
+        day = _parse_report_day(day_value)
+        if day is None:
+            LOGGER.warning(
+                "ym_report_invalid_date",
+                report_type=kind,
+                parameter="day",
+                expected_type="ISO8601|dd.mm.yyyy|dd-mm-yyyy",
+                actual_type=type(day_value).__name__,
+            )
+            raise YmReportValidationError(
+                f"Yandex report row has invalid date: {day_value!r}",
+                report_type=kind,
+                parameter="day",
+                expected_type="ISO8601|dd.mm.yyyy|dd-mm-yyyy",
+                actual_type=type(day_value).__name__,
+            )
         cost_cash_rub, cost_bonuses, bonus_accrued, bonus_compensated = (
             _split_ads_cash_and_bonuses(record) if kind == "ads" else (0.0, 0.0, 0.0, 0.0)
         )
