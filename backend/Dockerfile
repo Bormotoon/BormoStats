@@ -34,7 +34,7 @@ COPY --chown=app:app workers/ ./workers/
 COPY --chown=app:app collectors/ ./collectors/
 COPY --chown=app:app warehouse/ ./warehouse/
 COPY --chown=app:app automation/ ./automation/
-# scripts/ excluded via .dockerignore (operational tools only)
+COPY --chown=app:app scripts/ ./scripts/
 
 # Copy built frontend from stage 1
 COPY --from=frontend-builder --chown=app:app /build/dist ./backend/app/ui/dist

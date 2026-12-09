@@ -19,6 +19,47 @@ ensure_proxy_tls_certs() {
   NGINX_CERT_DIR="$NGINX_CERT_DIR" bash "$ROOT_DIR/scripts/gen_tls_cert.sh"
 }
 
+run_init_env() {
+  if command -v "$PYTHON_BIN" >/dev/null 2>&1; then
+    "$PYTHON_BIN" "$ROOT_DIR/scripts/init_env.py" --env "${ENV:-dev}" --output "$ENV_FILE"
+  else
+    local env_dir env_base
+    env_dir="$(dirname "$ENV_FILE")"
+    env_base="$(basename "$ENV_FILE")"
+    mkdir -p "$env_dir"
+    docker run --rm \
+      -v "$ROOT_DIR:/app:ro" \
+      -v "$env_dir:/envdir" \
+      -w /app \
+      python:3.14.10-slim-trixie \
+      python3 /app/scripts/init_env.py --env "${ENV:-dev}" --output "/envdir/$env_base"
+  fi
+}
+
+run_check_tokens() {
+  local need_httpx=1
+  local arg
+  for arg in "$@"; do
+    if [[ "$arg" == "--skip-api" ]]; then
+      need_httpx=0
+      break
+    fi
+  done
+
+  if command -v "$PYTHON_BIN" >/dev/null 2>&1; then
+    if [[ "$need_httpx" == "0" ]]; then
+      if "$PYTHON_BIN" -c "import sys; sys.exit(0 if sys.version_info >= (3, 10) else 1)" >/dev/null 2>&1; then
+        "$PYTHON_BIN" "$ROOT_DIR/scripts/check_tokens.py" "$@"
+        return
+      fi
+    elif "$PYTHON_BIN" -c "import httpx" >/dev/null 2>&1; then
+      "$PYTHON_BIN" "$ROOT_DIR/scripts/check_tokens.py" "$@"
+      return
+    fi
+  fi
+  compose_cmd run --rm --no-deps backend python /app/scripts/check_tokens.py "$@"
+}
+
 wait_for_service() {
   local service="$1"
   local timeout_seconds="$2"
@@ -39,28 +80,6 @@ wait_for_service() {
     if (( now - started_at >= timeout_seconds )); then
       echo "Timed out waiting for service '$service' health"
       compose_cmd ps
-      return 1
-    fi
-    sleep 2
-  done
-}
-
-wait_for_clickhouse_http_endpoint() {
-  local host="$1"
-  local port="$2"
-  local timeout_seconds="$3"
-  local started_at now
-
-  started_at="$(date +%s)"
-  while true; do
-    if wget -qO- "http://${host}:${port}/ping" 2>/dev/null | grep -q "^Ok"; then
-      echo "ClickHouse HTTP endpoint is reachable at ${host}:${port}"
-      return 0
-    fi
-
-    now="$(date +%s)"
-    if (( now - started_at >= timeout_seconds )); then
-      echo "Timed out waiting for ClickHouse HTTP endpoint at ${host}:${port}"
       return 1
     fi
     sleep 2
@@ -92,11 +111,50 @@ check_host_port_conflict() {
   fi
 }
 
+print_setup_banner_if_needed() {
+  local tls_port server_name setup_url response
+  tls_port="${BACKEND_TLS_HOST_PORT:-18443}"
+  server_name="${TLS_SERVER_NAME:-localhost}"
+  setup_url="https://127.0.0.1:${tls_port}/api/v1/auth/setup"
+  response=""
+
+  if command -v curl >/dev/null 2>&1; then
+    response="$(curl -fsSk --max-time 3 "$setup_url" 2>/dev/null || true)"
+  elif command -v "$PYTHON_BIN" >/dev/null 2>&1; then
+    response="$("$PYTHON_BIN" - "$setup_url" <<'PY' 2>/dev/null || true
+import ssl
+import sys
+import urllib.request
+
+ctx = ssl._create_unverified_context()
+with urllib.request.urlopen(sys.argv[1], timeout=3.0, context=ctx) as resp:
+    print(resp.read().decode("utf-8", errors="replace"))
+PY
+)"
+  fi
+
+  if [[ "$response" == *'"required":true'* || "$response" == *'"required": true'* ]]; then
+    echo ""
+    echo "╔══════════════════════════════════════════════════════════════════════════╗"
+    echo "║  ПЕРВЫЙ ЗАПУСК BORMOSTATS: СОЗДАНИЕ АККАУНТА ВЛАДЕЛЬЦА                   ║"
+    echo "╠══════════════════════════════════════════════════════════════════════════╣"
+    echo "║  1. Откройте веб-интерфейс в браузере:                                   ║"
+    echo "║     https://${server_name}:${tls_port}/ui/"
+    echo "║  2. Если браузер предупредит о самоподписанном сертификате — нажмите     ║"
+    echo "║     «Дополнительно» -> «Перейти на сайт» (это локальный HTTPS-ключ).     ║"
+    echo "║  3. Вставьте ключ установки (ADMIN_API_KEY из файла .env):               ║"
+    echo "║     ${ADMIN_API_KEY:-<см. ADMIN_API_KEY в .env>}"
+    echo "╚══════════════════════════════════════════════════════════════════════════╝"
+    echo ""
+  fi
+}
+
 if [[ ! -f "$ENV_FILE" ]]; then
-  "$PYTHON_BIN" "$ROOT_DIR/scripts/init_env.py" --env "${ENV:-dev}" --output "$ENV_FILE"
+  run_init_env
 fi
 
 set -a
+# shellcheck disable=SC1090
 source "$ENV_FILE"
 set +a
 export APP_ENV_FILE="$(realpath -- "$ENV_FILE")"
@@ -105,17 +163,10 @@ STACK_NAME="${STACK_NAME:-bormostats}"
 BACKEND_HOST_PORT="${BACKEND_HOST_PORT:-18080}"
 BACKEND_TLS_HOST_PORT="${BACKEND_TLS_HOST_PORT:-18443}"
 METABASE_HOST_PORT="${METABASE_HOST_PORT:-13000}"
-BOOTSTRAP_CH_HOST="${BOOTSTRAP_CH_HOST:-127.0.0.1}"
 BOOTSTRAP_CH_PORT="${BOOTSTRAP_CH_PORT:-${CH_HTTP_HOST_PORT:-18123}}"
-BOOTSTRAP_CH_ADMIN_USER="${BOOTSTRAP_CH_ADMIN_USER:-default}"
-BOOTSTRAP_CH_ADMIN_PASSWORD="${BOOTSTRAP_CH_ADMIN_PASSWORD:-}"
 
 echo "Validating required secrets and runtime config..."
-"$PYTHON_BIN" "$ROOT_DIR/scripts/check_tokens.py" --skip-api
-if ! "$PYTHON_BIN" -c 'import clickhouse_connect' >/dev/null 2>&1; then
-  echo "Bootstrap needs clickhouse-connect. Install the project requirements in .venv first." >&2
-  exit 1
-fi
+run_check_tokens --skip-api
 
 ensure_proxy_tls_certs
 
@@ -123,27 +174,6 @@ check_host_port_conflict "$BACKEND_HOST_PORT" "proxy-http"
 check_host_port_conflict "$BACKEND_TLS_HOST_PORT" "proxy-https"
 check_host_port_conflict "$METABASE_HOST_PORT" "metabase"
 check_host_port_conflict "$BOOTSTRAP_CH_PORT" "clickhouse-http"
-
-run_python_with_bootstrap_admin_ch() {
-  APP_CH_USER="$CH_USER" \
-  APP_CH_PASSWORD="$CH_PASSWORD" \
-  APP_CH_DB="$CH_DB" \
-  APP_CH_RO_USER="${CH_RO_USER:-}" \
-  APP_CH_RO_PASSWORD="${CH_RO_PASSWORD:-}" \
-  CH_HOST="$BOOTSTRAP_CH_HOST" \
-  CH_PORT="$BOOTSTRAP_CH_PORT" \
-  CH_USER="$BOOTSTRAP_CH_ADMIN_USER" \
-  CH_PASSWORD="$BOOTSTRAP_CH_ADMIN_PASSWORD" \
-  "$PYTHON_BIN" "$@"
-}
-
-run_python_with_app_ch() {
-  CH_HOST="$BOOTSTRAP_CH_HOST" \
-  CH_PORT="$BOOTSTRAP_CH_PORT" \
-  CH_USER="$CH_USER" \
-  CH_PASSWORD="$CH_PASSWORD" \
-  "$PYTHON_BIN" "$@"
-}
 
 echo "Starting infrastructure services..."
 if ! compose_cmd up -d --build clickhouse redis; then
@@ -153,60 +183,12 @@ fi
 
 wait_for_service clickhouse 180
 wait_for_service redis 120
-wait_for_clickhouse_http_endpoint "$BOOTSTRAP_CH_HOST" "$BOOTSTRAP_CH_PORT" 120
 
-echo "Provisioning ClickHouse application users..."
-run_python_with_bootstrap_admin_ch "$ROOT_DIR/scripts/provision_clickhouse_users.py"
-
-echo "Applying ClickHouse migrations..."
-cd "$ROOT_DIR"
-echo "Using bootstrap ClickHouse endpoint: ${BOOTSTRAP_CH_HOST}:${BOOTSTRAP_CH_PORT}"
-run_python_with_app_ch warehouse/apply_migrations.py
-
-echo "Checking required warehouse tables..."
-CH_HOST="$BOOTSTRAP_CH_HOST" CH_PORT="$BOOTSTRAP_CH_PORT" CH_USER="$CH_USER" CH_PASSWORD="$CH_PASSWORD" "$PYTHON_BIN" - <<'PY'
-import os
-import sys
-
-import clickhouse_connect
-
-required_tables = {
-    "sys_watermarks",
-    "sys_task_runs",
-    "dim_marketplace",
-    "dim_account",
-    "dim_product",
-}
-
-client = clickhouse_connect.get_client(
-    host=os.getenv("CH_HOST", "localhost"),
-    port=int(os.getenv("CH_PORT", "8123")),
-    username=os.getenv("CH_USER", "default"),
-    password=os.getenv("CH_PASSWORD", ""),
-    database=os.getenv("CH_DB", "mp_analytics"),
-)
-try:
-    rows = client.query(
-        """
-        SELECT name
-        FROM system.tables
-        WHERE database = %(database)s
-          AND name IN %(names)s
-        """,
-        parameters={
-            "database": os.getenv("CH_DB", "mp_analytics"),
-            "names": tuple(sorted(required_tables)),
-        },
-    ).result_rows
-    existing = {str(row[0]) for row in rows}
-    missing = sorted(required_tables - existing)
-    if missing:
-        print(f"Missing required tables: {missing}")
-        raise SystemExit(1)
-    print("Warehouse schema checks passed.")
-finally:
-    client.close()
-PY
+echo "Provisioning ClickHouse users and applying migrations via migrator..."
+if ! compose_cmd run --rm --build migrator; then
+  echo "migrator build failed; retrying with classic builder fallback..."
+  COMPOSE_DOCKER_CLI_BUILD=0 DOCKER_BUILDKIT=0 compose_cmd run --rm --build migrator || compose_cmd run --rm migrator
+fi
 
 echo "Starting application services..."
 if ! compose_cmd up -d --build backend worker beat metabase proxy; then
@@ -223,13 +205,14 @@ echo "Running API token smoke checks..."
 if [[ "${BOOTSTRAP_SKIP_TOKEN_CHECKS:-0}" == "1" ]]; then
   echo "Skipping outbound API smoke checks because BOOTSTRAP_SKIP_TOKEN_CHECKS=1."
 else
-  if ! "$PYTHON_BIN" "$ROOT_DIR/scripts/check_tokens.py"; then
+  if ! run_check_tokens; then
     echo "Warning: marketplace API checks failed; configure credentials and run make check-tokens."
   fi
 fi
 
 echo "Running backend health checks..."
-"$PYTHON_BIN" - <<'PY'
+if command -v "$PYTHON_BIN" >/dev/null 2>&1; then
+  "$PYTHON_BIN" - <<'PY'
 import json
 import os
 import ssl
@@ -245,7 +228,7 @@ def check(url: str, *, insecure_tls: bool = False) -> None:
     for attempt in range(1, attempts + 1):
         try:
             context = ssl._create_unverified_context() if insecure_tls else None
-            with urllib.request.urlopen(url, timeout=15.0, context=context) as response:  # noqa: S310
+            with urllib.request.urlopen(url, timeout=15.0, context=context) as response:
                 if response.status != 200:
                     raise RuntimeError(f"{url} returned status={response.status}")
                 payload = json.loads(response.read().decode("utf-8"))
@@ -264,5 +247,10 @@ backend_tls_port = os.getenv("BACKEND_TLS_HOST_PORT", "18443")
 check(f"http://localhost:{backend_port}/health", insecure_tls=True)
 check(f"https://localhost:{backend_tls_port}/ready", insecure_tls=True)
 PY
+else
+  curl -fsSk "http://localhost:${BACKEND_HOST_PORT}/health" >/dev/null
+  curl -fsSk "https://localhost:${BACKEND_TLS_HOST_PORT}/ready" >/dev/null
+fi
 
+print_setup_banner_if_needed
 echo "Bootstrap finished successfully."

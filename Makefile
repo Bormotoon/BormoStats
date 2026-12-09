@@ -1,4 +1,4 @@
-.PHONY: help init up down logs ps migrate migrate-status migrate-verify migrate-rollback bootstrap lint format format-check typecheck test check check-frontend lock check-tokens perf-smoke docker-config frontend install run run-backend run-worker run-beat install-systemd backup restore-check
+.PHONY: help init up upgrade down logs ps migrate migrate-status migrate-verify migrate-rollback bootstrap lint format format-check typecheck test check check-frontend lock check-tokens perf-smoke docker-config frontend install run run-backend run-worker run-beat install-systemd backup restore-check
 
 STACK_NAME ?= bormostats
 ENV ?= dev
@@ -13,11 +13,12 @@ MYPY_BIN := $(if $(wildcard $(VENV_BIN)/mypy),$(VENV_BIN)/mypy,mypy)
 PYTEST_BIN := $(if $(wildcard $(VENV_BIN)/pytest),$(VENV_BIN)/pytest,pytest)
 
 help:
-	@echo "BormoStats — Marketplace Analytics v1.5.0"
+	@echo "BormoStats — Marketplace Analytics v1.5.5"
 	@echo ""
 	@echo "=== Docker (recommended) ==="
 	@echo "  make init ENV=dev Create .env from .env.<dev|stage|prod>.example with generated secrets"
 	@echo "  make up           Build and start all Docker services"
+	@echo "  make upgrade      Back up, update images, run migrations, and restart"
 	@echo "  make down         Stop all Docker services"
 	@echo "  make logs         Tail Docker logs"
 	@echo "  make ps           Container status"
@@ -57,6 +58,9 @@ init:
 
 up:
 	ENV=$(ENV) ENV_FILE="$(ENV_FILE)" bash scripts/run_local.sh
+
+upgrade:
+	ENV=$(ENV) ENV_FILE="$(ENV_FILE)" bash scripts/upgrade.sh
 
 down:
 	$(COMPOSE_CMD) down

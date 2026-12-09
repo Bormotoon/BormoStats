@@ -16,7 +16,13 @@ COPY requirements.txt pyproject.toml ./
 RUN pip install --no-cache-dir --upgrade pip \
     && pip install --no-cache-dir --require-hashes -r requirements.txt
 
-COPY --chown=app:app . .
+COPY --chown=app:app common/ ./common/
+COPY --chown=app:app backend/ ./backend/
+COPY --chown=app:app workers/ ./workers/
+COPY --chown=app:app collectors/ ./collectors/
+COPY --chown=app:app warehouse/ ./warehouse/
+COPY --chown=app:app automation/ ./automation/
+COPY --chown=app:app scripts/ ./scripts/
 
 WORKDIR /app/workers
 ENV PYTHONPATH=/app/workers:/app \

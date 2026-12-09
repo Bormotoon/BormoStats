@@ -197,13 +197,13 @@ webhook and metrics tokens) with strong random values. Leave every marketplace f
 | `OZON_PERF_CLIENT_ID`, `OZON_PERF_CLIENT_SECRET` | Ozon ad cabinet → Settings → API *(optional, for ads & SKU ad reports)* |
 | `YM_API_KEY`, `YM_BUSINESS_ID`, `YM_CAMPAIGN_ID` | Yandex Market Partner portal → Settings → API modules *(optional, for Yandex Market)* |
 
-For the first start, install the Python dependencies and run full bootstrap (database users and migrations):
+For the first start, only Docker and Docker Compose are required (no host Python, `.venv`, or Node.js needed):
 
 ```bash
-python3.14 -m venv .venv
-.venv/bin/pip install -r requirements.txt
-make bootstrap
+make up
 ```
+
+The stack automatically creates `.env`, generates TLS certificates, starts ClickHouse and Redis, provisions DB users and applies migrations via the `migrator` container, and prints the UI URL and `ADMIN_API_KEY` setup key. Use `make upgrade` for safe upgrades with automatic pre-upgrade backup.
 
 | What | Where |
 |---|---|
@@ -241,7 +241,7 @@ For a server, install the bundled systemd units with `sudo make install-systemd`
 
 | Command | What it does |
 |---|---|
-| `make up` / `make down` / `make logs` / `make ps` | Manage the Docker stack |
+| `make up` / `make upgrade` / `make down` / `make logs` / `make ps` | Manage the Docker stack and safe upgrades with backup |
 | `make migrate` / `make migrate-status` / `make migrate-verify` | Apply / inspect / verify ClickHouse migrations and rollbacks |
 | `make backup` / `make restore-check` | Back up ClickHouse; verify a backup restores cleanly into a scratch DB |
 | `make check` | Lint, format check, strict MyPy typing, migration manifest, waiver checks, and pytest |

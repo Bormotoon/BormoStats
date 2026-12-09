@@ -120,8 +120,29 @@ services:
     networks:
       - private
 
+  migrator:
+    <<: *app-runtime
+    restart: "no"
+    image: ${BACKEND_IMAGE:-bormostats-backend:local}
+    build:
+      context: ../../
+      dockerfile: backend/Dockerfile
+    env_file:
+      - ${APP_ENV_FILE:-../../.env}
+    environment:
+      - PYTHONPATH=/app/backend:/app/workers:/app
+    depends_on:
+      clickhouse:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    command: ["python", "/app/scripts/docker_migrate.py"]
+    networks:
+      - private
+
   backend:
     <<: *app-runtime
+    image: ${BACKEND_IMAGE:-bormostats-backend:local}
     build:
       context: ../../
       dockerfile: backend/Dockerfile
@@ -138,6 +159,8 @@ services:
         condition: service_healthy
       redis:
         condition: service_healthy
+      migrator:
+        condition: service_completed_successfully
     stop_grace_period: 30s
     mem_limit: ${BACKEND_MEMORY_LIMIT:-512m}
     mem_reservation: ${BACKEND_MEMORY_RESERVATION:-128m}
@@ -169,10 +192,12 @@ services:
         "20",
       ]
     networks:
+      - ops
       - private
 
   worker:
     <<: *app-runtime
+    image: ${WORKER_IMAGE:-bormostats-worker:local}
     build:
       context: ../../
       dockerfile: workers/Dockerfile
@@ -195,6 +220,8 @@ services:
         condition: service_healthy
       redis:
         condition: service_healthy
+      migrator:
+        condition: service_completed_successfully
     ports:
       - "127.0.0.1:${WORKER_METRICS_HOST_PORT:-19101}:9101"
     mem_limit: ${WORKER_MEMORY_LIMIT:-1g}
@@ -228,6 +255,7 @@ services:
 
   beat:
     <<: *app-runtime
+    image: ${WORKER_IMAGE:-bormostats-worker:local}
     build:
       context: ../../
       dockerfile: workers/Dockerfile
@@ -244,6 +272,8 @@ services:
         condition: service_healthy
       redis:
         condition: service_healthy
+      migrator:
+        condition: service_completed_successfully
     ports:
       - "127.0.0.1:${BEAT_METRICS_HOST_PORT:-19102}:9102"
     mem_limit: ${BEAT_MEMORY_LIMIT:-256m}

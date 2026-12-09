@@ -6,6 +6,30 @@
 [семантического версионирования (SemVer)](https://semver.org/); для каждого релиза указаны
 соответствующие миграции базы данных.
 
+## [1.5.5] — 2026-12-09
+
+**Самодостаточный Docker-appliance («Zero-Host-Dependency»), автоматический `migrator`, сетевой доступ `backend` и защита диска от переполнения системными таблицами (миграция `0062`).**
+
+Обновление: `make upgrade` (или `make upgrade ENV_FILE=.env.prod.local` для отдельного файла окружения) — автоматически создаёт бэкап, обновляет образы, накатывает миграции через `migrator` и проверяет `/ready`.
+
+### Добавлено
+
+- **Автоматический init-контейнер `migrator` (`scripts/docker_migrate.py`)**:
+  - В `backend/Dockerfile` и `workers/Dockerfile` включена директория `scripts/` (в `workers/Dockerfile` — явным списком слоёв).
+  - В `infra/docker/docker-compose.yml` добавлен одноразовый сервис `migrator` (`restart: "no"`), который перед стартом `backend`, `worker` и `beat` ждёт готовности ClickHouse, создаёт/проверяет пользователей БД, накатывает ожидающие миграции и проверяет контракт ключевых таблиц.
+- **Безопасное обновление одной командой (`scripts/upgrade.sh`, `make upgrade`)**:
+  - Автоматический предрелизный бэкап через `scripts/backup.sh`, обновление или сборка образов (с поддержкой `BACKEND_IMAGE` / `WORKER_IMAGE`), запуск `migrator`, перезапуск с `--remove-orphans` и ожидание `/ready`.
+- **TTL для системных таблиц (миграция `0062_system_tables_ttl`)**:
+  - Добавлен TTL 90 дней для `sys_task_runs` (`started_at`) и 365 дней для `sys_audit_log` (`event_ts`) с откатом в `rollbacks/0062_system_tables_ttl.sql`.
+
+### Изменено и исправлено
+
+- **Сетевая топология `backend`:** сервис `backend` подключён к сетям `ops` и `private` (для исходящих HTTPS-запросов к API маркетплейсов, внешним LLM и DNS при проверке вебхуков); `redis` остаётся строго в `private` (`internal: true`).
+- **Нулевые зависимости на хосте:**
+  - Из `scripts/bootstrap.sh` и `scripts/run_local.sh` удалена зависимость от хостового `.venv` / `clickhouse-connect`; добавлены fallback-запуски `init_env.py` и `check_tokens.py` через Docker, проверка Python `>= 3.10` и понятный баннер первого входа с `ADMIN_API_KEY`.
+  - В `scripts/gen_tls_cert.sh` добавлен fallback через `alpine/openssl` с `--user "$(id -u):$(id -g)"`.
+- **Тесты:** добавлены `tests/unit/test_docker_migrate.py` и `tests/unit/test_docker_appliance.py`.
+
 ## [1.5.0] — 2026-12-09
 
 **Опциональные автоответы на отзывы на основе `llama.cpp`, коллектор рекламы Wildberries, планирование поставок (прогноз до обнуления и дозаказ), помесячные продажи, расширение окна аналитики до 730 дней, унификация часового пояса `Europe/Moscow` и оркестрация витрин (миграции `0058`, `0060`–`0061`).**

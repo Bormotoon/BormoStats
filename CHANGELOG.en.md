@@ -5,6 +5,30 @@
 All notable changes to this project are documented here. The project follows
 [Semantic Versioning](https://semver.org/); database migrations are listed per release.
 
+## [1.5.5] — 2026-12-09
+
+**Zero-Host-Dependency Docker appliance, automatic `migrator` init container, `backend` outbound network fix, and disk protection TTL for system tables (Migration `0062`).**
+
+Upgrading: run `make upgrade` (or `make upgrade ENV_FILE=.env.prod.local` for a separate env file) — automatically takes a backup, updates images, runs `migrator`, and waits for `/ready`.
+
+### Added
+
+- **Automatic `migrator` init container (`scripts/docker_migrate.py`)**:
+  - Included `scripts/` in `backend/Dockerfile` and `workers/Dockerfile` (using an explicit directory copy list in `workers/Dockerfile`).
+  - Added a one-shot `migrator` service (`restart: "no"`) to `infra/docker/docker-compose.yml` that runs before `backend`, `worker`, and `beat`: waits for ClickHouse readiness, provisions DB users, applies pending migrations, and verifies core warehouse tables.
+- **One-command safe upgrades (`scripts/upgrade.sh`, `make upgrade`)**:
+  - Runs pre-upgrade backup via `scripts/backup.sh`, builds or pulls images (supporting `BACKEND_IMAGE` / `WORKER_IMAGE`), runs `migrator`, restarts services with `--remove-orphans`, and waits for `/ready`.
+- **System table TTLs (Migration `0062_system_tables_ttl`)**:
+  - Added 90-day TTL on `sys_task_runs` (`started_at`) and 365-day TTL on `sys_audit_log` (`event_ts`), with rollback in `rollbacks/0062_system_tables_ttl.sql`.
+
+### Changed & Fixed
+
+- **`backend` network topology:** connected `backend` to both `ops` and `private` networks (enabling outbound HTTPS requests to marketplace APIs, external LLMs, and webhook DNS checks), while keeping `redis` strictly on `private` (`internal: true`).
+- **Zero host dependencies:**
+  - Removed host `.venv` / `clickhouse-connect` requirement from `scripts/bootstrap.sh` and `scripts/run_local.sh`, added Docker fallbacks for `init_env.py` and `check_tokens.py`, Python `>= 3.10` checks, and a clear first-run setup banner displaying `ADMIN_API_KEY`.
+  - Added `alpine/openssl` Docker fallback with `--user "$(id -u):$(id -g)"` to `scripts/gen_tls_cert.sh`.
+- **Tests:** added `tests/unit/test_docker_migrate.py` and `tests/unit/test_docker_appliance.py`.
+
 ## [1.5.0] — 2026-12-09
 
 **Optional `llama.cpp` review auto-replies, Wildberries ads collector, supply planning (days-until-stockout & reorder recommendations), monthly sales API, 730-day analytics window, `Europe/Moscow` timezone standardization, and mart rebuild orchestration (Migrations `0058`, `0060`–`0061`).**

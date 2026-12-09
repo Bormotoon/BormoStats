@@ -197,13 +197,13 @@ make init ENV=dev        # или ENV=stage / ENV=prod
 | `OZON_PERF_CLIENT_ID`, `OZON_PERF_CLIENT_SECRET` | Рекламный кабинет Ozon → Настройки → API *(необязательно, для рекламы и поартикульных отчётов)* |
 | `YM_API_KEY`, `YM_BUSINESS_ID`, `YM_CAMPAIGN_ID` | Кабинет продавца Яндекс Маркета → Настройки → Модули и API *(необязательно, для Я.Маркета)* |
 
-Для первого запуска подготовьте Python-зависимости и выполните полную инициализацию (создание пользователей БД и миграции):
+Для первого запуска достаточно Docker и Docker Compose (Python, `.venv` и Node.js на хосте не требуются):
 
 ```bash
-python3.14 -m venv .venv
-.venv/bin/pip install -r requirements.txt
-make bootstrap
+make up
 ```
+
+Стек сам создаст `.env`, сгенерирует TLS-сертификаты, поднимет ClickHouse и Redis, через контейнер `migrator` создаст пользователей БД и применит миграции, а в конце выведет ссылку на UI и ключ установки `ADMIN_API_KEY`. Для безопасного обновления с автоматическим бэкапом используйте `make upgrade`.
 
 | Что | Где |
 |---|---|
@@ -242,7 +242,7 @@ make run       # бэкенд + Celery worker + Celery beat в одном тер
 
 | Команда | Что делает |
 |---|---|
-| `make up` / `make down` / `make logs` / `make ps` | Управление Docker-стеком |
+| `make up` / `make upgrade` / `make down` / `make logs` / `make ps` | Управление Docker-стеком и безопасное обновление с бэкапом |
 | `make migrate` / `make migrate-status` / `make migrate-verify` | Применить / посмотреть / проверить манифест и откаты миграций ClickHouse |
 | `make backup` / `make restore-check` | Резервная копия ClickHouse; проверка чистого восстановления в тестовую БД |
 | `make check` | Линтер, проверка форматирования, строгая типизация MyPy, манифест миграций и все тесты |

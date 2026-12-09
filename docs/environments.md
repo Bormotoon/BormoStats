@@ -83,3 +83,16 @@ To serve the UI on the local network, set `TLS_SERVER_NAME` to the host's LAN ad
 `PUBLIC_BASE_URL` to `https://<address>:<BACKEND_TLS_HOST_PORT>`, then regenerate the certificate
 (`scripts/gen_tls_cert.sh` skips an existing one). The proxy publishes HTTP/HTTPS on all
 interfaces; ClickHouse, Metabase and the metrics ports stay bound to `127.0.0.1`.
+
+## Automatic migrations (`migrator`) and upgrades (`make upgrade`)
+
+- **In-container `migrator`:** `infra/docker/docker-compose.yml` defines a one-shot `migrator`
+  service (`scripts/docker_migrate.py`) that runs before `backend`, `worker`, and `beat` on every
+  start or update. It waits for ClickHouse, provisions the application database and users, applies
+  pending migrations, and verifies core warehouse tables without requiring Python or
+  `clickhouse-connect` on the host.
+- **Safe upgrades:** Run `make upgrade` (or `ENV_FILE=... bash scripts/upgrade.sh`) to back up the
+  running database via `scripts/backup.sh` (pass `SKIP_BACKUP=1` to skip), build or pull updated
+  images, run `migrator`, restart services with `--remove-orphans`, and wait for `/ready`.
+- **Prebuilt images:** Set `BACKEND_IMAGE` and `WORKER_IMAGE` in `.env` (or environment) to pull
+  prebuilt registry images instead of building locally on low-RAM VPS hosts.
