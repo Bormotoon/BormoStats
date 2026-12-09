@@ -64,7 +64,9 @@ export default function Taxes() {
 
   if (!rows.length && !taxRows.length) return <EmptyState message={t("taxes.empty")} />;
 
-  const income = sum(rows, "payout") || sum(rows, "revenue") || 0;
+  const grossSales = rows.reduce((acc, r) => acc + Number(r.sales || 0) + Number(r.returns || 0), 0);
+  const income = grossSales > 0 ? grossSales : (sum(rows, "revenue") || 0);
+  const netAccrued = sum(rows, "net_accrued") || 0;
   const usn = income * 0.06;
   const over300k = income > 300000 ? (income - 300000) * 0.01 : 0;
   const fixed = 0;
@@ -165,14 +167,20 @@ export default function Taxes() {
     );
   }
 
-  const summary = [{ period, income, usn, over300k, fixed, total }];
+  const summary = [{ period, income, net_accrued: netAccrued, usn, over300k, fixed, total }];
 
   return (
     <div className="space-y-4">
-      <div className="grid grid-cols-2 md:grid-cols-4 gap-3">
+      <div className="grid grid-cols-2 md:grid-cols-5 gap-3">
         <div className="md3-card-elevated p-4">
           <div className="text-xs text-[var(--color-on-surface-variant)]">Налогооблагаемая база</div>
           <div className="text-lg font-semibold">{moneyFmt(income)}</div>
+          <div className="text-xs text-[var(--color-on-surface-variant)] mt-0.5">Реализация за вычетом возвратов</div>
+        </div>
+        <div className="md3-card-elevated p-4">
+          <div className="text-xs text-[var(--color-on-surface-variant)]">Начислено к выплате после комиссий</div>
+          <div className="text-lg font-semibold">{moneyFmt(netAccrued)}</div>
+          <div className="text-xs text-[var(--color-on-surface-variant)] mt-0.5">Справочно для сравнения с базой УСН</div>
         </div>
         <div className="md3-card-elevated p-4">
           <div className="text-xs text-[var(--color-on-surface-variant)]">УСН 6%</div>
@@ -191,7 +199,7 @@ export default function Taxes() {
         <h3 className="text-sm font-semibold text-[var(--color-on-surface)] mb-3">Сводная таблица</h3>
         <DataTable
           rows={summary}
-          preferredColumns={["period", "income", "usn", "over300k", "fixed", "total"]}
+          preferredColumns={["period", "income", "net_accrued", "usn", "over300k", "fixed", "total"]}
           exportName={`Налоги ${period}`}
         />
       </section>

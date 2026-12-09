@@ -46,3 +46,17 @@ test('unclassified campaigns do not produce partial ad breakdowns', () => {
   assert.equal(r.adsAuto,4); assert.equal(r.adsCpc,6);
   assert.equal(metrics.length,55); assert.ok(percentMetrics.has(4));
 });
+
+test('WB/YM stocks without transit/reverse compute stockCost and total stock, and empty ads sku is ignored', () => {
+  const stocks=[
+    {...id,day:'2026-10-26',stock:10,stockFbs:0,transit:null,reverse:null},
+    {...id,day:'2026-10-27',stock:20,stockFbs:0,transit:null,reverse:null},
+  ];
+  const relWithEmptyAds=[...related, {account_id:'a',sku:'',day:'2026-10-27',kind:'ads',amount:50}];
+  const r=funnelTotal(traffic,relWithEmptyAds,{...finance,stocks},'2026-10-26','2026-10-27');
+  assert.equal(r.stock,15);
+  assert.equal(r.stockCost,300);
+  assert.equal(r.stockComplete,true);
+  const totalStockMetric = metrics.find(([name]) => name === 'Суммарный остаток');
+  assert.equal(totalStockMetric[1](r),15);
+});

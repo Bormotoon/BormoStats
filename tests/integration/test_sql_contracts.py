@@ -114,3 +114,37 @@ def test_article_economics_and_daily_pnl_sql_contracts_all_marketplaces(
         assert pnl.get("errors", []) == []
     finally:
         client.close()
+
+
+def test_pnl_service_realization_tax_sql_contracts_all_marketplaces(
+    integration_runtime: Any, monkeypatch: Any
+) -> None:
+    from datetime import date
+
+    from app.services.pnl_service import PnlService
+
+    monkeypatch.setenv("PNL_REALIZATION_TAX_ENABLED", "true")
+    monkeypatch.setenv("PNL_TAX_ORGANIZATION_ID", "default")
+    monkeypatch.setenv("PNL_TAX_ACCOUNT_ID", "*")
+    monkeypatch.setenv("PNL_TAX_RATE_PCT", "8")
+
+    client = integration_runtime.ch_client()
+    try:
+        month = date.today().replace(day=1)
+        for mp, acc in (("wb", "wb-tax"), ("ozon", "ozon-tax"), ("ym", "ym-tax")):
+            client.command(
+                "INSERT INTO dim_account (account_id, marketplace, title, organization_id) "
+                "VALUES ({a:String}, {m:String}, {t:String}, 'default')",
+                parameters={"a": acc, "m": mp, "t": f"{mp} tax"},
+            )
+            client.command(
+                "INSERT INTO mrt_pnl_monthly "
+                "(month, organization_id, marketplace, account_id, revenue_rub, net_profit_rub) "
+                "VALUES ({mo:Date}, 'default', {m:String}, {a:String}, 1000.0, 200.0)",
+                parameters={"mo": month, "m": mp, "a": acc},
+            )
+        rows = PnlService(client, "default").get_pnl()
+        mps = {r.marketplace for r in rows}
+        assert {"wb", "ozon", "ym"}.issubset(mps)
+    finally:
+        client.close()

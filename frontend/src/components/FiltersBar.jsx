@@ -2,9 +2,20 @@ import { useSearchParams } from "react-router-dom";
 import { useI18n } from "../utils/i18n.jsx";
 import { CalendarBlank } from "@phosphor-icons/react";
 import { DEFAULT_DATE_FROM_OFFSET, isoDay } from "../utils/formats";
+import DateRangePicker from "./DateRangePicker.jsx";
 
 // pages whose figures cover a period; the marketplace is picked in the header
-const PERIOD_PAGES = new Set(["dashboard", "sales", "finance", "funnel", "ads"]);
+const PERIOD_PAGES = new Set([
+  "dashboard",
+  "sales",
+  "finance",
+  "funnel",
+  "ads",
+  "economics",
+  "pnl",
+  "taxes",
+  "salesMonthly",
+]);
 // days back from today, today included
 const PRESETS = [
   { days: 7, key: "days7" },
@@ -65,6 +76,11 @@ export default function FiltersBar({ pageId }) {
           </button>
         ))}
       </div>
+      <DateRangePicker
+        dateFrom={dateFrom}
+        dateTo={dateTo}
+        onChange={({ dateFrom: nextFrom, dateTo: nextTo }) => update({ dateFrom: nextFrom, dateTo: nextTo })}
+      />
       <label className="flex flex-col gap-1">
         <span className="text-xs font-semibold text-[var(--color-on-surface-variant)]">{t("filters.dateFrom")}</span>
         <input type="date" value={dateFrom} max={dateTo} onChange={(e) => e.target.value && update({ dateFrom: e.target.value })} className={inputClass} />

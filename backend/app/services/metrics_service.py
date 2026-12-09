@@ -67,6 +67,28 @@ class MetricsService:
             offset=offset,
         )
 
+    def sales_monthly(
+        self,
+        *,
+        organization_id: str,
+        date_from: date,
+        date_to: date,
+        marketplace: str,
+        account_id: str,
+        limit: int,
+        offset: int,
+    ) -> list[dict[str, Any]]:
+        return self._run(
+            "sales_monthly.sql",
+            organization_id=organization_id,
+            date_from=date_from,
+            date_to=date_to,
+            marketplace=marketplace,
+            account_id=account_id,
+            limit=limit,
+            offset=offset,
+        )
+
     def stocks_current(
         self,
         *,

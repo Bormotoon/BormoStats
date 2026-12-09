@@ -319,6 +319,35 @@ def _query_funnel_related(
             else ""
         )
 
+        ads_union = (
+            """
+          UNION ALL
+          SELECT 'ads' AS kind, a.day AS day, a.account_id AS account_id,
+                 toString(if(m.market_sku > 0, m.market_sku, a.product_id)) AS sku,
+                 0. AS qty,
+                 toFloat64(
+                   if(a.cost_cash_rub > 0 OR a.cost_bonuses > 0, a.cost_cash_rub, a.cost)
+                 ) AS amount
+          FROM raw_ym_ads AS a FINAL
+          LEFT JOIN (
+            SELECT account_id, offer_id, market_sku
+            FROM raw_ym_offer_mappings FINAL
+            WHERE market_sku > 0
+          ) AS m ON m.account_id = a.account_id AND m.offer_id = a.offer_id
+          WHERE a.account_id IN scoped
+            AND a.day BETWEEN %(date_from)s AND %(date_to)s
+            """
+            if mp == "ym"
+            else """
+          UNION ALL
+          SELECT 'ads' AS kind, day, account_id, toString(campaign_id) AS sku,
+                 0. AS qty, toFloat64(cost_rub) AS amount
+          FROM mrt_ad_performance_daily FINAL
+          WHERE marketplace = %(marketplace)s AND account_id IN scoped
+            AND day BETWEEN %(date_from)s AND %(date_to)s
+            """
+        )
+
         sql = f"""
         WITH scoped AS (
           SELECT account_id FROM dim_account FINAL
@@ -425,6 +454,35 @@ def _query_funnel_related(
             else ""
         )
 
+        ads_union = (
+            """
+          UNION ALL
+          SELECT 'ads' AS kind, a.day AS day, a.account_id AS account_id,
+                 toString(if(m.market_sku > 0, m.market_sku, a.product_id)) AS sku,
+                 0. AS qty,
+                 toFloat64(
+                   if(a.cost_cash_rub > 0 OR a.cost_bonuses > 0, a.cost_cash_rub, a.cost)
+                 ) AS amount
+          FROM raw_ym_ads AS a FINAL
+          LEFT JOIN (
+            SELECT account_id, offer_id, market_sku
+            FROM raw_ym_offer_mappings FINAL
+            WHERE market_sku > 0
+          ) AS m ON m.account_id = a.account_id AND m.offer_id = a.offer_id
+          WHERE a.account_id IN scoped
+            AND a.day BETWEEN %(date_from)s AND %(date_to)s
+            """
+            if mp == "ym"
+            else """
+          UNION ALL
+          SELECT 'ads' AS kind, day, account_id, toString(campaign_id) AS sku,
+                 0. AS qty, toFloat64(cost_rub) AS amount
+          FROM mrt_ad_performance_daily FINAL
+          WHERE marketplace = %(marketplace)s AND account_id IN scoped
+            AND day BETWEEN %(date_from)s AND %(date_to)s
+            """
+        )
+
         sql = f"""
         WITH scoped AS (
           SELECT account_id FROM dim_account FINAL
@@ -494,12 +552,7 @@ def _query_funnel_related(
             AND day >= subtractDays(toDate(%(date_from)s), 90)
             AND day < toDate(%(date_from)s)
           {cost_union}
-          UNION ALL
-          SELECT 'ads' AS kind, day, account_id, toString(campaign_id) AS sku,
-                 0. AS qty, toFloat64(cost_rub) AS amount
-          FROM mrt_ad_performance_daily FINAL
-          WHERE marketplace = %(marketplace)s AND account_id IN scoped
-            AND day BETWEEN %(date_from)s AND %(date_to)s
+          {ads_union}
           UNION ALL
           SELECT 'stock' AS kind, day, account_id, toString(product_id) AS sku,
             toFloat64(stock_end) AS qty, 0. AS amount
@@ -803,6 +856,10 @@ def _query_funnel_finance(
                 available=int(r["available"]),
                 reserved=int(r["reserved"]),
                 present=int(r["present"]),
+                stock=int(r["available"]),
+                stockFbs=0,
+                transit=None,
+                reverse=None,
             )
             for r in stk_records
         ]

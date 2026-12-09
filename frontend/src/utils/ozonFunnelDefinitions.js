@@ -54,7 +54,7 @@ export const metrics = [
   ["Доступность по размерам", unavailable],
   ["В пути к клиенту", x => value(x.transit)],
   ["В пути от клиента", x => value(x.reverse)],
-  ["Суммарный остаток", x => [x.stock,x.stockFbs,x.transit,x.reverse].every(v=>v!=null)?number(x.stock+x.stockFbs+x.transit+x.reverse):null],
+  ["Суммарный остаток", x => x.stock!=null?number(x.stock+(x.stockFbs??0)+(x.transit??0)+(x.reverse??0)):null],
   ["Оборот товаров, дней", x => x.forecastQty>0&&x.stock!=null?number(x.stock/(x.forecastQty/x.expectedDays)):null],
   ["Товара хватит на", x => x.orders>0&&x.stock!=null?number(x.stock/(x.orders/x.expectedDays)):null],
   ["Себест. остатков", x => value(x.stockCost)],

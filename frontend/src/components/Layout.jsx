@@ -1,4 +1,5 @@
 import { useState, useEffect } from "react";
+import { Link, useLocation, useSearchParams } from "react-router-dom";
 import { motion, AnimatePresence } from "motion/react";
 import { useI18n } from "../utils/i18n.jsx";
 import AccountSwitcher from "./AccountSwitcher.jsx";
@@ -42,18 +43,27 @@ const NAV_ITEMS = [
 // pages served by /api/v1/admin, which only the platform master key may call
 const PLATFORM_ONLY = new Set(["watermarks", "taskRuns", "adminActions"]);
 
-function getPageFromHash() {
-  const hash = window.location.hash.replace(/^#\//, "") || "dashboard";
-  return hash.split("/")[0].split("?")[0];
-}
+const GLOBAL_FILTER_KEYS = ["dateFrom", "dateTo", "marketplace", "accountId"];
 
 export default function Layout({ children, onReload }) {
   const [sidebarOpen, setSidebarOpen] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
-  const [currentPath, setCurrentPath] = useState(getPageFromHash);
+  const location = useLocation();
+  const [searchParams] = useSearchParams();
+  const currentPath = location.pathname.replace(/^\/+/, "").split("/")[0] || "dashboard";
   const [platformAdmin, setPlatformAdmin] = useState(false);
   const [shopName, setShopName] = useState("");
   const { t, lang, setLang } = useI18n();
+
+  const preservedQuery = (() => {
+    const next = new URLSearchParams();
+    for (const key of GLOBAL_FILTER_KEYS) {
+      const value = searchParams.get(key);
+      if (value) next.set(key, value);
+    }
+    const qs = next.toString();
+    return qs ? `?${qs}` : "";
+  })();
 
   useEffect(() => {
     getCurrentPrincipal()
@@ -66,12 +76,6 @@ export default function Layout({ children, onReload }) {
     const onRename = (e) => setShopName(e.detail || "");
     window.addEventListener(SHOP_RENAMED_EVENT, onRename);
     return () => window.removeEventListener(SHOP_RENAMED_EVENT, onRename);
-  }, []);
-
-  useEffect(() => {
-    const onHashChange = () => setCurrentPath(getPageFromHash());
-    window.addEventListener("hashchange", onHashChange);
-    return () => window.removeEventListener("hashchange", onHashChange);
   }, []);
 
   const toggleLang = () => setLang(lang === "ru" ? "en" : "ru");
@@ -110,9 +114,9 @@ export default function Layout({ children, onReload }) {
             const Icon = item.icon;
             const isActive = currentPath === item.id;
             return (
-              <a
+              <Link
                 key={item.id}
-                href={`#/${item.id}`}
+                to={`/${item.id}${preservedQuery}`}
                 onClick={() => setSidebarOpen(false)}
                 className={`flex items-center gap-3 px-3 py-2 rounded-xl text-sm font-medium transition-all duration-150 ${
                   isActive
@@ -122,7 +126,7 @@ export default function Layout({ children, onReload }) {
               >
                 <Icon size={18} weight={isActive ? "fill" : "regular"} />
                 <span>{t(`nav.${item.id}`)}</span>
-              </a>
+              </Link>
             );
           })}
         </nav>

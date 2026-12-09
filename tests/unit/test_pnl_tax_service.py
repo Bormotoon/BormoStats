@@ -214,7 +214,7 @@ class TaxServiceTests(unittest.TestCase):
                 self.queries.append(sql)
                 if "FROM mrt_pnl_monthly" in sql:
                     return Result([pnl_row_closed])
-                if "FROM raw_wb_finance_report" in sql:
+                if "FROM raw_wb_sales_report" in sql:
                     return Result(self.rep)
                 if "FROM mrt_finance_daily" in sql:
                     return Result(
@@ -229,7 +229,14 @@ class TaxServiceTests(unittest.TestCase):
                 raise AssertionError(sql)
 
         # Closed month with report -> confirmed
-        row = PnlService(WBDatabase(), "default").get_pnl()[0]
+        db = WBDatabase()
+        row = PnlService(db, "default").get_pnl()[0]
+        wb_queries = [q for q in db.queries if "FROM raw_wb_sales_report" in q]
+        self.assertEqual(len(wb_queries), 1)
+        self.assertIn("docTypeName", wb_queries[0])
+        self.assertIn("doc_type_name", wb_queries[0])
+        self.assertIn("retailAmount", wb_queries[0])
+        self.assertIn("retail_amount", wb_queries[0])
         self.assertTrue(row.tax_enabled)
         self.assertEqual(row.tax_status, "confirmed")
         self.assertEqual(row.tax_base_rub, 100000.0)

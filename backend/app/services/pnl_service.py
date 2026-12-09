@@ -363,14 +363,22 @@ class PnlService:
             wb_query = (
                 "SELECT account_id, toStartOfMonth(day) AS month, count() AS rows_cnt, "
                 "sum(multiIf("
-                "lowerUTF8(JSONExtractString(payload, 'doc_type_name')) LIKE 'продаж%', "
-                "toDecimal64OrZero(toString(JSONExtractRaw(payload, 'retail_amount')), 2), "
-                "lowerUTF8(JSONExtractString(payload, 'doc_type_name')) LIKE 'возврат%', "
-                "-abs(toDecimal64OrZero(toString(JSONExtractRaw(payload, 'retail_amount')), 2)), "
+                "lowerUTF8(if(doc_type != '', doc_type, "
+                "if(JSONHas(payload, 'docTypeName'), JSONExtractString(payload, 'docTypeName'), "
+                "JSONExtractString(payload, 'doc_type_name')))) LIKE 'продаж%', "
+                "if(JSONHas(payload, 'retailAmount'), "
+                "toDecimal64OrZero(toString(JSONExtractRaw(payload, 'retailAmount')), 2), "
+                "toDecimal64OrZero(toString(JSONExtractRaw(payload, 'retail_amount')), 2)), "
+                "lowerUTF8(if(doc_type != '', doc_type, "
+                "if(JSONHas(payload, 'docTypeName'), JSONExtractString(payload, 'docTypeName'), "
+                "JSONExtractString(payload, 'doc_type_name')))) LIKE 'возврат%', "
+                "-abs(if(JSONHas(payload, 'retailAmount'), "
+                "toDecimal64OrZero(toString(JSONExtractRaw(payload, 'retailAmount')), 2), "
+                "toDecimal64OrZero(toString(JSONExtractRaw(payload, 'retail_amount')), 2))), "
                 "toDecimal64(0, 2)"
                 ")) AS retail_base, "
                 "max(ingested_at) AS fetched_at "
-                "FROM raw_wb_finance_report FINAL "
+                "FROM raw_wb_sales_report FINAL "
                 "WHERE account_id IN {aids:Array(String)} "
                 "AND toStartOfMonth(day) IN {months:Array(Date)} "
                 "GROUP BY account_id, month"
@@ -536,7 +544,8 @@ class PnlService:
             engine.add(json.loads(record["payload"], parse_float=Decimal))
         try:
             buyouts = self._ch.query(
-                "SELECT day, sku, offer_id, title, price, quantity, amount, payload "
+                "SELECT day, sku, offer_id, product_name AS title, "
+                "seller_price AS price, quantity, amount, payload "
                 "FROM raw_ozon_cis_buyouts FINAL "
                 "WHERE account_id={aid:String} AND day>={month:Date} "
                 "AND day<addMonths({month:Date},1)",

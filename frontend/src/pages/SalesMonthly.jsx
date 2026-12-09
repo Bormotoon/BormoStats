@@ -1,8 +1,8 @@
-import { useState, useEffect, useMemo } from "react";
+import { useState, useEffect } from "react";
 import { useI18n } from "../utils/i18n.jsx";
 import { requestAll } from "../utils/api.js";
 import { usePageFilters } from "../utils/usePageFilters.js";
-import { moneyFmt, numberFmt } from "../utils/formats.js";
+import { isoDay, moneyFmt, numberFmt } from "../utils/formats.js";
 import { Spinner, EmptyState } from "../components/StatusChip.jsx";
 import DataTable from "../components/DataTable.jsx";
 
@@ -13,11 +13,15 @@ export default function SalesMonthly() {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
 
+  const effectiveQuery = searchParams.get("dateFrom")
+    ? query
+    : { ...query, date_from: isoDay(-365) };
+
   useEffect(() => {
     let cancelled = false;
     setLoading(true);
     setError("");
-    requestAll("/api/v1/sales/daily", { query })
+    requestAll("/api/v1/sales/monthly", { query: effectiveQuery })
       .then((res) => { if (!cancelled) { setData(res); setLoading(false); } })
       .catch((err) => { if (!cancelled) { setError(err.message); setLoading(false); } });
     return () => { cancelled = true; };
@@ -29,17 +33,14 @@ export default function SalesMonthly() {
   const rows = data?.items || [];
   if (!rows.length) return <EmptyState message={t("sales.empty")} />;
 
-  const byMonth = {};
-  for (const r of rows) {
-    const m = (r.day || "").slice(0, 7);
-    if (!byMonth[m]) byMonth[m] = { month: m, qty: 0, returns: 0, net_qty: 0, revenue: 0, payout: 0 };
-    byMonth[m].qty += r.qty || 0;
-    byMonth[m].returns += r.returns_qty || 0;
-    byMonth[m].net_qty += (r.qty || 0) - (r.returns_qty || 0);
-    byMonth[m].revenue += r.revenue || 0;
-    byMonth[m].payout += r.payout || 0;
-  }
-  const items = Object.values(byMonth).sort((a, b) => a.month.localeCompare(b.month));
+  const items = rows.map((r) => ({
+    month: r.month || "",
+    qty: Number(r.qty || 0),
+    returns: Number(r.returns_qty || 0),
+    net_qty: Number(r.net_qty ?? (Number(r.qty || 0) - Number(r.returns_qty || 0))),
+    revenue: Number(r.revenue || 0),
+    payout: Number(r.payout || 0),
+  }));
   const totalQty = items.reduce((s, x) => s + x.qty, 0);
   const totalReturns = items.reduce((s, x) => s + x.returns, 0);
   const totalNetQty = items.reduce((s, x) => s + x.net_qty, 0);

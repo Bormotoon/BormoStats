@@ -201,7 +201,7 @@ class PimService:
         account_id: str | None = None,
         q: str | None = None,
     ) -> list[ProductPim]:
-        where = ["organization_id = {oid:String}"]
+        where: list[str] = []
         params: dict[str, object] = {"oid": self._org, "lim": _PRODUCT_LIST_LIMIT}
         if marketplace:
             where.append("marketplace = {mp:String}")
@@ -214,18 +214,101 @@ class PimService:
                 "(positionCaseInsensitiveUTF8(title, {q:String}) > 0 OR product_id = {q:String})"
             )
             params["q"] = q
-        rows = self._ch.query(
-            f"SELECT {_PRODUCT_COLS} FROM dim_product_pim FINAL"
-            f" WHERE {' AND '.join(where)} ORDER BY updated_at DESC LIMIT {{lim:UInt32}}",
-            parameters=params,
+        where_sql = f" WHERE {' AND '.join(where)}" if where else ""
+        sql = (
+            "WITH base AS ("
+            "  SELECT p.marketplace AS marketplace, p.account_id AS account_id,"
+            "    p.product_id AS product_id,"
+            "    coalesce(anyLastIf(p.title, p.title IS NOT NULL AND p.title != ''), '')"
+            "      AS raw_title,"
+            "    coalesce("
+            "      anyLastIf(p.image_url, p.image_url IS NOT NULL AND p.image_url != ''), ''"
+            "    ) AS raw_image_url,"
+            "    max(p.updated_at) AS raw_updated_at"
+            "  FROM dim_product AS p FINAL"
+            "  WHERE (p.marketplace, p.account_id) IN ("
+            "    SELECT marketplace, account_id FROM dim_account FINAL"
+            "    WHERE organization_id = {oid:String}"
+            "  )"
+            "  GROUP BY p.marketplace, p.account_id, p.product_id"
+            "), pim AS ("
+            f"  SELECT {_PRODUCT_COLS} FROM dim_product_pim FINAL"
+            "  WHERE organization_id = {oid:String}"
+            ") "
+            f"SELECT {_PRODUCT_COLS} FROM ("
+            "  SELECT"
+            "    {oid:String} AS organization_id,"
+            "    if(pim.marketplace != '', pim.marketplace, base.marketplace) AS marketplace,"
+            "    if(pim.account_id != '', pim.account_id, base.account_id) AS account_id,"
+            "    if(pim.product_id != '', pim.product_id, base.product_id) AS product_id,"
+            "    if(pim.title != '', pim.title, base.raw_title) AS title,"
+            "    pim.description AS description,"
+            "    pim.seo_keywords AS seo_keywords,"
+            "    pim.brand_id AS brand_id,"
+            "    pim.category_id AS category_id,"
+            "    if(notEmpty(pim.images), pim.images,"
+            "       if(base.raw_image_url != '', [base.raw_image_url],"
+            "          CAST([], 'Array(String)'))) AS images,"
+            "    if(pim.updated_at > base.raw_updated_at,"
+            "       pim.updated_at, base.raw_updated_at) AS updated_at"
+            "  FROM base"
+            "  FULL OUTER JOIN pim"
+            "    ON pim.marketplace = base.marketplace"
+            "    AND pim.account_id = base.account_id"
+            "    AND pim.product_id = base.product_id"
+            f"){where_sql} ORDER BY updated_at DESC LIMIT {{lim:UInt32}}"
         )
+        rows = self._ch.query(sql, parameters=params)
         return [ProductPim(**r) for r in rows.named_results()]
 
     def get_product(self, marketplace: str, account_id: str, product_id: str) -> ProductPim | None:
+        sql = (
+            "WITH base AS ("
+            "  SELECT p.marketplace AS marketplace, p.account_id AS account_id,"
+            "    p.product_id AS product_id,"
+            "    coalesce(anyLastIf(p.title, p.title IS NOT NULL AND p.title != ''), '')"
+            "      AS raw_title,"
+            "    coalesce("
+            "      anyLastIf(p.image_url, p.image_url IS NOT NULL AND p.image_url != ''), ''"
+            "    ) AS raw_image_url,"
+            "    max(p.updated_at) AS raw_updated_at"
+            "  FROM dim_product AS p FINAL"
+            "  WHERE p.marketplace = {mp:String} AND p.account_id = {aid:String}"
+            "    AND p.product_id = {pid:String}"
+            "    AND (p.marketplace, p.account_id) IN ("
+            "      SELECT marketplace, account_id FROM dim_account FINAL"
+            "      WHERE organization_id = {oid:String}"
+            "    )"
+            "  GROUP BY p.marketplace, p.account_id, p.product_id"
+            "), pim AS ("
+            f"  SELECT {_PRODUCT_COLS} FROM dim_product_pim FINAL"
+            "  WHERE organization_id = {oid:String} AND marketplace = {mp:String}"
+            "    AND account_id = {aid:String} AND product_id = {pid:String}"
+            ") "
+            "SELECT"
+            "  {oid:String} AS organization_id,"
+            "  if(pim.marketplace != '', pim.marketplace, base.marketplace) AS marketplace,"
+            "  if(pim.account_id != '', pim.account_id, base.account_id) AS account_id,"
+            "  if(pim.product_id != '', pim.product_id, base.product_id) AS product_id,"
+            "  if(pim.title != '', pim.title, base.raw_title) AS title,"
+            "  pim.description AS description,"
+            "  pim.seo_keywords AS seo_keywords,"
+            "  pim.brand_id AS brand_id,"
+            "  pim.category_id AS category_id,"
+            "  if(notEmpty(pim.images), pim.images,"
+            "     if(base.raw_image_url != '', [base.raw_image_url],"
+            "        CAST([], 'Array(String)'))) AS images,"
+            "  if(pim.updated_at > base.raw_updated_at,"
+            "     pim.updated_at, base.raw_updated_at) AS updated_at "
+            "FROM base "
+            "FULL OUTER JOIN pim"
+            "  ON pim.marketplace = base.marketplace"
+            "  AND pim.account_id = base.account_id"
+            "  AND pim.product_id = base.product_id "
+            "LIMIT 1"
+        )
         rows = self._ch.query(
-            f"SELECT {_PRODUCT_COLS} FROM dim_product_pim FINAL"
-            " WHERE organization_id = {oid:String} AND marketplace = {mp:String}"
-            " AND account_id = {aid:String} AND product_id = {pid:String} LIMIT 1",
+            sql,
             parameters={"oid": self._org, "mp": marketplace, "aid": account_id, "pid": product_id},
         )
         for r in rows.named_results():

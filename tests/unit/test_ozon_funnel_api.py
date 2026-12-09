@@ -501,3 +501,72 @@ def test_safe_tax_rate_percent_values(monkeypatch: pytest.MonkeyPatch) -> None:
     for raw, expected in [("1", 0.01), ("6", 0.06), ("0", 0.0)]:
         monkeypatch.setenv("PNL_TAX_RATE_PCT", raw)
         assert _safe_tax_rate(auth, filters) == pytest.approx(expected)
+
+
+def test_ym_funnel_related_uses_raw_ym_ads_and_wb_stocks_include_stock_keys() -> None:
+    auth = AuthContext(
+        principal_id="mgr1",
+        organization_id="org1",
+        role=OrgMemberRole.manager,
+        auth_method=AuthMethod.user_key,
+        scopes=ROLE_SCOPES[OrgMemberRole.manager],
+    )
+    ym_filters = DateRangeQueryParams(
+        date_from=date(2026, 10, 1),
+        date_to=date(2026, 10, 7),
+        marketplace="ym",
+        account_id="acc1",
+        limit=10,
+        offset=0,
+    )
+    client = MagicMock()
+    client.query.return_value.named_results.return_value = []
+    ozon_funnel_related(auth=auth, client=client, filters=ym_filters)
+    ym_sql = client.query.call_args[0][0]
+    assert "FROM raw_ym_ads AS a FINAL" in ym_sql
+    assert "raw_ym_offer_mappings FINAL" in ym_sql
+
+    wb_filters = DateRangeQueryParams(
+        date_from=date(2026, 10, 1),
+        date_to=date(2026, 10, 7),
+        marketplace="wb",
+        account_id="acc1",
+        limit=10,
+        offset=0,
+    )
+    wb_client = MagicMock()
+
+    def _query_side_effect(sql: str, parameters: dict[str, Any] | None = None) -> MagicMock:
+        res = MagicMock()
+        if "FROM mrt_stock_daily" in sql and "sum(stock_end)" in sql:
+            res.named_results.return_value = [
+                {
+                    "account_id": "acc1",
+                    "day": date(2026, 10, 1),
+                    "sku": "123",
+                    "available": 15,
+                    "reserved": 0,
+                    "present": 15,
+                }
+            ]
+        else:
+            res.named_results.return_value = []
+        res.result_rows = []
+        return res
+
+    wb_client.query.side_effect = _query_side_effect
+    fin = ozon_funnel_finance(auth=auth, client=wb_client, filters=wb_filters)
+    assert fin["stocks"] == [
+        {
+            "account_id": "acc1",
+            "day": "2026-10-01",
+            "sku": "123",
+            "available": 15,
+            "reserved": 0,
+            "present": 15,
+            "stock": 15,
+            "stockFbs": 0,
+            "transit": None,
+            "reverse": None,
+        }
+    ]

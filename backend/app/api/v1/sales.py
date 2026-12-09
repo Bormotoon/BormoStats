@@ -43,3 +43,32 @@ def sales_daily(
             "to": filters.date_to.isoformat(),
         },
     )
+
+
+@router.get("/monthly")
+def sales_monthly(
+    *,
+    auth: AnalyticsReadAuth,
+    filters: DateRangeQueryParams = Depends(get_date_range_query_params),
+    client: ChClientDependency,
+    cache: QueryCacheDependency,
+) -> dict[str, object]:
+    service = MetricsService(client, cache)
+    items = service.sales_monthly(
+        organization_id=auth.organization_id,
+        date_from=filters.date_from,
+        date_to=filters.date_to,
+        marketplace=filters.marketplace,
+        account_id=filters.account_id,
+        limit=filters.query_limit,
+        offset=filters.offset,
+    )
+    return build_paginated_response(
+        items=items,
+        limit=filters.limit,
+        offset=filters.offset,
+        **{
+            "from": filters.date_from.isoformat(),
+            "to": filters.date_to.isoformat(),
+        },
+    )

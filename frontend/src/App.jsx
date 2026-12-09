@@ -1,4 +1,5 @@
 import { useState, useEffect, useCallback } from "react";
+import { useLocation } from "react-router-dom";
 import { motion, AnimatePresence } from "motion/react";
 import { I18nProvider, useI18n } from "./utils/i18n.jsx";
 import Layout from "./components/Layout.jsx";
@@ -56,22 +57,15 @@ const PAGES = {
   integrations: Integrations,
 };
 
-function getPageFromHash() {
-  const hash = window.location.hash.replace(/^#\//, "") || "dashboard";
-  return hash.split("/")[0].split("?")[0];
-}
-
 function AppInner() {
-  const [currentPath, setCurrentPath] = useState(getPageFromHash);
+  const location = useLocation();
+  const currentPath = location.pathname.replace(/^\/+/, "").split("/")[0] || "dashboard";
   const [signedIn, setSignedIn] = useState(() => Boolean(getSettings().apiKey));
   const PageComponent = PAGES[currentPath];
   const { t } = useI18n();
 
   useEffect(() => {
     document.documentElement.dataset.theme = getTheme();
-    const onHashChange = () => setCurrentPath(getPageFromHash());
-    window.addEventListener("hashchange", onHashChange);
-    return () => window.removeEventListener("hashchange", onHashChange);
   }, []);
 
   useEffect(() => subscribeSettings((s) => setSignedIn(Boolean(s.apiKey))), []);

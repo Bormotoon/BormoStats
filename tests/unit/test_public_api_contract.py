@@ -51,18 +51,36 @@ def test_public_endpoint_rejects_invalid_marketplace_with_standard_error(
     assert any(item["loc"] == "query.marketplace" for item in payload["error"]["details"])
 
 
-def test_public_endpoint_rejects_too_wide_date_window(client: TestClient) -> None:
+def test_public_endpoint_rejects_too_wide_date_window(
+    client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    class FakeMetricsService:
+        def __init__(self, client: object, cache: object = None) -> None:
+            self.client = client
+
+        def sales_daily(self, **kwargs: object) -> list[dict[str, object]]:
+            return []
+
+    monkeypatch.setattr(sales_api, "MetricsService", FakeMetricsService)
+
+    ok_response = client.get(
+        "/api/v1/sales/daily",
+        params={"date_from": "2025-01-01", "date_to": "2026-01-01"},
+    )
+    assert ok_response.status_code == 200
+
     response = client.get(
         "/api/v1/sales/daily",
-        params={"date_from": "2025-01-01", "date_to": "2025-04-10"},
+        params={"date_from": "2024-01-01", "date_to": "2026-01-05"},
     )
 
     assert response.status_code == 422
     assert response.json() == {
-        "detail": "date window must not exceed 92 days",
+        "detail": "date window must not exceed 730 days",
         "error": {
             "code": "validation_error",
-            "message": "date window must not exceed 92 days",
+            "message": "date window must not exceed 730 days",
             "details": [],
         },
     }

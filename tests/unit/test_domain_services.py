@@ -224,6 +224,34 @@ def test_pim_product_search_uses_bound_parameter() -> None:
     assert params["q"] == "100%_'drop"
 
 
+def test_pim_list_products_includes_dim_product_catalog() -> None:
+    ch = FakeClickHouse().on(
+        "FROM dim_product",
+        [
+            {
+                "organization_id": "org-a",
+                "marketplace": "wb",
+                "account_id": "default",
+                "product_id": "12345",
+                "title": "Catalog Item",
+                "description": "",
+                "seo_keywords": "",
+                "brand_id": None,
+                "category_id": None,
+                "images": ["https://example.com/1.jpg"],
+                "updated_at": datetime(2026, 10, 1, tzinfo=UTC),
+            }
+        ],
+    )
+    items = PimService(ch, "org-a").list_products()
+    assert len(items) == 1
+    assert items[0].product_id == "12345"
+    assert items[0].title == "Catalog Item"
+    assert items[0].images == ["https://example.com/1.jpg"]
+    assert "FROM dim_product AS p FINAL" in ch.queries[0][0]
+    assert "FULL OUTER JOIN pim" in ch.queries[0][0]
+
+
 def test_pim_update_for_foreign_account_is_rejected() -> None:
     ch = FakeClickHouse().on("SELECT count() FROM dim_account", [{"count()": 0}])
     with pytest.raises(AccountAccessError):

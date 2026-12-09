@@ -58,14 +58,15 @@ export function funnelTotal(rows, related, finance, from, to, selected = null) {
   const stocks=(finance.stocks||[]).filter(inPeriod), stockDays=new Map();
   for(const r of stocks){const d=stockDays.get(r.day)||[];d.push(r);stockDays.set(r.day,d);}
   const expectedDays=Math.round((Date.parse(to)-Date.parse(from))/86400000)+1;
-  const entities=new Set([...traffic,...events.filter(r=>["orders","ads","pending","cancelled"].includes(r.kind)),...daily].map(entity));
+  const isTrackedEvent = r => ["orders","pending","cancelled"].includes(r.kind) || (r.kind === "ads" && r.sku != null && String(r.sku).trim() !== "" && String(r.sku) !== "0");
+  const entities=new Set([...traffic,...events.filter(isTrackedEvent),...daily].map(entity));
   const complete=stockDays.size===expectedDays&&[...stockDays.values()].every(rs=>[...entities].every(k=>rs.some(r=>entity(r)===k)));
   if(stocks.length&&complete){
     for(const f of ["stock","stockFbs","transit","reverse"])x[f]=stocks.every(r=>r[f]!=null)?sum(stocks,f)/expectedDays:null;
-    if(stocks.every(r=>costs.has(entity(r)) && [r.stock,r.stockFbs,r.transit,r.reverse].every(v=>v!=null)))x.stockCost=stocks.reduce((s,r)=>s+(r.stock+r.stockFbs+(r.transit??0)+(r.reverse??0))*costs.get(entity(r)),0)/expectedDays;
+    if(stocks.every(r=>costs.has(entity(r)) && r.stock!=null))x.stockCost=stocks.reduce((s,r)=>s+(r.stock+(r.stockFbs??0)+(r.transit??0)+(r.reverse??0))*costs.get(entity(r)),0)/expectedDays;
   }
   if (!traffic.length) for (const field of ["impressions","search_impressions","clicks","carts"]) x[field]=null;
-  const observedEntities=new Set([...traffic,...events.filter(r=>["orders","ads","pending","cancelled"].includes(r.kind)),...daily].map(entity));
+  const observedEntities=new Set([...traffic,...events.filter(isTrackedEvent),...daily].map(entity));
   x.trafficPairs=new Set(traffic.map(r=>JSON.stringify([r.day,entity(r)]))).size;
   x.expectedPairs=observedEntities.size*expectedDays;
   x.trafficComplete=x.trafficPairs===x.expectedPairs;

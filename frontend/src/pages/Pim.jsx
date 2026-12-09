@@ -58,10 +58,13 @@ export default function Pim() {
       setEditingId(null);
       return;
     }
-    const updated = await request(`/api/v1/pim/products/${product.marketplace}/${product.account_id}/${product.product_id}`, {
-      method: "PATCH",
-      body,
-    }).catch(() => null);
+    const updated = await request(
+      `/api/v1/pim/products/${encodeURIComponent(product.marketplace)}/${encodeURIComponent(product.account_id)}/${encodeURIComponent(product.product_id)}`,
+      {
+        method: "PATCH",
+        body,
+      }
+    ).catch(() => null);
     if (updated) {
       setProducts((prev) => prev.map((p) => (productKey(p) === productKey(product) ? updated : p)));
     }
