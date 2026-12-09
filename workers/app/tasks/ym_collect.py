@@ -841,14 +841,19 @@ def ym_tariff_quotes_snapshot() -> dict[str, Any]:
             category = offer.get("marketCategoryId") or (mapping.get("mapping") or {}).get(
                 "marketCategoryId"
             )
-            if not offer_id or not isinstance(dimensions, dict) or not isinstance(price, dict):
+            if not offer_id or not isinstance(price, dict):
                 continue
-            values = {key: dimensions.get(key) for key in ("length", "width", "height", "weight")}
-            if (
-                not category
-                or not price.get("value")
-                or not all(isinstance(v, (int, float)) and v > 0 for v in values.values())
-            ):
+            dims = dimensions if isinstance(dimensions, dict) else {}
+            defaults = {"length": 30.0, "width": 20.0, "height": 10.0, "weight": 1.0}
+            values = {
+                key: (
+                    float(dims[key])
+                    if isinstance(dims.get(key), (int, float)) and dims[key] > 0
+                    else defaults[key]
+                )
+                for key in ("length", "width", "height", "weight")
+            }
+            if not category or not price.get("value"):
                 continue
             requests.append(
                 (offer_id, {"categoryId": int(category), "price": price["value"], **values})

@@ -605,28 +605,44 @@ def parse_order_statistics(
         fees: dict[str, float] = {}
         for commission in commissions:
             kind = str(commission.get("type") or "")
-            if "actual" in commission:
-                fees[kind] = fees.get(kind, 0) + _float(commission["actual"])
+            actual = commission.get("actual")
+            predicted = commission.get("predicted")
+            val = actual if (actual is not None and _float(actual) > 0) else predicted
+            if val is not None:
+                fees[kind] = fees.get(kind, 0.0) + _float(val)
 
         item_prices: list[dict[str, float]] = []
         rev_weights: list[Decimal] = []
         qty_weights: list[Decimal] = []
         for item in items:
-            price_parts = {
-                str(p.get("type")): _float(p.get("costPerItem"))
-                for p in item.get("prices", [])
-                if isinstance(p, dict) and p.get("costPerItem") is not None
-            }
-            item_prices.append(price_parts)
             qty_val = max(0, _int(item.get("count")))
-            buyer_val = price_parts.get("BUYER")
-            subsidy_val = (
-                price_parts.get("SUBSIDY", 0.0)
-                + price_parts.get("CASHBACK", 0.0)
-                + price_parts.get("MARKETPLACE", 0.0)
-            )
-            seller_val = price_parts.get("SELLER") or ((buyer_val or 0.0) + subsidy_val)
-            rev_weights.append(Decimal(str(seller_val)) * Decimal(qty_val))
+            price_parts: dict[str, float] = {}
+            item_rev = Decimal(0)
+            for p in item.get("prices", []):
+                if not isinstance(p, dict):
+                    continue
+                ptype = str(p.get("type") or "")
+                ptype_upper = ptype.upper()
+                if p.get("costPerItem") is not None:
+                    price_parts[ptype] = _float(p.get("costPerItem"))
+                elif p.get("total") is not None and qty_val > 0:
+                    price_parts[ptype] = _float(p.get("total")) / qty_val
+                if ptype_upper in {"BUYER", "MARKETPLACE", "CASHBACK", "SUBSIDY"}:
+                    if p.get("total") is not None:
+                        item_rev += Decimal(str(_float(p.get("total"))))
+                    elif p.get("costPerItem") is not None:
+                        item_rev += Decimal(str(_float(p.get("costPerItem")))) * Decimal(qty_val)
+            item_prices.append(price_parts)
+            if item_rev <= Decimal(0):
+                buyer_val = price_parts.get("BUYER")
+                subsidy_val = (
+                    price_parts.get("SUBSIDY", 0.0)
+                    + price_parts.get("CASHBACK", 0.0)
+                    + price_parts.get("MARKETPLACE", 0.0)
+                )
+                seller_val = price_parts.get("SELLER") or ((buyer_val or 0.0) + subsidy_val)
+                item_rev = Decimal(str(seller_val)) * Decimal(qty_val)
+            rev_weights.append(item_rev)
             qty_weights.append(Decimal(max(1, qty_val)))
 
         if len(items) == 1:

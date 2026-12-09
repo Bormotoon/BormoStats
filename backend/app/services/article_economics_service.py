@@ -972,29 +972,322 @@ class ArticleEconomicsService:
                 warnings.append(msg)
                 errors.append(msg)
 
-            ym_sales_sql = """SELECT
+            ym_sales_sql = """WITH ym_os_rows AS (
+              SELECT
+                s.account_id AS account_id,
+                s.order_id AS order_id,
+                s.offer_id AS offer_id,
+                s.qty AS os_qty,
+                coalesce(
+                  nullIf(s.buyer_price, 0),
+                  nullIf(
+                    arraySum(
+                      pr -> if(
+                        upperUTF8(JSONExtractString(pr, 'type')) = 'BUYER',
+                        if(
+                          JSONExtract(pr, 'costPerItem', 'Nullable(Float64)') IS NOT NULL,
+                          JSONExtractFloat(pr, 'costPerItem'),
+                          JSONExtractFloat(pr, 'total') / greatest(s.qty, 1)
+                        ),
+                        0
+                      ),
+                      JSONExtractArrayRaw(s.payload, 'item', 'prices')
+                    ),
+                    0
+                  ),
+                  nullIf(JSONExtractFloat(s.payload, 'item', 'buyerPrice'), 0)
+                ) AS eff_buyer_price,
+                if(
+                  o.seller_price > 0,
+                  o.seller_price * s.qty,
+                  greatest(
+                    if(
+                      coalesce(s.buyer_price, 0) > 0,
+                      s.buyer_price * s.qty
+                        + coalesce(s.cashback, 0)
+                        + coalesce(s.marketplace_discount, 0),
+                      0
+                    ),
+                    arraySum(
+                      pr -> if(
+                        upperUTF8(JSONExtractString(pr, 'type'))
+                          IN ('BUYER', 'MARKETPLACE', 'CASHBACK', 'SUBSIDY'),
+                        if(
+                          JSONExtract(pr, 'total', 'Nullable(Float64)') IS NOT NULL,
+                          JSONExtractFloat(pr, 'total'),
+                          JSONExtractFloat(pr, 'costPerItem') * s.qty
+                        ),
+                        0
+                      ),
+                      JSONExtractArrayRaw(s.payload, 'item', 'prices')
+                    )
+                  )
+                ) AS item_rev,
+                sum(item_rev) OVER (PARTITION BY s.account_id, s.order_id) AS order_rev,
+                sum(s.qty) OVER (PARTITION BY s.account_id, s.order_id) AS order_qty,
+                if(order_rev > 0, item_rev / order_rev, s.qty / nullIf(order_qty, 0)) AS rev_share,
+                if(
+                  JSONLength(s.payload, 'order', 'commissions') > 0,
+                  JSONExtractArrayRaw(s.payload, 'order', 'commissions'),
+                  JSONExtractArrayRaw(s.payload, 'commissions')
+                ) AS comm_arr,
+                coalesce(
+                  s.fee,
+                  nullIf(
+                    arraySum(
+                      c -> if(
+                        JSONExtractString(c, 'type') = 'FEE',
+                        if(
+                          JSONExtract(c, 'actual', 'Nullable(Float64)') > 0,
+                          JSONExtractFloat(c, 'actual'),
+                          JSONExtractFloat(c, 'predicted')
+                        ),
+                        0
+                      ),
+                      comm_arr
+                    ) * rev_share,
+                    0
+                  )
+                ) AS eff_fee,
+                coalesce(
+                  s.acquiring,
+                  nullIf(
+                    arraySum(
+                      c -> if(
+                        JSONExtractString(c, 'type') IN ('AGENCY', 'PAYMENT_TRANSFER'),
+                        if(
+                          JSONExtract(c, 'actual', 'Nullable(Float64)') > 0,
+                          JSONExtractFloat(c, 'actual'),
+                          JSONExtractFloat(c, 'predicted')
+                        ),
+                        0
+                      ),
+                      comm_arr
+                    ) * rev_share,
+                    0
+                  )
+                ) AS eff_acquiring,
+                coalesce(
+                  s.logistics,
+                  nullIf(
+                    arraySum(
+                      c -> if(
+                        JSONExtractString(c, 'type') IN (
+                          'DELIVERY_TO_CUSTOMER',
+                          'EXPRESS_DELIVERY_TO_CUSTOMER',
+                          'SORTING',
+                          'INTAKE_SORTING',
+                          'CROSSREGIONAL_DELIVERY',
+                          'AGENCY_COMMISSION_3PL'
+                        ),
+                        if(
+                          JSONExtract(c, 'actual', 'Nullable(Float64)') > 0,
+                          JSONExtractFloat(c, 'actual'),
+                          JSONExtractFloat(c, 'predicted')
+                        ),
+                        0
+                      ),
+                      comm_arr
+                    ) * rev_share,
+                    0
+                  )
+                ) AS eff_logistics
+              FROM raw_ym_order_stats AS s FINAL
+              LEFT JOIN raw_ym_orders AS o FINAL
+                ON o.account_id = s.account_id
+                AND o.order_id = s.order_id
+                AND o.offer_id = s.offer_id
+              WHERE s.account_id IN {ym_accounts:Array(String)}
+            )
+            SELECT
               s.day AS day,
               s.account_id AS account_id,
               s.product_id AS product_id,
               sumIf(s.qty, s.is_return = 0) AS sales_qty,
               sumIf(s.price_gross * s.qty, s.is_return = 0) AS sales_rub,
               sumIf(
-                s.buyer_price * s.qty,
-                s.is_return = 0 AND s.buyer_price IS NOT NULL
+                coalesce(
+                  nullIf(s.buyer_price, 0),
+                  nullIf(os.buyer_price, 0),
+                  nullIf(JSONExtractFloat(s.meta_json, 'item', 'buyerPrice'), 0),
+                  nullIf(JSONExtractFloat(s.meta_json, 'raw', 'item', 'buyerPrice'), 0),
+                  nullIf(
+                    arraySum(
+                      pr -> if(
+                        upperUTF8(JSONExtractString(pr, 'type')) = 'BUYER',
+                        if(
+                          JSONExtract(pr, 'costPerItem', 'Nullable(Float64)') IS NOT NULL,
+                          JSONExtractFloat(pr, 'costPerItem'),
+                          JSONExtractFloat(pr, 'total') / greatest(abs(s.qty), 1)
+                        ),
+                        0
+                      ),
+                      if(
+                        JSONLength(s.meta_json, 'item', 'prices') > 0,
+                        JSONExtractArrayRaw(s.meta_json, 'item', 'prices'),
+                        JSONExtractArrayRaw(s.meta_json, 'raw', 'item', 'prices')
+                      )
+                    ),
+                    0
+                  ),
+                  nullIf(o.buyer_price, 0)
+                ) * s.qty,
+                s.is_return = 0 AND coalesce(
+                  nullIf(s.buyer_price, 0),
+                  nullIf(os.buyer_price, 0),
+                  nullIf(JSONExtractFloat(s.meta_json, 'item', 'buyerPrice'), 0),
+                  nullIf(JSONExtractFloat(s.meta_json, 'raw', 'item', 'buyerPrice'), 0),
+                  nullIf(
+                    arraySum(
+                      pr -> if(
+                        upperUTF8(JSONExtractString(pr, 'type')) = 'BUYER',
+                        if(
+                          JSONExtract(pr, 'costPerItem', 'Nullable(Float64)') IS NOT NULL,
+                          JSONExtractFloat(pr, 'costPerItem'),
+                          JSONExtractFloat(pr, 'total') / greatest(abs(s.qty), 1)
+                        ),
+                        0
+                      ),
+                      if(
+                        JSONLength(s.meta_json, 'item', 'prices') > 0,
+                        JSONExtractArrayRaw(s.meta_json, 'item', 'prices'),
+                        JSONExtractArrayRaw(s.meta_json, 'raw', 'item', 'prices')
+                      )
+                    ),
+                    0
+                  ),
+                  nullIf(o.buyer_price, 0)
+                ) IS NOT NULL
               ) AS buyer_sales_rub,
-              countIf(s.is_return = 0 AND s.buyer_price IS NULL) AS missing_buyer_sales,
+              countIf(s.is_return = 0 AND coalesce(
+                nullIf(s.buyer_price, 0),
+                nullIf(os.buyer_price, 0),
+                nullIf(JSONExtractFloat(s.meta_json, 'item', 'buyerPrice'), 0),
+                nullIf(JSONExtractFloat(s.meta_json, 'raw', 'item', 'buyerPrice'), 0),
+                nullIf(
+                  arraySum(
+                    pr -> if(
+                      upperUTF8(JSONExtractString(pr, 'type')) = 'BUYER',
+                      if(
+                        JSONExtract(pr, 'costPerItem', 'Nullable(Float64)') IS NOT NULL,
+                        JSONExtractFloat(pr, 'costPerItem'),
+                        JSONExtractFloat(pr, 'total') / greatest(abs(s.qty), 1)
+                      ),
+                      0
+                    ),
+                    if(
+                      JSONLength(s.meta_json, 'item', 'prices') > 0,
+                      JSONExtractArrayRaw(s.meta_json, 'item', 'prices'),
+                      JSONExtractArrayRaw(s.meta_json, 'raw', 'item', 'prices')
+                    )
+                  ),
+                  0
+                ),
+                nullIf(o.buyer_price, 0)
+              ) IS NULL) AS missing_buyer_sales,
               sumIf(abs(s.qty), s.is_return = 1) AS returns_qty,
               sumIf(s.price_gross * abs(s.qty), s.is_return = 1) AS returns_rub,
               sumIf(
-                s.buyer_price * abs(s.qty),
-                s.is_return = 1 AND s.buyer_price IS NOT NULL
+                coalesce(
+                  nullIf(s.buyer_price, 0),
+                  nullIf(JSONExtractFloat(s.meta_json, 'item', 'buyerPrice'), 0),
+                  nullIf(JSONExtractFloat(s.meta_json, 'raw', 'item', 'buyerPrice'), 0),
+                  nullIf(
+                    arraySum(
+                      pr -> if(
+                        upperUTF8(JSONExtractString(pr, 'type')) = 'BUYER',
+                        if(
+                          JSONExtract(pr, 'costPerItem', 'Nullable(Float64)') IS NOT NULL,
+                          JSONExtractFloat(pr, 'costPerItem'),
+                          JSONExtractFloat(pr, 'total') / greatest(abs(s.qty), 1)
+                        ),
+                        0
+                      ),
+                      if(
+                        JSONLength(s.meta_json, 'item', 'prices') > 0,
+                        JSONExtractArrayRaw(s.meta_json, 'item', 'prices'),
+                        JSONExtractArrayRaw(s.meta_json, 'raw', 'item', 'prices')
+                      )
+                    ),
+                    0
+                  ),
+                  nullIf(o.buyer_price, 0)
+                ) * abs(s.qty),
+                s.is_return = 1 AND coalesce(
+                  nullIf(s.buyer_price, 0),
+                  nullIf(JSONExtractFloat(s.meta_json, 'item', 'buyerPrice'), 0),
+                  nullIf(JSONExtractFloat(s.meta_json, 'raw', 'item', 'buyerPrice'), 0),
+                  nullIf(
+                    arraySum(
+                      pr -> if(
+                        upperUTF8(JSONExtractString(pr, 'type')) = 'BUYER',
+                        if(
+                          JSONExtract(pr, 'costPerItem', 'Nullable(Float64)') IS NOT NULL,
+                          JSONExtractFloat(pr, 'costPerItem'),
+                          JSONExtractFloat(pr, 'total') / greatest(abs(s.qty), 1)
+                        ),
+                        0
+                      ),
+                      if(
+                        JSONLength(s.meta_json, 'item', 'prices') > 0,
+                        JSONExtractArrayRaw(s.meta_json, 'item', 'prices'),
+                        JSONExtractArrayRaw(s.meta_json, 'raw', 'item', 'prices')
+                      )
+                    ),
+                    0
+                  ),
+                  nullIf(o.buyer_price, 0)
+                ) IS NOT NULL
               ) AS buyer_returns_rub,
-              countIf(s.is_return = 1 AND s.buyer_price IS NULL) AS missing_buyer_returns,
-              sumIf(os.fee, s.is_return = 0 AND os.fee IS NOT NULL) AS stats_fee,
-              sumIf(os.acquiring, s.is_return = 0 AND os.acquiring IS NOT NULL) AS stats_acq,
-              sumIf(os.logistics, s.is_return = 0 AND os.logistics IS NOT NULL) AS stats_log,
-              countIf(s.is_return = 0 AND os.fee IS NOT NULL) AS stats_fee_cnt,
-              countIf(s.is_return = 0) AS sales_row_cnt,
+              countIf(s.is_return = 1 AND coalesce(
+                nullIf(s.buyer_price, 0),
+                nullIf(JSONExtractFloat(s.meta_json, 'item', 'buyerPrice'), 0),
+                nullIf(JSONExtractFloat(s.meta_json, 'raw', 'item', 'buyerPrice'), 0),
+                nullIf(
+                  arraySum(
+                    pr -> if(
+                      upperUTF8(JSONExtractString(pr, 'type')) = 'BUYER',
+                      if(
+                        JSONExtract(pr, 'costPerItem', 'Nullable(Float64)') IS NOT NULL,
+                        JSONExtractFloat(pr, 'costPerItem'),
+                        JSONExtractFloat(pr, 'total') / greatest(abs(s.qty), 1)
+                      ),
+                      0
+                    ),
+                    if(
+                      JSONLength(s.meta_json, 'item', 'prices') > 0,
+                      JSONExtractArrayRaw(s.meta_json, 'item', 'prices'),
+                      JSONExtractArrayRaw(s.meta_json, 'raw', 'item', 'prices')
+                    )
+                  ),
+                  0
+                ),
+                nullIf(o.buyer_price, 0)
+              ) IS NULL) AS missing_buyer_returns,
+              sumIf(
+                if(
+                  os.fee IS NOT NULL AND os.fee > 0,
+                  os.fee * (s.qty / if(os.os_qty > 0, os.os_qty, s.qty)),
+                  s.price_gross * s.qty * coalesce(p.commission_pct, 0) / 100.0
+                ),
+                s.is_return = 0
+              ) AS est_commission,
+              sumIf(
+                if(
+                  os.acquiring IS NOT NULL AND os.acquiring > 0,
+                  os.acquiring * (s.qty / if(os.os_qty > 0, os.os_qty, s.qty)),
+                  coalesce(p.acquiring_rub, 0) * s.qty
+                ),
+                s.is_return = 0
+              ) AS est_acquiring,
+              sumIf(
+                if(
+                  os.logistics IS NOT NULL AND os.logistics > 0,
+                  os.logistics * (s.qty / if(os.os_qty > 0, os.os_qty, s.qty)),
+                  coalesce(p.logistics_rub, 0) * s.qty
+                ),
+                s.is_return = 0
+              ) AS est_logistics,
               any(p.commission_pct) AS commission_pct,
               any(p.acquiring_rub) AS acquiring_rub,
               any(p.logistics_rub) AS logistics_rub
@@ -1004,16 +1297,31 @@ class ArticleEconomicsService:
                 account_id,
                 order_id,
                 offer_id,
-                any(fee) AS fee,
-                any(acquiring) AS acquiring,
-                any(logistics) AS logistics
-              FROM raw_ym_order_stats FINAL
-              WHERE account_id IN {ym_accounts:Array(String)}
+                any(os_qty) AS os_qty,
+                any(eff_buyer_price) AS buyer_price,
+                any(eff_fee) AS fee,
+                any(eff_acquiring) AS acquiring,
+                any(eff_logistics) AS logistics
+              FROM ym_os_rows
               GROUP BY account_id, order_id, offer_id
             ) AS os
-              ON s.account_id = os.account_id
+              ON s.is_return = 0
+              AND s.account_id = os.account_id
               AND toUInt64OrZero(ifNull(s.order_id, '')) = os.order_id
               AND ifNull(s.offer_id, '') = os.offer_id
+            LEFT JOIN (
+              SELECT
+                account_id,
+                order_id,
+                offer_id,
+                any(buyer_price) AS buyer_price
+              FROM raw_ym_orders FINAL
+              WHERE account_id IN {ym_accounts:Array(String)}
+              GROUP BY account_id, order_id, offer_id
+            ) AS o
+              ON s.account_id = o.account_id
+              AND toUInt64OrZero(ifNull(s.order_id, '')) = o.order_id
+              AND ifNull(s.offer_id, '') = o.offer_id
             LEFT JOIN (
               SELECT
                 account_id,
@@ -1072,26 +1380,9 @@ class ArticleEconomicsService:
                         returns_q = abs(raw_q) if raw_q < ZERO else ZERO
                         returns_rev = abs(raw_rev) if raw_q < ZERO else ZERO
                         ym_buyer_returns = None
-                    sales_row_cnt = int(r.get("sales_row_cnt") or 0)
-                    stats_fee_cnt = int(r.get("stats_fee_cnt") or 0)
-                    use_order_stats_fees = (
-                        not has_real_fin and sales_row_cnt > 0 and stats_fee_cnt == sales_row_cnt
-                    )
-                    sale_comm = (
-                        Decimal(str(r.get("stats_fee") or 0))
-                        if use_order_stats_fees
-                        else sales_rev * comm_p / Decimal(100)
-                    )
-                    sale_acq = (
-                        Decimal(str(r.get("stats_acq") or 0))
-                        if use_order_stats_fees
-                        else acq_unit * sales_q
-                    )
-                    sale_log = (
-                        Decimal(str(r.get("stats_log") or 0))
-                        if use_order_stats_fees
-                        else log_unit * sales_q
-                    )
+                    sale_comm = ZERO if has_real_fin else Decimal(str(r.get("est_commission") or 0))
+                    sale_acq = ZERO if has_real_fin else Decimal(str(r.get("est_acquiring") or 0))
+                    sale_log = ZERO if has_real_fin else Decimal(str(r.get("est_logistics") or 0))
                     if sales_q > ZERO or sales_rev != ZERO:
                         engines[("ym", aid_val)].add_standardized_sale(
                             sku=str(r["product_id"]),

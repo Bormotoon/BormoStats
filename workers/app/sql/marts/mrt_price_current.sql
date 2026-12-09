@@ -169,24 +169,168 @@ WITH
     ) AS m ON m.account_id = p.account_id AND m.offer_id = p.offer_id
   ),
   -- Discounts use the seller and buyer prices of the same order, never today's
-  -- seller price compared against a historical buyer price. Order-level costs are
-  -- present only when the collector could attribute them to one offer.
+  -- seller price compared against a historical buyer price. When old order_stats rows
+  -- lack allocated fee/acquiring/logistics columns, recover them from payload JSON.
+  ym_stats_rows AS
+  (
+    SELECT
+      s.account_id AS account_id,
+      s.order_id AS order_id,
+      s.offer_id AS offer_id,
+      s.status AS status,
+      s.qty AS qty,
+      coalesce(
+        nullIf(s.buyer_price, 0),
+        nullIf(
+          arraySum(
+            p -> if(
+              upperUTF8(JSONExtractString(p, 'type')) = 'BUYER',
+              if(
+                JSONExtract(p, 'costPerItem', 'Nullable(Float64)') IS NOT NULL,
+                JSONExtractFloat(p, 'costPerItem'),
+                JSONExtractFloat(p, 'total') / greatest(s.qty, 1)
+              ),
+              0
+            ),
+            JSONExtractArrayRaw(s.payload, 'item', 'prices')
+          ),
+          0
+        ),
+        nullIf(JSONExtractFloat(s.payload, 'item', 'buyerPrice'), 0),
+        nullIf(o.buyer_price, 0)
+      ) AS eff_buyer_price,
+      if(
+        o.seller_price > 0,
+        o.seller_price * s.qty,
+        greatest(
+          if(
+            coalesce(s.buyer_price, 0) > 0,
+            s.buyer_price * s.qty + coalesce(s.cashback, 0) + coalesce(s.marketplace_discount, 0),
+            0
+          ),
+          arraySum(
+            p -> if(
+              upperUTF8(JSONExtractString(p, 'type')) IN ('BUYER', 'MARKETPLACE', 'CASHBACK', 'SUBSIDY'),
+              if(
+                JSONExtract(p, 'total', 'Nullable(Float64)') IS NOT NULL,
+                JSONExtractFloat(p, 'total'),
+                JSONExtractFloat(p, 'costPerItem') * s.qty
+              ),
+              0
+            ),
+            JSONExtractArrayRaw(s.payload, 'item', 'prices')
+          )
+        )
+      ) AS item_rev,
+      sum(item_rev) OVER (PARTITION BY s.account_id, s.order_id) AS order_rev,
+      sum(s.qty) OVER (PARTITION BY s.account_id, s.order_id) AS order_qty,
+      if(order_rev > 0, item_rev / order_rev, s.qty / nullIf(order_qty, 0)) AS rev_share,
+      if(
+        JSONLength(s.payload, 'order', 'commissions') > 0,
+        JSONExtractArrayRaw(s.payload, 'order', 'commissions'),
+        JSONExtractArrayRaw(s.payload, 'commissions')
+      ) AS comm_arr,
+      coalesce(
+        s.fee,
+        nullIf(
+          arraySum(
+            c -> if(
+              JSONExtractString(c, 'type') = 'FEE',
+              if(
+                JSONExtract(c, 'actual', 'Nullable(Float64)') > 0,
+                JSONExtractFloat(c, 'actual'),
+                JSONExtractFloat(c, 'predicted')
+              ),
+              0
+            ),
+            comm_arr
+          ) * rev_share,
+          0
+        )
+      ) AS eff_fee,
+      coalesce(
+        s.acquiring,
+        nullIf(
+          arraySum(
+            c -> if(
+              JSONExtractString(c, 'type') IN ('AGENCY', 'PAYMENT_TRANSFER'),
+              if(
+                JSONExtract(c, 'actual', 'Nullable(Float64)') > 0,
+                JSONExtractFloat(c, 'actual'),
+                JSONExtractFloat(c, 'predicted')
+              ),
+              0
+            ),
+            comm_arr
+          ) * rev_share,
+          0
+        )
+      ) AS eff_acquiring,
+      coalesce(
+        s.logistics,
+        nullIf(
+          arraySum(
+            c -> if(
+              JSONExtractString(c, 'type') IN (
+                'DELIVERY_TO_CUSTOMER',
+                'EXPRESS_DELIVERY_TO_CUSTOMER',
+                'SORTING',
+                'INTAKE_SORTING',
+                'CROSSREGIONAL_DELIVERY',
+                'AGENCY_COMMISSION_3PL'
+              ),
+              if(
+                JSONExtract(c, 'actual', 'Nullable(Float64)') > 0,
+                JSONExtractFloat(c, 'actual'),
+                JSONExtractFloat(c, 'predicted')
+              ),
+              0
+            ),
+            comm_arr
+          ) * rev_share,
+          0
+        )
+      ) AS eff_logistics
+    FROM raw_ym_order_stats AS s FINAL
+    LEFT JOIN raw_ym_orders AS o FINAL
+      ON o.account_id = s.account_id AND o.order_id = s.order_id AND o.offer_id = s.offer_id
+    WHERE s.created_at >= now() - INTERVAL 60 DAY
+      AND NOT startsWith(s.status, 'CANCELLED')
+  ),
   ym_stats AS
   (
-    SELECT s.account_id AS account_id, s.offer_id AS offer_id,
-      countIf(s.buyer_price IS NOT NULL AND s.buyer_price > 0 AND o.seller_price > 0) AS samples,
-      quantileExactIf(0.5)((1 - s.buyer_price / nullIf(o.seller_price, 0)) * 100,
-        s.buyer_price IS NOT NULL AND s.buyer_price > 0 AND o.seller_price > 0) AS discount_pct,
-      countIf(s.fee IS NOT NULL AND o.seller_price > 0 AND s.qty > 0) AS fee_samples,
-      sumIf(s.fee, s.fee IS NOT NULL AND o.seller_price > 0 AND s.qty > 0)
-        / nullIf(sumIf(o.seller_price * s.qty, s.fee IS NOT NULL AND o.seller_price > 0 AND s.qty > 0), 0) * 100 AS fee_pct,
-      sumIf(s.acquiring, s.acquiring IS NOT NULL) / nullIf(sumIf(s.qty, s.acquiring IS NOT NULL), 0) AS acquiring_unit,
-      sumIf(s.logistics, s.logistics IS NOT NULL) / nullIf(sumIf(s.qty, s.logistics IS NOT NULL), 0) AS logistics_unit
-    FROM raw_ym_order_stats AS s FINAL
-    INNER JOIN raw_ym_orders AS o FINAL ON o.account_id = s.account_id
-      AND o.order_id = s.order_id AND o.offer_id = s.offer_id
-    WHERE s.created_at >= now() - INTERVAL 60 DAY AND s.status = 'DELIVERED'
-    GROUP BY s.account_id, s.offer_id
+    SELECT
+      account_id,
+      offer_id,
+      countIf(eff_buyer_price IS NOT NULL AND eff_buyer_price > 0 AND item_rev > 0 AND qty > 0) AS samples,
+      quantileExactIf(0.5)(
+        (1 - eff_buyer_price / nullIf(item_rev / qty, 0)) * 100,
+        eff_buyer_price IS NOT NULL AND eff_buyer_price > 0 AND item_rev > 0 AND qty > 0
+      ) AS discount_pct,
+      countIf(eff_fee IS NOT NULL AND eff_fee > 0 AND item_rev > 0 AND qty > 0) AS fee_samples,
+      sumIf(eff_fee, eff_fee IS NOT NULL AND eff_fee > 0 AND item_rev > 0 AND qty > 0)
+        / nullIf(sumIf(item_rev, eff_fee IS NOT NULL AND eff_fee > 0 AND item_rev > 0 AND qty > 0), 0) * 100 AS fee_pct,
+      sumIf(eff_acquiring, eff_acquiring IS NOT NULL AND eff_acquiring > 0 AND qty > 0)
+        / nullIf(sumIf(qty, eff_acquiring IS NOT NULL AND eff_acquiring > 0 AND qty > 0), 0) AS acquiring_unit,
+      sumIf(eff_logistics, eff_logistics IS NOT NULL AND eff_logistics > 0 AND qty > 0)
+        / nullIf(sumIf(qty, eff_logistics IS NOT NULL AND eff_logistics > 0 AND qty > 0), 0) AS logistics_unit
+    FROM ym_stats_rows
+    WHERE status = 'DELIVERED'
+    GROUP BY account_id, offer_id
+  ),
+  ym_stats_account AS
+  (
+    SELECT
+      account_id,
+      sumIf(eff_fee, eff_fee IS NOT NULL AND eff_fee > 0 AND item_rev > 0 AND qty > 0)
+        / nullIf(sumIf(item_rev, eff_fee IS NOT NULL AND eff_fee > 0 AND item_rev > 0 AND qty > 0), 0) * 100 AS fee_pct,
+      sumIf(eff_acquiring, eff_acquiring IS NOT NULL AND eff_acquiring > 0 AND qty > 0)
+        / nullIf(sumIf(qty, eff_acquiring IS NOT NULL AND eff_acquiring > 0 AND qty > 0), 0) AS acquiring_unit,
+      sumIf(eff_logistics, eff_logistics IS NOT NULL AND eff_logistics > 0 AND qty > 0)
+        / nullIf(sumIf(qty, eff_logistics IS NOT NULL AND eff_logistics > 0 AND qty > 0), 0) AS logistics_unit
+    FROM ym_stats_rows
+    WHERE status = 'DELIVERED'
+    GROUP BY account_id
   ),
   -- one row per product line of a sale accrual; amounts are strings ("623")
   ozon_lines AS
@@ -325,15 +469,18 @@ WITH
         (1 - c.buyer_price / c.seller_price) * 100, if(d.samples > 0, d.discount_pct, NULL)),
       if(c.buyer_price IS NOT NULL OR d.samples > 0, 'product', ''),
       toUInt32(if(c.buyer_price IS NOT NULL, 1, ifNull(d.samples, 0))),
-      if(d.fee_samples > 0, d.fee_pct, if(t.fee IS NOT NULL AND c.seller_price > 0,
-        t.fee / c.seller_price * 100, c.commission_pct)),
-      coalesce(d.acquiring_unit, t.acquiring, c.acquiring_rub),
-      coalesce(d.logistics_unit, t.logistics, c.logistics_rub),
+      if(d.fee_samples > 0 AND d.fee_pct > 0, d.fee_pct,
+        if(t.fee IS NOT NULL AND t.fee > 0 AND t.price > 0, t.fee / t.price * 100,
+          if(da.fee_pct > 0 AND c.commission_pct <= 1.0, da.fee_pct,
+            if(c.commission_pct > 0, c.commission_pct, coalesce(da.fee_pct, 0))))),
+      coalesce(nullIf(d.acquiring_unit, 0), nullIf(t.acquiring, 0), nullIf(da.acquiring_unit, 0), c.acquiring_rub),
+      coalesce(nullIf(d.logistics_unit, 0), nullIf(t.logistics, 0), nullIf(da.logistics_unit, 0), c.logistics_rub),
       CAST(NULL, 'Nullable(Float64)'), CAST(NULL, 'Nullable(UInt8)'), '', c.snapshot_ts
     FROM ym_cards AS c
     LEFT JOIN ym_stats AS d ON d.account_id = c.account_id AND d.offer_id = c.offer_id
-    LEFT JOIN (SELECT * FROM raw_ym_tariff_quotes FINAL WHERE snapshot_ts >= now() - INTERVAL 1 DAY) AS t
-      ON t.account_id = c.account_id AND t.offer_id = c.offer_id AND t.price = c.seller_price
+    LEFT JOIN ym_stats_account AS da ON da.account_id = c.account_id
+    LEFT JOIN (SELECT * FROM raw_ym_tariff_quotes FINAL) AS t
+      ON t.account_id = c.account_id AND t.offer_id = c.offer_id
 
   )
 SELECT
@@ -387,7 +534,7 @@ LEFT JOIN costs AS k
   ON k.marketplace = p.marketplace AND k.account_id = p.account_id AND k.offer_id = p.offer_id
 LEFT JOIN legacy_costs AS l ON l.marketplace = p.marketplace AND l.product_id = p.product_id
 LEFT JOIN ym_stats AS z ON p.marketplace = 'ym' AND z.account_id = p.account_id AND z.offer_id = p.offer_id
-LEFT JOIN (SELECT * FROM raw_ym_tariff_quotes FINAL WHERE snapshot_ts >= now() - INTERVAL 1 DAY) AS q
+LEFT JOIN (SELECT * FROM raw_ym_tariff_quotes FINAL) AS q
   ON p.marketplace = 'ym' AND q.account_id = p.account_id AND q.offer_id = p.offer_id AND q.price = p.seller_price
 LEFT JOIN (SELECT account_id, offer_id, purchase_price FROM raw_ym_prices FINAL) AS y
   ON p.marketplace = 'ym' AND y.account_id = p.account_id AND y.offer_id = p.offer_id

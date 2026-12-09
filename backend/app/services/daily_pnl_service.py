@@ -137,8 +137,103 @@ class DailyPnlService:
             sum(s.qty) AS qty,
             sumIf(s.price_gross * s.qty, s.is_return = 0) AS sales_revenue,
             sumIf(s.price_gross * abs(s.qty), s.is_return = 1) AS returns_amount,
-            sumIf(s.buyer_price * s.qty, s.buyer_price IS NOT NULL) AS net_buyer_revenue,
-            countIf(s.buyer_price IS NULL) AS missing_buyer,
+            sumIf(
+                coalesce(
+                    nullIf(s.buyer_price, 0),
+                    if(
+                        s.marketplace = 'ym',
+                        coalesce(
+                            nullIf(JSONExtractFloat(s.meta_json, 'item', 'buyerPrice'), 0),
+                            nullIf(JSONExtractFloat(s.meta_json, 'raw', 'item', 'buyerPrice'), 0),
+                            nullIf(
+                                arraySum(
+                                    pr -> if(
+                                        upperUTF8(JSONExtractString(pr, 'type')) = 'BUYER',
+                                        if(
+                                            JSONExtract(pr, 'costPerItem', 'Nullable(Float64)')
+                                            IS NOT NULL,
+                                            JSONExtractFloat(pr, 'costPerItem'),
+                                            JSONExtractFloat(pr, 'total') / greatest(abs(s.qty), 1)
+                                        ),
+                                        0
+                                    ),
+                                    if(
+                                        JSONLength(s.meta_json, 'item', 'prices') > 0,
+                                        JSONExtractArrayRaw(s.meta_json, 'item', 'prices'),
+                                        JSONExtractArrayRaw(s.meta_json, 'raw', 'item', 'prices')
+                                    )
+                                ),
+                                0
+                            )
+                        ),
+                        CAST(NULL, 'Nullable(Float64)')
+                    )
+                ) * s.qty,
+                coalesce(
+                    nullIf(s.buyer_price, 0),
+                    if(
+                        s.marketplace = 'ym',
+                        coalesce(
+                            nullIf(JSONExtractFloat(s.meta_json, 'item', 'buyerPrice'), 0),
+                            nullIf(JSONExtractFloat(s.meta_json, 'raw', 'item', 'buyerPrice'), 0),
+                            nullIf(
+                                arraySum(
+                                    pr -> if(
+                                        upperUTF8(JSONExtractString(pr, 'type')) = 'BUYER',
+                                        if(
+                                            JSONExtract(pr, 'costPerItem', 'Nullable(Float64)')
+                                            IS NOT NULL,
+                                            JSONExtractFloat(pr, 'costPerItem'),
+                                            JSONExtractFloat(pr, 'total') / greatest(abs(s.qty), 1)
+                                        ),
+                                        0
+                                    ),
+                                    if(
+                                        JSONLength(s.meta_json, 'item', 'prices') > 0,
+                                        JSONExtractArrayRaw(s.meta_json, 'item', 'prices'),
+                                        JSONExtractArrayRaw(s.meta_json, 'raw', 'item', 'prices')
+                                    )
+                                ),
+                                0
+                            )
+                        ),
+                        CAST(NULL, 'Nullable(Float64)')
+                    )
+                ) IS NOT NULL
+            ) AS net_buyer_revenue,
+            countIf(
+                coalesce(
+                    nullIf(s.buyer_price, 0),
+                    if(
+                        s.marketplace = 'ym',
+                        coalesce(
+                            nullIf(JSONExtractFloat(s.meta_json, 'item', 'buyerPrice'), 0),
+                            nullIf(JSONExtractFloat(s.meta_json, 'raw', 'item', 'buyerPrice'), 0),
+                            nullIf(
+                                arraySum(
+                                    pr -> if(
+                                        upperUTF8(JSONExtractString(pr, 'type')) = 'BUYER',
+                                        if(
+                                            JSONExtract(pr, 'costPerItem', 'Nullable(Float64)')
+                                            IS NOT NULL,
+                                            JSONExtractFloat(pr, 'costPerItem'),
+                                            JSONExtractFloat(pr, 'total') / greatest(abs(s.qty), 1)
+                                        ),
+                                        0
+                                    ),
+                                    if(
+                                        JSONLength(s.meta_json, 'item', 'prices') > 0,
+                                        JSONExtractArrayRaw(s.meta_json, 'item', 'prices'),
+                                        JSONExtractArrayRaw(s.meta_json, 'raw', 'item', 'prices')
+                                    )
+                                ),
+                                0
+                            )
+                        ),
+                        CAST(NULL, 'Nullable(Float64)')
+                    )
+                ) IS NULL
+            ) AS missing_buyer,
             sum(s.payout) AS payout_after_commission,
             sum(s.qty * if(ifNull(oc.cost_price_rub,0)>0,
                            oc.cost_price_rub,
