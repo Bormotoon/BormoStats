@@ -56,6 +56,7 @@ def sent(monkeypatch: pytest.MonkeyPatch) -> list[tuple[str, str, str]]:
     monkeypatch.setenv("WB_TOKEN_FEEDBACKS", "feedbacks-token")
     monkeypatch.delenv("OZON_CLIENT_ID", raising=False)
     monkeypatch.delenv("AI_API_URL", raising=False)
+    monkeypatch.delenv("REVIEW_AUTO_REPLY_ACTIONS_ENABLED", raising=False)
     monkeypatch.setattr(reviews_task, "WbFeedbacksClient", _FakeWb)
     monkeypatch.setattr(reviews_task, "send_reply", fake_send)
     monkeypatch.setattr(review_service, "send_reply", fake_send)

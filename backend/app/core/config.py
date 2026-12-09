@@ -125,6 +125,13 @@ class Settings(BaseSettings):
         default="20/minute", alias="ADMIN_RATE_LIMIT_PER_MINUTE"
     )
 
+    @field_validator("review_auto_reply_actions_enabled", mode="before")
+    @classmethod
+    def _empty_str_to_none(cls, value: object) -> object:
+        if isinstance(value, str) and not value.strip():
+            return None
+        return value
+
     @field_validator(
         "wb_finance_token",
         "wb_prices_token",
