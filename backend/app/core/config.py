@@ -77,6 +77,10 @@ class Settings(BaseSettings):
     ai_api_url: str = Field(default="", alias="AI_API_URL")
     ai_api_key: str = Field(default="", alias="AI_API_KEY")
     ai_model: str = Field(default="gpt-4o-mini", alias="AI_MODEL")
+    llama_cpp_url: str = Field(default="", alias="LLAMA_CPP_URL")
+    llama_cpp_api_key: str = Field(default="", alias="LLAMA_CPP_API_KEY")
+    llama_cpp_model: str = Field(default="local-model", alias="LLAMA_CPP_MODEL")
+    llama_cpp_timeout_seconds: float = Field(default=90.0, alias="LLAMA_CPP_TIMEOUT_SECONDS")
 
     wb_account_id: str = Field(default="default", alias="WB_ACCOUNT_ID")
     ozon_account_id: str = Field(default="default", alias="OZON_ACCOUNT_ID")

@@ -196,12 +196,17 @@ class ReviewService:
             {"oid": self._org},
         )
         with_text, without_text = counts[0] if counts else (0, 0)
+        with self._ai() as ai_client, self._llama_cpp() as llama_client:
+            ai_avail = ai_client.available
+            llama_avail = llama_client.available
         return ReviewSummary(
             unanswered_with_text=int(with_text),
             unanswered_without_text=int(without_text),
             sent_today=int(sent[0][0]) if sent else 0,
             sync=[ReviewSyncState(**r) for r in sync],
-            ai_available=self._ai().available,
+            ai_available=ai_avail or llama_avail,
+            llama_cpp_available=llama_avail,
+            llama_cpp_model=self._settings.llama_cpp_model,
         )
 
     # -- replies --
@@ -209,6 +214,35 @@ class ReviewService:
     def _ai(self) -> AiReplyClient:
         s = self._settings
         return AiReplyClient(s.ai_api_url, s.ai_api_key, s.ai_model)
+
+    def _llama_cpp(self) -> AiReplyClient:
+        s = self._settings
+        if s.llama_cpp_url:
+            return AiReplyClient(
+                s.llama_cpp_url,
+                s.llama_cpp_api_key,
+                s.llama_cpp_model,
+                allow_empty_key=True,
+                timeout=s.llama_cpp_timeout_seconds,
+                provider="llama_cpp",
+            )
+        if s.ai_api_url:
+            return AiReplyClient(
+                s.ai_api_url,
+                s.ai_api_key,
+                s.ai_model,
+                allow_empty_key=True,
+                timeout=s.llama_cpp_timeout_seconds,
+                provider="llama_cpp",
+            )
+        return AiReplyClient(
+            "",
+            "",
+            s.llama_cpp_model,
+            allow_empty_key=True,
+            timeout=s.llama_cpp_timeout_seconds,
+            provider="llama_cpp",
+        )
 
     def reply(self, marketplace: str, review_id: str, text: str, author: str) -> Review:
         review = self.get_review(marketplace, review_id)
@@ -259,9 +293,24 @@ class ReviewService:
                 product=review.product_name,
             )
             return DraftResult(text=text or "", source="template")
-        with self._ai() as ai:
+        use_llama = source == "llama_cpp"
+        if source == "ai":
+            org_settings = load_settings(self._ch, self._org)
+            if org_settings.llama_cpp_enabled:
+                use_llama = True
+            else:
+                with self._ai() as std_ai, self._llama_cpp() as llama_ai:
+                    if not std_ai.available and llama_ai.available:
+                        use_llama = True
+        client = self._llama_cpp() if use_llama else self._ai()
+        with client as ai:
             if not ai.available:
-                raise AiUnavailableError("AI_API_URL and AI_API_KEY are not set")
+                msg = (
+                    "LLAMA_CPP_URL is not set"
+                    if use_llama
+                    else "AI_API_URL and AI_API_KEY are not set"
+                )
+                raise AiUnavailableError(msg)
             text = ai.review_reply(
                 rating=review.rating,
                 text=review.text,
@@ -272,7 +321,7 @@ class ReviewService:
             )
         if not text:
             raise AiUnavailableError("the AI service did not answer")
-        return DraftResult(text=text, source="ai")
+        return DraftResult(text=text, source="llama_cpp" if source == "llama_cpp" else "ai")
 
     # -- settings and templates --
 
@@ -281,15 +330,27 @@ class ReviewService:
         return ReviewSettingsBody.model_validate(
             {
                 "auto_enabled": s.auto_enabled,
+                "llama_cpp_enabled": s.llama_cpp_enabled,
+                "auto_with_text_enabled": s.auto_with_text_enabled,
                 "modes": {str(r): s.modes.get(r, "off") for r in RATINGS},
+                "text_modes": {str(r): s.text_modes.get(r, "off") for r in RATINGS},
             }
         )
 
     def save_settings(self, body: ReviewSettingsBody) -> ReviewSettingsBody:
         current = load_settings(self._ch, self._org)
         modes = {**current.modes, **{int(k): v for k, v in body.modes.items()}}
+        text_modes = {**current.text_modes, **{int(k): v for k, v in body.text_modes.items()}}
         save_settings(
-            self._ch, self._org, ReviewSettings(auto_enabled=body.auto_enabled, modes=modes)
+            self._ch,
+            self._org,
+            ReviewSettings(
+                auto_enabled=body.auto_enabled,
+                llama_cpp_enabled=body.llama_cpp_enabled,
+                auto_with_text_enabled=body.auto_with_text_enabled,
+                modes=modes,
+                text_modes=text_modes,
+            ),
         )
         return self.get_settings()
 

@@ -14,14 +14,24 @@ const TABS = [
 ];
 const RATINGS = [5, 4, 3, 2, 1];
 const PAGE = 30;
-const MODE_LABELS = { off: "Не отвечать", template: "Шаблон из списка", ai: "Генерация ИИ" };
+const MODE_LABELS = {
+  off: "Не отвечать",
+  template: "Шаблон из списка",
+  ai: "Генерация ИИ",
+  llama_cpp: "Генерация llama.cpp",
+};
 const SYNC_STATUS = {
   ok: "собраны",
   unavailable: "нет доступа к методу",
   error: "ошибка",
   no_credentials: "нет ключа",
 };
-const SOURCE_LABELS = { manual: "вручную", auto_template: "автоответ, шаблон", auto_ai: "автоответ, ИИ" };
+const SOURCE_LABELS = {
+  manual: "вручную",
+  auto_template: "автоответ, шаблон",
+  auto_ai: "автоответ, ИИ",
+  auto_llama_cpp: "автоответ, llama.cpp",
+};
 
 const buttonClass =
   "inline-flex items-center gap-1 px-3 py-1.5 rounded-full border border-[var(--color-outline-variant)] text-sm font-medium hover:bg-[var(--color-surface-container)] disabled:opacity-50 focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--color-primary)]";
@@ -273,7 +283,19 @@ function AutoReplies({ summary }) {
   const [busy, setBusy] = useState(false);
 
   useEffect(() => {
-    safeCall(() => request("/api/v1/reviews/settings", { admin: true })).then((res) => setSettings(res.ok ? res.data : { auto_enabled: false, modes: {} }));
+    safeCall(() => request("/api/v1/reviews/settings", { admin: true })).then((res) =>
+      setSettings(
+        res.ok
+          ? res.data
+          : {
+              auto_enabled: false,
+              llama_cpp_enabled: false,
+              auto_with_text_enabled: false,
+              modes: {},
+              text_modes: {},
+            }
+      )
+    );
   }, []);
 
   if (!settings) return <Spinner />;
@@ -286,18 +308,50 @@ function AutoReplies({ summary }) {
     setMessage(res.ok ? "Сохранено" : res.error);
     if (res.ok) setSettings(res.data);
   };
-  const usesAi = Object.values(settings.modes || {}).includes("ai");
+
+  const allOff = (map) => RATINGS.every((r) => !map?.[String(r)] || map[String(r)] === "off");
+  const fillLlamaCpp = (map) =>
+    Object.fromEntries(
+      RATINGS.map((r) => [String(r), !map?.[String(r)] || map[String(r)] === "off" ? "llama_cpp" : map[String(r)]])
+    );
+
+  const toggleLlamaCpp = (checked) => {
+    const next = { ...settings, llama_cpp_enabled: checked };
+    if (checked) {
+      if (allOff(settings.modes)) next.modes = fillLlamaCpp(settings.modes);
+      if (settings.auto_with_text_enabled && allOff(settings.text_modes)) {
+        next.text_modes = fillLlamaCpp(settings.text_modes);
+      }
+    }
+    save(next);
+  };
+
+  const toggleAutoWithText = (checked) => {
+    const next = { ...settings, auto_with_text_enabled: checked };
+    if (checked && settings.llama_cpp_enabled && allOff(settings.text_modes)) {
+      next.text_modes = fillLlamaCpp(settings.text_modes);
+    }
+    save(next);
+  };
+
+  const usesAi =
+    Object.values(settings.modes || {}).includes("ai") ||
+    (settings.auto_with_text_enabled && Object.values(settings.text_modes || {}).includes("ai"));
+  const usesLlamaCpp =
+    settings.llama_cpp_enabled ||
+    Object.values(settings.modes || {}).includes("llama_cpp") ||
+    (settings.auto_with_text_enabled && Object.values(settings.text_modes || {}).includes("llama_cpp"));
 
   return (
     <div className="space-y-4">
-      <section className="md3-card-elevated p-4 space-y-3">
+      <section className="md3-card-elevated p-4 space-y-4">
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div>
-            <h3 className="text-sm font-semibold">Автоответы на отзывы без текста</h3>
+            <h3 className="text-sm font-semibold">Автоответы на отзывы</h3>
             <p className="text-xs text-[var(--color-on-surface-variant)] mt-1 max-w-2xl">
-              Отзывы, где покупатель поставил только оценку, получают ответ без вашего участия: при каждом сборе отзывов (раз в
-              15 минут) — шаблон из списка этой оценки в случайном порядке или текст, сгенерированный ИИ. Отзывы с текстом
-              автоматически не отвечаются: на них отвечайте на вкладке «Отзывы» с помощью ИИ, шаблона или вручную.
+              Отзывы без текста и (при включённой опции) отзывы с комментариями получают ответ автоматически при сборе
+              отзывов (раз в 15 минут): шаблон из списка этой оценки или генерация ИИ / llama.cpp с учётом оценки и
+              текста комментария.
             </p>
           </div>
           <label className="inline-flex items-center gap-2 text-sm font-semibold cursor-pointer">
@@ -312,32 +366,91 @@ function AutoReplies({ summary }) {
           </label>
         </div>
 
-        <table className="w-full max-w-xl text-sm">
-          <thead>
-            <tr className="text-[var(--color-on-surface-variant)] border-b border-[var(--color-outline-variant)]">
-              <th className="text-left py-2 font-medium">Оценка</th>
-              <th className="text-left py-2 font-medium">Как отвечать</th>
-            </tr>
-          </thead>
-          <tbody>
-            {RATINGS.map((r) => (
-              <tr key={r} className="border-b border-[var(--color-outline-variant)]/50">
-                <td className="py-2"><Stars rating={r} /></td>
-                <td className="py-2">
-                  <select
-                    aria-label={`Ответ на оценку ${r}`}
-                    value={settings.modes?.[String(r)] || "off"}
-                    disabled={busy}
-                    onChange={(e) => save({ ...settings, modes: { ...settings.modes, [String(r)]: e.target.value } })}
-                    className={selectClass}
-                  >
-                    {Object.entries(MODE_LABELS).map(([value, label]) => <option key={value} value={value}>{label}</option>)}
-                  </select>
-                </td>
+        <div className="grid grid-cols-1 md:grid-cols-2 gap-3 pt-2 border-t border-[var(--color-outline-variant)]/50">
+          <div className="rounded-lg border border-[var(--color-outline-variant)] p-3 space-y-1.5">
+            <label className="inline-flex items-center gap-2 text-sm font-semibold cursor-pointer">
+              <input
+                type="checkbox"
+                className="h-4 w-4 accent-[var(--color-primary)]"
+                checked={!!settings.llama_cpp_enabled}
+                disabled={busy}
+                onChange={(e) => toggleLlamaCpp(e.target.checked)}
+              />
+              Автоответы на основе llama.cpp
+            </label>
+            <p className="text-xs text-[var(--color-on-surface-variant)]">
+              {summary?.llama_cpp_available
+                ? `Сервер llama.cpp подключён${summary?.llama_cpp_model ? ` (${summary.llama_cpp_model})` : ""}`
+                : "Укажите LLAMA_CPP_URL на сервере"}
+            </p>
+          </div>
+
+          <div className="rounded-lg border border-[var(--color-outline-variant)] p-3 space-y-1.5">
+            <label className="inline-flex items-center gap-2 text-sm font-semibold cursor-pointer">
+              <input
+                type="checkbox"
+                className="h-4 w-4 accent-[var(--color-primary)]"
+                checked={!!settings.auto_with_text_enabled}
+                disabled={busy}
+                onChange={(e) => toggleAutoWithText(e.target.checked)}
+              />
+              Отвечать автоматически на отзывы с комментариями
+            </label>
+            <p className="text-xs text-[var(--color-on-surface-variant)]">
+              llama.cpp формирует ответ с учётом и поставленной оценки (1–5), и текста комментария / достоинств / недостатков.
+            </p>
+          </div>
+        </div>
+
+        <div className="overflow-x-auto">
+          <table className="w-full max-w-2xl text-sm">
+            <thead>
+              <tr className="text-[var(--color-on-surface-variant)] border-b border-[var(--color-outline-variant)]">
+                <th className="text-left py-2 font-medium">Оценка</th>
+                <th className="text-left py-2 font-medium">Без комментария (только оценка)</th>
+                <th className="text-left py-2 font-medium">С комментарием</th>
               </tr>
-            ))}
-          </tbody>
-        </table>
+            </thead>
+            <tbody>
+              {RATINGS.map((r) => (
+                <tr key={r} className="border-b border-[var(--color-outline-variant)]/50">
+                  <td className="py-2"><Stars rating={r} /></td>
+                  <td className="py-2 pr-3">
+                    <select
+                      aria-label={`Ответ на оценку ${r}`}
+                      value={settings.modes?.[String(r)] || "off"}
+                      disabled={busy}
+                      onChange={(e) => save({ ...settings, modes: { ...settings.modes, [String(r)]: e.target.value } })}
+                      className={selectClass}
+                    >
+                      {Object.entries(MODE_LABELS).map(([value, label]) => <option key={value} value={value}>{label}</option>)}
+                    </select>
+                  </td>
+                  <td className="py-2">
+                    <select
+                      aria-label={`Ответ на оценку ${r} с текстом`}
+                      value={settings.text_modes?.[String(r)] || "off"}
+                      disabled={busy || !settings.auto_with_text_enabled}
+                      onChange={(e) =>
+                        save({ ...settings, text_modes: { ...settings.text_modes, [String(r)]: e.target.value } })
+                      }
+                      className={`${selectClass} disabled:opacity-50`}
+                    >
+                      {Object.entries(MODE_LABELS).map(([value, label]) => <option key={value} value={value}>{label}</option>)}
+                    </select>
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+
+        {usesLlamaCpp && !summary?.llama_cpp_available && (
+          <p className="flex items-start gap-2 text-xs text-amber-800 dark:text-amber-300">
+            <Warning size={14} className="mt-0.5 shrink-0" aria-hidden="true" />
+            Сервер llama.cpp не настроен (LLAMA_CPP_URL): оценки с режимом «Генерация llama.cpp» не получат ответ, пока он не будет настроен.
+          </p>
+        )}
         {usesAi && !summary?.ai_available && (
           <p className="flex items-start gap-2 text-xs text-amber-800 dark:text-amber-300">
             <Warning size={14} className="mt-0.5 shrink-0" aria-hidden="true" />

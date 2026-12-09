@@ -9,6 +9,7 @@ from app.services.pricing_service import parse_article_table
 from collectors.reviews import parse_ozon_review, parse_wb_feedback
 from common.review_store import (
     SOURCE_AUTO_AI,
+    SOURCE_AUTO_LLAMA_CPP,
     SOURCE_AUTO_TEMPLATE,
     ReviewSettings,
     Template,
@@ -20,7 +21,10 @@ from common.reviews import (
     DEFAULT_TEMPLATES,
     KIND_NO_TEXT,
     KIND_TEXT,
+    MODE_LLAMA_CPP,
+    RATING_GUIDELINES,
     RATINGS,
+    AiReplyClient,
     clean_reply,
     render_template,
     review_has_text,
@@ -91,28 +95,112 @@ def test_auto_reply_text_by_mode() -> None:
     ai = _FakeAi()
     assert auto_reply_text(review, "template", templates, ai) == ("Спасибо!", SOURCE_AUTO_TEMPLATE)  # type: ignore[arg-type]
     assert auto_reply_text(review, "ai", templates, ai) == ("Спасибо за оценку!", SOURCE_AUTO_AI)  # type: ignore[arg-type]
-    assert ai.calls == [{"rating": 4, "product": "Пуговицы", "name": ""}]
+    assert ai.calls == [
+        {"rating": 4, "text": "", "pros": "", "cons": "", "product": "Пуговицы", "name": ""}
+    ]
+    text_review = {
+        "rating": 2,
+        "text": "Плохая кнопка",
+        "pros": "Цвет",
+        "cons": "Отвалилась",
+        "has_text": 1,
+        "user_name": "Иван",
+        "product_name": "Пуговицы",
+    }
+    assert auto_reply_text(text_review, MODE_LLAMA_CPP, templates, ai) == (  # type: ignore[arg-type]
+        "Спасибо за оценку!",
+        SOURCE_AUTO_LLAMA_CPP,
+    )
+    assert ai.calls[-1] == {
+        "rating": 2,
+        "text": "Плохая кнопка",
+        "pros": "Цвет",
+        "cons": "Отвалилась",
+        "product": "Пуговицы",
+        "name": "Иван",
+    }
     assert auto_reply_text(review, "off", templates, ai) == (None, "")  # type: ignore[arg-type]
     assert auto_reply_text(review, "ai", templates, None) == (None, "")
 
 
 def test_settings_mode_needs_the_master_switch() -> None:
-    settings = ReviewSettings(auto_enabled=False, modes={5: "template"})
+    settings = ReviewSettings(
+        auto_enabled=False,
+        llama_cpp_enabled=True,
+        auto_with_text_enabled=True,
+        modes={5: "template", 4: "llama_cpp"},
+        text_modes={5: "llama_cpp", 1: "ai"},
+    )
     assert settings.mode_for(5) == "off"
+    assert settings.mode_for(5, has_text=True) == "off"
     settings.auto_enabled = True
     assert settings.mode_for(5) == "template" and settings.mode_for(1) == "off"
+    assert settings.mode_for(4) == "llama_cpp"
+    assert settings.mode_for(5, has_text=True) == "llama_cpp"
+    assert settings.mode_for(1, has_text=True) == "llama_cpp"
+    settings.auto_with_text_enabled = False
+    assert settings.mode_for(5, has_text=True) == "off"
 
 
-def test_prompt_mentions_a_rating_only_review() -> None:
-    _, user = review_reply_prompt(rating=2, product="Шнур")
-    assert "Оценка: 2 из 5 (негативный)" in user and "только оценку" in user
-    _, user = review_reply_prompt(rating=5, text="Супер", cons="маловато")
-    assert "Отзыв: Супер" in user and "Недостатки: маловато" in user
+@pytest.mark.parametrize("rating", RATINGS)
+@pytest.mark.parametrize("has_text", [False, True])
+def test_prompt_covers_all_ratings_and_text_presence(rating: int, has_text: bool) -> None:
+    sys_msg, user = review_reply_prompt(
+        rating=rating,
+        text="Комментарий" if has_text else "",
+        pros="Плюс" if has_text else "",
+        cons="Минус" if has_text else "",
+        product="Шнур",
+    )
+    assert "<review>...</review>" in sys_msg
+    assert f"Оценка покупателя: {rating} из 5" in user
+    assert RATING_GUIDELINES[(rating, has_text)] in user
+    if has_text:
+        assert "<review>" in user and "</review>" in user
+        assert "Комментарий: Комментарий" in user
+        assert "Достоинства: Плюс" in user
+        assert "Недостатки: Минус" in user
+    else:
+        assert "<review>" not in user
+        assert "Комментарий отсутствует" in user
 
 
-def test_clean_reply_strips_wrapping() -> None:
+def test_clean_reply_strips_wrapping_think_and_prefix() -> None:
     assert clean_reply("«**Спасибо** за отзыв!»") == "Спасибо за отзыв!"
+    assert clean_reply("<think>Размышления модели</think>\nОтвет: Спасибо за покупку!") == (
+        "Спасибо за покупку!"
+    )
+    assert clean_reply("Ответ покупателю: Благодарим за 5 звёзд!") == "Благодарим за 5 звёзд!"
     assert clean_reply(" . ") is None
+
+
+def test_ai_reply_client_llama_cpp_without_api_key(monkeypatch: pytest.MonkeyPatch) -> None:
+    client = AiReplyClient("http://llama-cpp:8080", "", "local-model", allow_empty_key=True)
+    assert client.available is True
+    assert client.url == "http://llama-cpp:8080/v1/chat/completions"
+
+    strict_client = AiReplyClient("http://api.example.com/v1", "", "gpt-4o-mini")
+    assert strict_client.available is False
+    assert strict_client.url == "http://api.example.com/v1/chat/completions"
+    strict_client.close()
+
+    captured_headers: list[dict[str, str]] = []
+
+    class _FakeResp:
+        def raise_for_status(self) -> None:
+            return None
+
+        def json(self) -> dict[str, object]:
+            return {"choices": [{"message": {"content": "<think>ok</think>Ответ: Спасибо!"}}]}
+
+    def fake_post(url: str, *, headers: dict[str, str], json: dict[str, object]) -> _FakeResp:
+        captured_headers.append(headers)
+        return _FakeResp()
+
+    monkeypatch.setattr(client._client, "post", fake_post)
+    assert client.complete("sys", "usr") == "Спасибо!"
+    assert "Authorization" not in captured_headers[0]
+    client.close()
 
 
 def test_parse_wb_feedback() -> None:

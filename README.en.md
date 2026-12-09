@@ -94,7 +94,7 @@ starts in **dry-run**, and requires an explicit global switch (`MARKETPLACE_ACTI
   - **No-sales fallback**: price new cards as `seller_price` or `account_median` until their first sale
   - **WB Safety Documents Check**: warns when any WB card is missing the "safety documents not required" tick
 - **Ad Bidder (`/#/bidder`)**: CPM / bid rules for WB, Ozon, and Yandex Market campaigns with two-phase action verification
-- **Reviews (`/#/reviews`)**: unanswered reviews across WB, Ozon, and YM, AI reply drafts, rating templates (`{имя}`, `{товар}`), and optional auto-replies to rating-only reviews
+- **Reviews (`/#/reviews`)**: unanswered reviews across WB, Ozon, and YM, AI / local `llama.cpp` reply drafts, rating templates (`{имя}`, `{товар}`), and optional auto-replies by rating (1–5) and comment text
 - **Actionable Insights & YAML Rules**: daily anomaly detection (low turnover, high ACOS, stagnant stock) → dashboard tasks and morning Telegram digest (no `eval`)
 
 </td>
@@ -386,6 +386,7 @@ All settings come from `.env`; the annotated templates are [`.env.example`](.env
 | `YM_STOCK_MODE`, `YM_ACCOUNT_ID` | YM stock mode (`grouped` or `partner` warehouse) and logical account identifier |
 | `TG_BOT_TOKEN`, `TG_CHAT_ID` | Telegram alerts and daily digests |
 | `AI_API_URL`, `AI_API_KEY`, `AI_MODEL` | Any OpenAI-compatible endpoint for SEO descriptions and review replies |
+| `LLAMA_CPP_URL`, `LLAMA_CPP_API_KEY`, `LLAMA_CPP_MODEL`, `LLAMA_CPP_TIMEOUT_SECONDS` | Local / self-hosted `llama.cpp` server (`/v1/chat/completions`, API key optional) for rating- and comment-aware review auto-replies |
 | `COMPETITOR_TRACKED_NM_IDS`, `COMPETITOR_TRACKED_OZON_IDS`, `COMPETITOR_TRACKED_KEYWORDS` | Optional competitor tracking |
 | `MARKETPLACE_ACTIONS_ENABLED` | Global kill switch for live bid / price / review changes (default `false`) |
 | `HISTORY_ENABLED` | Archive every product-card change and ingested row in `hist_*` (default `true`) |

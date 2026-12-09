@@ -6,6 +6,25 @@
 [семантического версионирования (SemVer)](https://semver.org/); для каждого релиза указаны
 соответствующие миграции базы данных.
 
+## [1.5.0] — 2026-12-09
+
+**Опциональные автоматические ответы на отзывы на основе `llama.cpp` с учётом оценки (1–5) и текста комментария (миграция `0058`).**
+
+### Добавлено
+
+- **Миграция ClickHouse (`0058_llama_cpp_review_auto_replies`)**:
+  - В `dim_review_settings` добавлены колонки `llama_cpp_enabled`, `auto_with_text_enabled` и `text_mode_1..text_mode_5` (с откатом в `rollbacks/0058_llama_cpp_review_auto_replies.sql`); таблица добавлена в `EXPECTED_SCHEMA` (`data_quality.py`).
+- **Двухступенчатый промпт-движок и клиент `llama.cpp` (`common/reviews.py`, `backend/app/services/ai_service.py`)**:
+  - Внедрён системный промпт `REVIEW_SYSTEM_PROMPT` с защитой от prompt-инъекций (`<review>...</review>`) и матрица инструкций `RATING_GUIDELINES` для всех 10 комбинаций `(rating 1..5, has_text True/False)`.
+  - Добавлен режим `llama_cpp`, нормализация URL `_normalize_chat_completions_url`, поддержка работы без `api_key` (`allow_empty_key=True`), фабрика `AiReplyClient.from_env(...)` и очистка `<think>...</think>` / префиксов в `clean_reply`.
+  - В `Settings` и `.env*.example` добавлены `LLAMA_CPP_URL`, `LLAMA_CPP_API_KEY`, `LLAMA_CPP_MODEL`, `LLAMA_CPP_TIMEOUT_SECONDS`.
+- **Хранилище, воркер и API отзывов (`common/review_store.py`, `workers/app/tasks/reviews.py`, `backend/app/services/review_service.py`)**:
+  - `pending_auto_reviews` и `auto_reply_text` поддерживают отзывы как без текста, так и с текстом (`text`, `pros`, `cons`), фиксируя источник `auto_llama_cpp`.
+  - В `/api/v1/reviews/summary`, `/api/v1/reviews/settings` и `/api/v1/reviews/{mp}/{id}/draft` добавлена поддержка `llama_cpp`.
+- **Интерфейс и локализация (`Reviews.jsx`, `SettingsPanel.jsx`, `i18n.jsx`)**:
+  - На вкладке «Автоответы» в `Reviews.jsx` добавлены переключатели `llama_cpp_enabled` и `auto_with_text_enabled` и отдельная матрица режимов для отзывов без комментария и с комментарием.
+  - В боковую панель `SettingsPanel.jsx` добавлен быстрый переключатель автоответов `llama.cpp` с переводами RU/EN.
+
 ## [1.4.3] — 2026-12-09
 
 **Выравнивание `DailyPnlService` («Дашборд / P&L») по всем трём маркетплейсам.**

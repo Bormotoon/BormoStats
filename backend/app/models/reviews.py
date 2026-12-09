@@ -5,7 +5,7 @@ from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
-ReviewMode = Literal["off", "template", "ai"]
+ReviewMode = Literal["off", "template", "ai", "llama_cpp"]
 TemplateKind = Literal["no_text", "text"]
 ReviewStatus = Literal["unanswered", "answered", "all"]
 
@@ -60,13 +60,18 @@ class ReviewSummary(BaseModel):
     sent_today: int
     sync: list[ReviewSyncState]
     ai_available: bool
+    llama_cpp_available: bool = False
+    llama_cpp_model: str = ""
 
 
 class ReviewSettingsBody(BaseModel):
-    """Auto replies to reviews without text: a master switch and a mode per rating (1..5)."""
+    """Auto replies to reviews: master switch, llama.cpp switch, and modes per rating (1..5)."""
 
     auto_enabled: bool = False
+    llama_cpp_enabled: bool = False
+    auto_with_text_enabled: bool = False
     modes: dict[Literal["1", "2", "3", "4", "5"], ReviewMode] = Field(default_factory=dict)
+    text_modes: dict[Literal["1", "2", "3", "4", "5"], ReviewMode] = Field(default_factory=dict)
 
 
 class ReviewTemplate(BaseModel):
@@ -97,7 +102,7 @@ class ReplyBody(BaseModel):
 
 
 class DraftBody(BaseModel):
-    source: Literal["ai", "template"]
+    source: Literal["ai", "llama_cpp", "template"]
 
 
 class DraftResult(BaseModel):

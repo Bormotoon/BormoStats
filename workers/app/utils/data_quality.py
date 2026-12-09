@@ -353,6 +353,24 @@ EXPECTED_SCHEMA: dict[str, frozenset[str]] = {
     "dim_account": frozenset({"account_id", "marketplace", "organization_id"}),
     "dim_actionable_task": frozenset({"task_id", "organization_id", "dedupe_key", "status"}),
     "sys_marketplace_actions": frozenset({"idempotency_key", "status", "organization_id"}),
+    "dim_review_settings": frozenset(
+        {
+            "organization_id",
+            "auto_enabled",
+            "llama_cpp_enabled",
+            "auto_with_text_enabled",
+            "mode_1",
+            "mode_2",
+            "mode_3",
+            "mode_4",
+            "mode_5",
+            "text_mode_1",
+            "text_mode_2",
+            "text_mode_3",
+            "text_mode_4",
+            "text_mode_5",
+        }
+    ),
 }
 
 

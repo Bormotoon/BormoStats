@@ -1,11 +1,12 @@
 import { useEffect, useState } from "react";
-import { SignOut, Storefront, UserCircle, Warning } from "@phosphor-icons/react";
+import { ChatCircleText, SignOut, Storefront, UserCircle, Warning } from "@phosphor-icons/react";
 import MarketplaceConnections from "./MarketplaceConnections.jsx";
 import { SHOP_RENAMED_EVENT } from "./Layout.jsx";
 import { useI18n } from "../utils/i18n.jsx";
 import {
   getCurrentPrincipal,
   getSettings,
+  safeCall,
   setApiBase,
   setApiKey,
   setOrganizationId,
@@ -140,6 +141,8 @@ export default function SettingsPanel() {
 
       {principal && ["admin", "owner"].includes(principal.role) && <ShopName initial={principal.organization_name || ""} />}
 
+      {principal && ["admin", "owner"].includes(principal.role) && <LlamaCppReviewSettings />}
+
       {principal && principal.auth_method !== "admin_key" && <PasswordChange />}
 
       {principal?.role === "owner" && <MarketplaceConnections key={principal.organization_id} principal={principal} />}
@@ -159,6 +162,84 @@ export default function SettingsPanel() {
       >
         <SignOut size={16} aria-hidden="true" /> {t("common.signOut")}
       </button>
+    </div>
+  );
+}
+
+function LlamaCppReviewSettings() {
+  const { t } = useI18n();
+  const [reviewSettings, setReviewSettings] = useState(null);
+  const [busy, setBusy] = useState(false);
+  const [message, setMessage] = useState("");
+
+  useEffect(() => {
+    let cancelled = false;
+    safeCall(() => request("/api/v1/reviews/settings", { admin: true })).then((res) => {
+      if (!cancelled && res.ok) setReviewSettings(res.data);
+    });
+    return () => { cancelled = true; };
+  }, []);
+
+  if (!reviewSettings) return null;
+
+  const enabled = !!(reviewSettings.auto_enabled && reviewSettings.llama_cpp_enabled);
+  const ratings = ["1", "2", "3", "4", "5"];
+  const withLlamaDefaults = (map) =>
+    Object.fromEntries(ratings.map((r) => [r, !map?.[r] || map[r] === "off" ? "llama_cpp" : map[r]]));
+
+  const toggle = async (checked) => {
+    setBusy(true);
+    setMessage("");
+    const next = checked
+      ? {
+          ...reviewSettings,
+          auto_enabled: true,
+          llama_cpp_enabled: true,
+          auto_with_text_enabled: true,
+          modes: withLlamaDefaults(reviewSettings.modes),
+          text_modes: withLlamaDefaults(reviewSettings.text_modes),
+        }
+      : {
+          ...reviewSettings,
+          auto_enabled: false,
+          llama_cpp_enabled: false,
+        };
+    const res = await safeCall(() =>
+      request("/api/v1/reviews/settings", { method: "PUT", admin: true, body: next })
+    );
+    setBusy(false);
+    if (res.ok) {
+      setReviewSettings(res.data);
+      setMessage(t("common.saved"));
+    } else {
+      setMessage(res.error);
+    }
+  };
+
+  return (
+    <div className="rounded-lg border border-[var(--color-outline-variant)] p-3 space-y-2">
+      <p className="flex items-center gap-1.5 text-xs font-semibold text-[var(--color-on-surface-variant)]">
+        <ChatCircleText size={14} aria-hidden="true" /> {t("reviews.llamaCppTitle")}
+      </p>
+      <label className="flex items-start gap-2 text-xs text-[var(--color-on-surface)] cursor-pointer">
+        <input
+          type="checkbox"
+          className="mt-0.5 h-4 w-4 accent-[var(--color-primary)]"
+          checked={enabled}
+          disabled={busy}
+          onChange={(e) => toggle(e.target.checked)}
+        />
+        <span>{t("reviews.llamaCppToggle")}</span>
+      </label>
+      <p className="text-xs text-[var(--color-on-surface-variant)] leading-relaxed">
+        {t("reviews.llamaCppHint")}
+      </p>
+      <div className="flex items-center justify-between gap-2">
+        <a href="#/reviews" className="text-xs font-medium text-[var(--color-primary)] hover:underline">
+          {t("reviews.configureByRating")}
+        </a>
+        {message && <span className="text-xs text-[var(--color-on-surface-variant)]" role="status">{message}</span>}
+      </div>
     </div>
   );
 }

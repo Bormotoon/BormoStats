@@ -153,6 +153,87 @@ def test_reviews_sync_auto_and_manual_replies(
         client.close()
 
 
+def test_reviews_llama_cpp_auto_replies_with_and_without_text(
+    integration_runtime: Any,
+    api_client: Any,
+    sent: list[tuple[str, str, str]],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import os
+
+    from app.core.config import get_settings
+    from app.core.deps import get_app_settings
+    from app.main import app
+
+    from common.reviews import AiReplyClient
+
+    os.environ["MARKETPLACE_ACTIONS_ENABLED"] = "true"
+    monkeypatch.setenv("LLAMA_CPP_URL", "http://llama-cpp.local:8080")
+    monkeypatch.setenv("LLAMA_CPP_API_KEY", "")
+    monkeypatch.setenv("LLAMA_CPP_MODEL", "qwen-local")
+    prev_override = app.dependency_overrides.get(get_app_settings)
+    app.dependency_overrides[get_app_settings] = lambda: get_settings().model_copy(
+        update={
+            "marketplace_actions_enabled": True,
+            "llama_cpp_url": "http://llama-cpp.local:8080",
+            "llama_cpp_api_key": "",
+            "llama_cpp_model": "qwen-local",
+        }
+    )
+
+    llm_calls: list[dict[str, Any]] = []
+
+    def fake_review_reply(self: AiReplyClient, **review: Any) -> str:
+        llm_calls.append(review)
+        if review.get("text"):
+            return f"Спасибо за отзыв о товаре ({review['rating']} зв.): {review['text']}!"
+        return f"Спасибо за оценку {review['rating']} из 5!"
+
+    monkeypatch.setattr(AiReplyClient, "review_reply", fake_review_reply)
+    try:
+        _FakeWb.unanswered = [
+            _feedback("no_text_5", 5),
+            _feedback("with_text_2", 2, text="Сломалась застёжка"),
+        ]
+        put = api_client.put(
+            "/api/v1/reviews/settings",
+            json={
+                "auto_enabled": True,
+                "llama_cpp_enabled": True,
+                "auto_with_text_enabled": True,
+                "modes": {"5": "llama_cpp"},
+                "text_modes": {"2": "llama_cpp"},
+            },
+        )
+        assert put.status_code == 200, put.text
+        data = put.json()
+        assert data["llama_cpp_enabled"] is True
+        assert data["auto_with_text_enabled"] is True
+        assert data["modes"]["5"] == "llama_cpp"
+        assert data["text_modes"]["2"] == "llama_cpp"
+
+        result = reviews_task.sync_reviews()
+        assert result["status"] == "success"
+        assert result["auto_sent"] == 2
+        assert len(llm_calls) == 2
+        assert any(
+            c.get("text") == "Сломалась застёжка" and c.get("rating") == 2 for c in llm_calls
+        )
+        assert any(c.get("text") == "" and c.get("rating") == 5 for c in llm_calls)
+
+        answered = api_client.get("/api/v1/reviews", params={"status": "answered"}).json()
+        by_id = {r["review_id"]: r for r in answered["items"]}
+        assert by_id["no_text_5"]["reply_source"] == "auto_llama_cpp"
+        assert by_id["with_text_2"]["reply_source"] == "auto_llama_cpp"
+        assert "Сломалась застёжка" in by_id["with_text_2"]["answer_text"]
+    finally:
+        os.environ["MARKETPLACE_ACTIONS_ENABLED"] = "false"
+        if prev_override is not None:
+            app.dependency_overrides[get_app_settings] = prev_override
+        else:
+            app.dependency_overrides.pop(get_app_settings, None)
+
+
 def test_desired_prices_import_and_keep(integration_runtime: Any, api_client: Any) -> None:
     from app.core.config import get_settings
     from app.core.deps import get_app_settings

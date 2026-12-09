@@ -5,6 +5,25 @@
 All notable changes to this project are documented here. The project follows
 [Semantic Versioning](https://semver.org/); database migrations are listed per release.
 
+## [1.5.0] — 2026-12-09
+
+**Optional `llama.cpp`-powered review auto-replies aware of both rating (1–5) and comment text (Migration `0058`).**
+
+### Added
+
+- **ClickHouse migration (`0058_llama_cpp_review_auto_replies`)**:
+  - Added `llama_cpp_enabled`, `auto_with_text_enabled`, and `text_mode_1..text_mode_5` to `dim_review_settings` (with rollback in `rollbacks/0058_llama_cpp_review_auto_replies.sql`); added `dim_review_settings` to `EXPECTED_SCHEMA` (`data_quality.py`).
+- **Two-stage prompt engine & `llama.cpp` client (`common/reviews.py`, `backend/app/services/ai_service.py`)**:
+  - Added `REVIEW_SYSTEM_PROMPT` with `<review>...</review>` prompt-injection isolation and `RATING_GUIDELINES` covering all 10 `(rating 1..5, has_text True/False)` combinations.
+  - Added `llama_cpp` mode, `_normalize_chat_completions_url`, optional `api_key` support (`allow_empty_key=True`), `AiReplyClient.from_env(...)`, and `<think>...</think>` / prefix stripping in `clean_reply`.
+  - Added `LLAMA_CPP_URL`, `LLAMA_CPP_API_KEY`, `LLAMA_CPP_MODEL`, and `LLAMA_CPP_TIMEOUT_SECONDS` to `Settings` and `.env*.example`.
+- **Store, worker & Reviews API (`common/review_store.py`, `workers/app/tasks/reviews.py`, `backend/app/services/review_service.py`)**:
+  - Updated `pending_auto_reviews` and `auto_reply_text` to handle both rating-only and commented reviews (`text`, `pros`, `cons`), recording `auto_llama_cpp` as `reply_source`.
+  - Added `llama_cpp` support to `/api/v1/reviews/summary`, `/api/v1/reviews/settings`, and `/api/v1/reviews/{mp}/{id}/draft`.
+- **Frontend UI & RU/EN i18n (`Reviews.jsx`, `SettingsPanel.jsx`, `i18n.jsx`)**:
+  - Added `llama_cpp_enabled` and `auto_with_text_enabled` toggles plus separate per-rating mode selectors for rating-only and commented reviews in `Reviews.jsx`.
+  - Added a quick `llama.cpp` review auto-reply toggle in `SettingsPanel.jsx` with RU/EN translations.
+
 ## [1.4.3] — 2026-12-09
 
 **Cross-marketplace `DailyPnlService` alignment across Wildberries, Ozon, and Yandex Market.**

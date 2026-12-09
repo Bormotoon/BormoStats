@@ -59,6 +59,9 @@ _DEFAULTS = {
     "METRICS_BEARER_TOKEN": "",
     "WEBHOOK_ALLOW_PRIVATE_TARGETS": "false",
     "MARKETPLACE_ACTIONS_ENABLED": "false",
+    "LLAMA_CPP_URL": "",
+    "LLAMA_CPP_API_KEY": "",
+    "LLAMA_CPP_MODEL": "local-model",
 }
 from common.env_validation import MARKETPLACE_CREDENTIAL_KEYS  # noqa: E402
 

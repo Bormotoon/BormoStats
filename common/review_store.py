@@ -13,6 +13,7 @@ from common.reviews import (
     KIND_NO_TEXT,
     KIND_TEXT,
     MODE_AI,
+    MODE_LLAMA_CPP,
     MODE_OFF,
     MODE_TEMPLATE,
     MODES,
@@ -20,10 +21,12 @@ from common.reviews import (
     AiReplyClient,
     pick_template,
     render_template,
+    review_has_text,
 )
 
 SOURCE_AUTO_TEMPLATE = "auto_template"
 SOURCE_AUTO_AI = "auto_ai"
+SOURCE_AUTO_LLAMA_CPP = "auto_llama_cpp"
 SOURCE_MANUAL = "manual"
 STATUS_SENT = "sent"
 STATUS_FAILED = "failed"
@@ -36,10 +39,25 @@ def _now() -> datetime:
 @dataclass
 class ReviewSettings:
     auto_enabled: bool = False
+    llama_cpp_enabled: bool = False
+    auto_with_text_enabled: bool = False
     modes: dict[int, str] = field(default_factory=lambda: dict.fromkeys(RATINGS, MODE_OFF))
+    text_modes: dict[int, str] = field(default_factory=lambda: dict.fromkeys(RATINGS, MODE_OFF))
 
-    def mode_for(self, rating: int) -> str:
-        return self.modes.get(rating, MODE_OFF) if self.auto_enabled else MODE_OFF
+    def mode_for(self, rating: int, *, has_text: bool = False) -> str:
+        if not self.auto_enabled:
+            return MODE_OFF
+        if has_text:
+            if not self.auto_with_text_enabled:
+                return MODE_OFF
+            raw_mode = self.text_modes.get(rating, MODE_OFF)
+        else:
+            raw_mode = self.modes.get(rating, MODE_OFF)
+        if raw_mode == MODE_LLAMA_CPP and not self.llama_cpp_enabled:
+            return MODE_OFF
+        if raw_mode == MODE_AI and self.llama_cpp_enabled:
+            return MODE_LLAMA_CPP
+        return raw_mode
 
 
 @dataclass(frozen=True)
@@ -52,16 +70,28 @@ class Template:
 
 def load_settings(ch: Any, organization_id: str) -> ReviewSettings:
     rows = ch.query(
-        "SELECT auto_enabled, mode_1, mode_2, mode_3, mode_4, mode_5"
+        "SELECT auto_enabled, llama_cpp_enabled, auto_with_text_enabled,"
+        " mode_1, mode_2, mode_3, mode_4, mode_5,"
+        " text_mode_1, text_mode_2, text_mode_3, text_mode_4, text_mode_5"
         " FROM dim_review_settings FINAL WHERE organization_id = {oid:String}",
         parameters={"oid": organization_id},
     ).result_rows
     if not rows:
         return ReviewSettings()
-    auto, *modes = rows[0]
+    row = rows[0]
+    auto = row[0]
+    llama_cpp = row[1]
+    auto_with_text = row[2]
+    modes = row[3:8]
+    text_modes = row[8:13]
     return ReviewSettings(
         auto_enabled=bool(auto),
+        llama_cpp_enabled=bool(llama_cpp),
+        auto_with_text_enabled=bool(auto_with_text),
         modes={r: (m if m in MODES else MODE_OFF) for r, m in zip(RATINGS, modes, strict=True)},
+        text_modes={
+            r: (m if m in MODES else MODE_OFF) for r, m in zip(RATINGS, text_modes, strict=True)
+        },
     )
 
 
@@ -72,18 +102,28 @@ def save_settings(ch: Any, organization_id: str, settings: ReviewSettings) -> No
             [
                 organization_id,
                 1 if settings.auto_enabled else 0,
+                1 if settings.llama_cpp_enabled else 0,
+                1 if settings.auto_with_text_enabled else 0,
                 *(settings.modes.get(r, MODE_OFF) for r in RATINGS),
+                *(settings.text_modes.get(r, MODE_OFF) for r in RATINGS),
                 _now(),
             ]
         ],
         column_names=[
             "organization_id",
             "auto_enabled",
+            "llama_cpp_enabled",
+            "auto_with_text_enabled",
             "mode_1",
             "mode_2",
             "mode_3",
             "mode_4",
             "mode_5",
+            "text_mode_1",
+            "text_mode_2",
+            "text_mode_3",
+            "text_mode_4",
+            "text_mode_5",
             "updated_at",
         ],
     )
@@ -179,23 +219,30 @@ def auto_reply_text(
     templates: list[Template],
     ai: AiReplyClient | None,
 ) -> tuple[str | None, str]:
-    """The text of an auto reply to a review without text and its source, by the rating's mode."""
+    """The text of an auto reply and its source, by the rating's mode."""
+    has_text = bool(review.get("has_text")) or review_has_text(
+        review.get("text"), review.get("pros"), review.get("cons")
+    )
     if mode == MODE_TEMPLATE:
         text = template_reply(
             templates,
             rating=int(review["rating"]),
-            has_text=False,
+            has_text=has_text,
             name=str(review.get("user_name") or ""),
             product=str(review.get("product_name") or ""),
         )
         return text, SOURCE_AUTO_TEMPLATE
-    if mode == MODE_AI and ai is not None and ai.available:
+    if mode in (MODE_AI, MODE_LLAMA_CPP) and ai is not None and ai.available:
         text = ai.review_reply(
             rating=int(review["rating"]),
+            text=str(review.get("text") or ""),
+            pros=str(review.get("pros") or ""),
+            cons=str(review.get("cons") or ""),
             product=str(review.get("product_name") or ""),
             name=str(review.get("user_name") or ""),
         )
-        return text, SOURCE_AUTO_AI
+        source = SOURCE_AUTO_LLAMA_CPP if mode == MODE_LLAMA_CPP else SOURCE_AUTO_AI
+        return text, source
     return None, ""
 
 

@@ -42,7 +42,7 @@ from common.review_store import (
     load_templates,
     record_reply,
 )
-from common.reviews import AiReplyClient
+from common.reviews import RATINGS, AiReplyClient
 
 LOGGER = structlog.get_logger(__name__)
 TASK_NAME = "tasks.reviews.sync_reviews"
@@ -242,13 +242,17 @@ def _account_orgs(ch: Any) -> dict[tuple[str, str], str]:
     return {(str(m), str(a)): str(o) for m, a, o in rows}
 
 
-def pending_auto_reviews(ch: Any, organization_id: str, limit: int) -> list[dict[str, Any]]:
-    """Unanswered reviews without text of the organization that no reply was sent to yet."""
+def pending_auto_reviews(
+    ch: Any, organization_id: str, limit: int, *, include_with_text: bool = False
+) -> list[dict[str, Any]]:
+    """Unanswered reviews of the organization that no reply was sent to yet."""
+    text_filter = "" if include_with_text else " AND r.has_text = 0"
     result = ch.query(
         "SELECT r.marketplace AS marketplace, r.account_id AS account_id, r.review_id AS review_id,"
-        " r.rating AS rating, r.user_name AS user_name, r.product_name AS product_name"
+        " r.rating AS rating, r.text AS text, r.pros AS pros, r.cons AS cons,"
+        " r.has_text AS has_text, r.user_name AS user_name, r.product_name AS product_name"
         " FROM fct_review AS r FINAL"
-        " WHERE r.is_answered = 0 AND r.has_text = 0 AND r.rating BETWEEN 1 AND 5"
+        f" WHERE r.is_answered = 0{text_filter} AND r.rating BETWEEN 1 AND 5"
         " AND r.created_at >= now() - INTERVAL {age:UInt32} DAY"
         " AND (r.marketplace, r.account_id) IN ("
         "   SELECT marketplace, account_id FROM dim_account FINAL"
@@ -275,20 +279,25 @@ def auto_reply(ch: Any, organization_id: str, budget: int, stats: Counter[str]) 
         stats["auto_blocked_actions_disabled"] += 1
         return 0
     settings = load_settings(ch, organization_id)
-    if not settings.auto_enabled or not any(settings.mode_for(r) != "off" for r in settings.modes):
+    has_active_no_text = any(settings.mode_for(r, has_text=False) != "off" for r in RATINGS)
+    has_active_text = settings.auto_with_text_enabled and any(
+        settings.mode_for(r, has_text=True) != "off" for r in RATINGS
+    )
+    if not settings.auto_enabled or not (has_active_no_text or has_active_text):
         return 0
     templates = load_templates(ch, organization_id)
     sent = 0
-    with AiReplyClient(
-        os.getenv("AI_API_URL", ""), os.getenv("AI_API_KEY", ""), os.getenv("AI_MODEL", "")
-    ) as ai:
-        for review in pending_auto_reviews(ch, organization_id, budget):
+    with AiReplyClient.from_env(prefer_llama_cpp=settings.llama_cpp_enabled) as ai:
+        for review in pending_auto_reviews(
+            ch, organization_id, budget, include_with_text=settings.auto_with_text_enabled
+        ):
             if not credentials.permits(
                 review["marketplace"], review["account_id"], organization_id
             ):
                 stats["marketplace_account_mismatch"] += 1
                 continue
-            mode = settings.mode_for(int(review["rating"]))
+            has_text = bool(review.get("has_text"))
+            mode = settings.mode_for(int(review["rating"]), has_text=has_text)
             if mode == "off":
                 continue
             text, source = auto_reply_text(review, mode, templates, ai)
