@@ -174,10 +174,15 @@ function stockRows() {
         // two products run low, so the low-stock highlight shows up
         const low = (p.slug === "rug" && mp.id === "wb") || (p.slug === "organizer" && mp.id === "ozon");
         const units = low ? (w === 0 ? 2 : 0) : Math.round(p.base * (5.5 - w * 1.5) * (0.7 + rnd() * 0.6) + i);
+        const avgDaily = round(p.base * mp.share, 2);
+        const totalStock = low ? 2 : Math.round(p.base * 11.5);
+        const daysLeft = avgDaily > 0 ? Math.round(totalStock / avgDaily) : null;
+        const reorder = daysLeft !== null && daysLeft < 14 ? Math.max(0, Math.round(avgDaily * 30 - totalStock)) : 0;
         rows.push({
           day: today(), marketplace: mp.id, account_id: "default", product_id: productId(p, mp.id),
           warehouse_id: 500 + w, warehouse_name: warehouse, title: p.title, offer_id: p.offer, image_url: p.image,
           stock_end: units, cost_price_rub: p.cost, stock_value_rub: round(units * p.cost),
+          avg_daily_sales_14d: avgDaily, days_until_stockout: daysLeft, reorder_qty: reorder,
         });
       });
     }
@@ -829,16 +834,20 @@ async function shoot(browser, lang) {
     return route.abort();
   });
 
-  const page = await context.newPage();
   for (const { id, hash, height = 900 } of PAGES) {
-    await page.setViewportSize({ width: 1440, height });
-    await page.goto(`${ORIGIN}/ui/#/${hash || id}`);
-    await page.waitForLoadState("networkidle");
-    await page.evaluate(() => document.fonts.ready);
-    // charts animate in
-    await page.waitForTimeout(1800);
-    await page.screenshot({ path: resolve(outDir, `${id}.png`) });
-    console.log(`${lang}/${id}.png`);
+    const page = await context.newPage();
+    try {
+      await page.setViewportSize({ width: 1440, height });
+      await page.goto(`${ORIGIN}/ui/#/${hash || id}`);
+      await page.waitForLoadState("load");
+      await page.evaluate(() => document.fonts.ready);
+      // charts animate in
+      await page.waitForTimeout(1800);
+      await page.screenshot({ path: resolve(outDir, `${id}.png`), animations: "disabled", timeout: 60_000 });
+      console.log(`${lang}/${id}.png`);
+    } finally {
+      await page.close();
+    }
   }
   await context.close();
 }
@@ -849,9 +858,18 @@ const server = spawn("npx", ["vite", "preview", "--host", "127.0.0.1", "--port",
 });
 try {
   await waitForServer(`${ORIGIN}/ui/`);
-  const browser = await chromium.launch();
-  for (const lang of ["ru", "en"]) await shoot(browser, lang);
-  await browser.close();
+  const langs = (process.env.SCREENSHOT_LANGS || "ru,en").split(",").map((s) => s.trim()).filter(Boolean);
+  for (const lang of langs) {
+    const browser = await chromium.launch({
+      channel: process.env.PW_CHANNEL || "chrome",
+      args: ["--disable-dev-shm-usage"],
+    });
+    try {
+      await shoot(browser, lang);
+    } finally {
+      await browser.close();
+    }
+  }
 } finally {
   server.kill();
 }
