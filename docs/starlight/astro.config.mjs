@@ -16,6 +16,7 @@ export default defineConfig({
   integrations: [
     starlight({
       title: 'BormoStats',
+      favicon: '/favicon.png',
       logo: {
         src: '../images/logo.png',
       },
