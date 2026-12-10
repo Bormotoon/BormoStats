@@ -1,0 +1,58 @@
+import { fileURLToPath } from 'node:url';
+import starlight from '@astrojs/starlight';
+import { defineConfig } from 'astro/config';
+
+export default defineConfig({
+  site: process.env.DOCS_SITE || undefined,
+  base: process.env.DOCS_BASE_PATH || '/',
+  trailingSlash: 'always',
+  vite: {
+    server: {
+      fs: {
+        allow: [fileURLToPath(new URL('../', import.meta.url))],
+      },
+    },
+  },
+  integrations: [
+    starlight({
+      title: 'BormoStats',
+      logo: {
+        src: '../images/logo.png',
+      },
+      defaultLocale: 'root',
+      locales: {
+        root: { label: 'Русский', lang: 'ru' },
+      },
+      social: [
+        {
+          icon: 'github',
+          label: 'GitHub',
+          href: 'https://github.com/Bormotoon/BormoStats',
+        },
+      ],
+      customCss: ['./src/styles/theme.css'],
+      sidebar: [
+        {
+          label: 'Первые шаги',
+          items: [
+            { slug: 'getting-started' },
+            { slug: 'connect-marketplaces' },
+          ],
+        },
+        {
+          label: 'Работа с магазином',
+          items: [
+            { slug: 'dashboard' },
+            { slug: 'finance' },
+            { slug: 'inventory' },
+            { slug: 'automation' },
+          ],
+        },
+        {
+          label: 'Помощь',
+          items: [{ slug: 'troubleshooting' }],
+        },
+      ],
+    }),
+  ],
+});

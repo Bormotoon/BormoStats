@@ -1,0 +1,109 @@
+:root {
+  --sl-color-accent-low: #2b204a;
+  --sl-color-accent: #8d68e0;
+  --sl-color-accent-high: #e0d2ff;
+  --sl-color-white: #f9f7ff;
+  --sl-color-gray-1: #eeebf7;
+  --sl-color-gray-2: #c9c4dc;
+  --sl-color-gray-3: #a6a0bd;
+  --sl-color-gray-4: #756d8c;
+  --sl-color-gray-5: #403854;
+  --sl-color-gray-6: #211b32;
+  --sl-color-black: #151122;
+  --sl-font: Inter, system-ui, sans-serif;
+  --sl-content-width: 46rem;
+  --bormo-glow: rgb(135 90 233 / 23%);
+  --bormo-glow-secondary: rgb(50 173 189 / 13%);
+  --bormo-image-outline: rgb(255 255 255 / 10%);
+  --bormo-button: #c6afff;
+  --bormo-button-text: #22153e;
+}
+
+:root[data-theme='light'] {
+  --sl-color-accent-low: #eee6ff;
+  --sl-color-accent: #5b36ab;
+  --sl-color-accent-high: #41257c;
+  --sl-color-white: #201733;
+  --sl-color-gray-1: #352c48;
+  --sl-color-gray-2: #534866;
+  --sl-color-gray-3: #635775;
+  --sl-color-gray-4: #817692;
+  --sl-color-gray-5: #d7d0e4;
+  --sl-color-gray-6: #f4f0fb;
+  --sl-color-gray-7: #faf8fe;
+  --sl-color-black: #fff;
+  --bormo-glow: rgb(158 113 244 / 19%);
+  --bormo-glow-secondary: rgb(44 176 163 / 13%);
+  --bormo-image-outline: rgb(0 0 0 / 10%);
+  --bormo-button: #5b36ab;
+  --bormo-button-text: #fff;
+}
+
+h1,
+h2,
+h3 {
+  text-wrap: balance;
+}
+
+.sl-markdown-content p {
+  text-wrap: pretty;
+}
+
+[data-has-hero] .main-frame {
+  background:
+    radial-gradient(ellipse at 82% 5%, var(--bormo-glow), transparent 40rem),
+    radial-gradient(ellipse at 12% 25%, var(--bormo-glow-secondary), transparent 38rem);
+}
+
+.hero {
+  gap: clamp(2rem, 5vw, 4rem);
+  padding-block: clamp(3rem, 8vw, 7rem);
+}
+
+.hero h1 {
+  font-size: clamp(2.6rem, 1.8rem + 3vw, 5rem);
+  line-height: 1.04;
+  letter-spacing: -0.035em;
+}
+
+.hero > img,
+.sl-markdown-content img {
+  border-radius: 0.75rem;
+  outline: 1px solid var(--bormo-image-outline);
+  outline-offset: -1px;
+}
+
+.hero > img {
+  order: 2;
+  width: min(100%, 28rem);
+  box-shadow: 0 1.3rem 3.75rem rgb(26 15 53 / 22%), 0 0 0 0.5rem var(--bormo-glow);
+}
+
+.hero .sl-link-button {
+  min-height: 2.75rem;
+}
+
+.hero .sl-link-button.primary {
+  background: var(--bormo-button);
+  border-color: var(--bormo-button);
+  color: var(--bormo-button-text);
+}
+
+.hero .sl-link-button.primary:hover {
+  filter: brightness(1.08);
+}
+
+.sl-link-card {
+  border-radius: 0.875rem;
+  background: var(--sl-color-black);
+}
+
+.sl-link-card:hover {
+  background: var(--sl-color-accent-low);
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .hero .sl-link-button:active {
+    scale: 0.96;
+  }
+}
