@@ -1,0 +1,135 @@
+---
+title: Сверка продажи и возврата Ozon
+description: Пример сверки одного SKU от начислений Ozon через ClickHouse и HTTP API до экрана продаж.
+---
+
+import Screenshot from '../../../components/Screenshot.astro';
+import screenshot from '../../../assets/sales-return.png';
+
+В отчёте **Продажи** выручка за неделю составляет 1 000 ₽, а сумма за товары после комиссии равна нулю. Проверим, как к этому привели продажа одной кружки и её возврат. Пример использует вымышленные строки. Команды читают данные. Для проверки своего магазина подставьте его даты, кабинет и идентификатор товара.
+
+## Выберите один товар и период
+
+| Поле | Значение в примере |
+| --- | --- |
+| Площадка | Ozon, код `ozon` |
+| Кабинет | `default` |
+| Артикул продавца | `UD-MUG-350` |
+| SKU Ozon в отчёте продаж | `9400023` |
+| Период по Москве | С 1 по 7 декабря 2026 года включительно |
+| Продажа | 1 декабря |
+| Возврат | 4 декабря |
+
+В кабинете Ozon сверяйте отчёт начислений по реализации. Найдите операции по отправлению и SKU. Продажа и возврат могут появиться в двух разных днях. Статус в списке отправлений описывает заказ, поэтому для проверки реализации смотрите записи начислений.
+
+## Проверьте исходные начисления
+
+Оператор, у которого есть доступ на чтение базы, может выполнить запрос в ClickHouse. Подключитесь к базе BormoStats и используйте тестовый кабинет или кабинет, который вам разрешено сверять. `FINAL` читает записи с учётом правил слияния таблицы.
+
+```sql
+SELECT
+    operation_id,
+    JSONExtractString(payload, 'date') AS report_day,
+    JSONExtractString(payload, 'unit_number') AS posting_number,
+    JSONExtractUInt(product, 'sku') AS sku,
+    toFloat64OrZero(
+        JSONExtractString(product, 'commission', 'sale_amount', 'amount')
+    ) AS sale_amount,
+    toFloat64OrZero(
+        JSONExtractString(product, 'commission', 'commission', 'amount')
+    ) AS commission
+FROM raw_ozon_finance_ops FINAL
+ARRAY JOIN JSONExtractArrayRaw(JSONExtractRaw(payload, 'posting'), 'products') AS product
+WHERE source = 'accrual_by_day'
+  AND account_id = 'default'
+  AND JSONExtractString(payload, 'accrued_category') = 'POSTING'
+  AND JSONExtractUInt(product, 'sku') = 9400023
+  AND JSONExtractString(payload, 'date') BETWEEN '2026-12-01' AND '2026-12-07'
+ORDER BY report_day, operation_id
+```
+
+Для примера ожидаются две строки с одним отправлением:
+
+| День | `sale_amount` | `commission` | Что произошло |
+| --- | ---: | ---: | --- |
+| 1 декабря | 1 000 | −150 | Продалась одна кружка. Ozon удержал комиссию |
+| 4 декабря | −1 000 | 150 | Кружку вернули. Начисление и комиссия сторнировались |
+
+Корректировка логистики может прийти отдельно. Строка без суммы реализации в блоке комиссии не превращается в продажу. Чтобы проверить такие расходы, откройте дневной финансовый отчёт.
+
+## Сверьте строки в нормализованном слое
+
+```sql
+SELECT day, order_id, posting_number, qty, price_gross, payout, is_return
+FROM stg_sales FINAL
+WHERE marketplace = 'ozon'
+  AND account_id = 'default'
+  AND product_id = '9400023'
+  AND day BETWEEN '2026-12-01' AND '2026-12-07'
+ORDER BY day, order_id
+```
+
+В `stg_sales` у продажи будет `qty=1`, `payout=850` и `is_return=0`. У возврата `qty=-1`, `payout=-850` и `is_return=1`. Цена за единицу `price_gross` положительна в обеих строках. Для Ozon поле `order_id` в этом слое заполняется идентификатором начисления. Для сопоставления с отправлением используйте `posting_number`.
+
+## Сравните витрину и HTTP API
+
+```sql
+SELECT day, qty, returns_qty, revenue, payout, has_unconfirmed_payout
+FROM mrt_sales_daily FINAL
+WHERE marketplace = 'ozon'
+  AND account_id = 'default'
+  AND product_id = '9400023'
+  AND day BETWEEN '2026-12-01' AND '2026-12-07'
+ORDER BY day
+```
+
+У витрины продаж и ответа API одинаковый смысл полей. Отрицательное количество возвращённых товаров из `stg_sales` показывается положительным числом в `returns_qty`. Выручка `revenue` включает только продажи, а `payout` учитывает сторно.
+
+| `day` | `qty` | `returns_qty` | `revenue` | `payout` |
+| --- | ---: | ---: | ---: | ---: |
+| `2026-12-01` | 1 | 0 | 1 000 | 850 |
+| `2026-12-04` | 0 | 1 | 0 | −850 |
+| Итого | 1 | 1 | 1 000 | 0 |
+
+Чтобы проверить API, настройте переменные из [примера подключения](../api/#получите-список-кабинетов). Для фильтра по SKU используется `jq`. Отправьте запрос с выбранными датами и кабинетом:
+
+```bash
+curl --fail-with-body --silent --show-error \
+  --cacert "$BORMO_CA" \
+  --header "X-API-Key: $BORMO_API_KEY" \
+  --get "$BORMO_URL/api/v1/sales/daily" \
+  --data-urlencode 'marketplace=ozon' \
+  --data-urlencode 'account_id=default' \
+  --data-urlencode 'date_from=2026-12-01' \
+  --data-urlencode 'date_to=2026-12-07' \
+  --data-urlencode 'limit=2000' \
+  | jq -c '.items[] | select(.product_id == "9400023") |
+           {day, qty, returns_qty, revenue, payout, has_unconfirmed_payout}'
+```
+
+На двух строках примера фильтр выдаст:
+
+```jsonl
+{"day":"2026-12-01","qty":1,"returns_qty":0,"revenue":1000,"payout":850,"has_unconfirmed_payout":0}
+{"day":"2026-12-04","qty":0,"returns_qty":1,"revenue":0,"payout":-850,"has_unconfirmed_payout":0}
+```
+
+Если API вернул несколько страниц, ищите SKU на каждой из них. Для следующей страницы передайте `pagination.next_offset` как параметр `offset` и сохраните остальные фильтры.
+
+## Посмотрите результат в интерфейсе
+
+На экране **Продажи** выберите Ozon и тот же период. Отфильтруйте таблицу по артикулу или SKU. Карточки над таблицей суммируют данные выбранного периода и кабинета. В примере в кабинете есть только две строки, поэтому карточки совпадают с итогом по одной кружке.
+
+<Screenshot image={screenshot} alt="Экран «Продажи» на ПК для Ozon с 1 по 7 декабря 2026 года. Показаны выручка 1 000 рублей, одна продажа, один возврат и ноль рублей за товары после комиссии." />
+
+## Найдите место, где разошлись суммы
+
+| Где нарушилось ожидание | Что проверить |
+| --- | --- |
+| Возврата нет в исходных начислениях | Дату операции по Москве, выбранный кабинет, право Seller API читать начисления и статус задачи `ozon_finance_incremental` |
+| Начисления есть в `raw_*`, а строка отсутствует в `stg_sales` | Категорию `POSTING`, наличие суммы реализации и ненулевого SKU, затем журнал преобразований за нужное окно |
+| `stg_sales` верен, а `mrt_sales_daily` ещё нет | Последний пересчёт витрины. После дозагрузки проверьте, что пересчитаны те же даты |
+| Витрина верна, а HTTP API не вернул строку | Организацию токена, кабинет, фильтры дат и пагинацию |
+| HTTP API и UI показывают ноль после комиссии, а площадка списала логистику | Откройте **Финансы** или **P&L**. Там отражаются отдельные удержания, которые не входят в сумму за товары после комиссии |
+
+[Модель данных](../data-model/) · [Синхронизация и пересчёт](../sync/)
