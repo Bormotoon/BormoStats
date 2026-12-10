@@ -41,6 +41,21 @@ export default defineConfig({
           ],
         },
         {
+          label: 'Техническая документация',
+          items: [
+            { slug: 'technical' },
+            { slug: 'technical/architecture' },
+            { slug: 'technical/deployment' },
+            { slug: 'technical/api' },
+            { slug: 'technical/sync' },
+            { slug: 'technical/data-model' },
+            { slug: 'technical/security' },
+            { slug: 'technical/operations' },
+            { slug: 'technical/backup' },
+            { slug: 'technical/development' },
+          ],
+        },
+        {
           label: 'Работа с магазином',
           items: [
             { slug: 'dashboard' },

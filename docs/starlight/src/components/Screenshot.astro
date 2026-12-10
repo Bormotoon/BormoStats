@@ -1,0 +1,41 @@
+---
+import { getImage } from 'astro:assets';
+import type { ImageMetadata } from 'astro';
+
+interface Props {
+  image: ImageMetadata;
+  alt: string;
+}
+
+const { image, alt } = Astro.props;
+const screenshot = await getImage({ src: image, width: image.width, format: 'webp' });
+---
+
+<figure class="screenshot">
+  <a href={screenshot.src}>
+    <img
+      src={screenshot.src}
+      alt={alt}
+      width={image.width}
+      height={image.height}
+      loading="lazy"
+      decoding="async"
+    />
+    <span>Открыть в полном размере</span>
+  </a>
+</figure>
+
+<style>
+  .screenshot {
+    margin-inline: 0;
+  }
+
+  .screenshot img {
+    display: block;
+  }
+
+  .screenshot span {
+    display: inline-block;
+    margin-top: 0.25rem;
+  }
+</style>

@@ -28,4 +28,4 @@ make ps
 
 Нажмите **Забыли пароль?** на экране входа. Укажите e-mail владельца, ключ установки `ADMIN_API_KEY` и новый пароль. Ключ хранится в `.env` на компьютере или сервере, где работает BormoStats.
 
-Если ошибка повторяется, приложите её текст и шаги, на которых она возникает, к [сообщению в GitHub](https://github.com/Bormotoon/BormoStats/issues/new/choose). Для администратора есть [расширенная диагностика](https://github.com/Bormotoon/BormoStats/blob/main/docs/troubleshooting.md).
+Если ошибка повторяется, приложите её текст и шаги, на которых она возникает, к [сообщению в GitHub](https://github.com/Bormotoon/BormoStats/issues/new/choose). Для администратора есть [мониторинг и диагностика по сервисам](../technical/operations/).

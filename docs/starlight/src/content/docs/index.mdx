@@ -1,25 +1,50 @@
 ---
 title: BormoStats
-description: Руководство по продажам, финансам, остаткам и автоматизации для продавцов Wildberries, Ozon и Яндекс Маркета.
+description: Техническая документация и руководство для пользователей BormoStats, системы аналитики Wildberries, Ozon и Яндекс Маркета.
 template: splash
 hero:
-  title: Продажи и прибыль в одном окне
-  tagline: Смотрите, что продаётся, сколько удерживают площадки и какие запасы пора пополнить. BormoStats собирает данные Wildberries, Ozon и Яндекс Маркета на вашем компьютере или сервере.
+  title: Документация BormoStats
+  tagline: Установите BormoStats на свой сервер, разберитесь в его архитектуре и подключите отчёты Wildberries, Ozon и Яндекс Маркета.
   image:
     file: ../../../../screenshots/ru/dashboard.png
     alt: Главный экран BormoStats с задачами на сегодня, выручкой, балансами и графиками демо-магазина.
   actions:
-    - text: Установить BormoStats
-      link: ./getting-started/
+    - text: Техническое руководство
+      link: ./technical/
       icon: right-arrow
-    - text: Посмотреть интерфейс
-      link: ./dashboard/
+    - text: Быстрый старт
+      link: ./getting-started/
       variant: secondary
 ---
 
 import { CardGrid, LinkCard } from '@astrojs/starlight/components';
 
-## Найдите нужный раздел
+## Для администраторов и разработчиков
+
+<CardGrid>
+  <LinkCard
+    title="Развернуть на сервере"
+    description="Docker Compose, отдельные окружения, порты, сертификаты и проверка запуска."
+    href="./technical/deployment/"
+  />
+  <LinkCard
+    title="Разобраться в архитектуре"
+    description="Путь данных от API площадки через очередь Celery до отчёта в браузере."
+    href="./technical/architecture/"
+  />
+  <LinkCard
+    title="Подключиться к HTTP API"
+    description="Ключи доступа, команды curl, фильтры, постраничные ответы и экспорт."
+    href="./technical/api/"
+  />
+  <LinkCard
+    title="Проверить состояние системы"
+    description="Проверки готовности, метрики, логи и порядок разбора отказов."
+    href="./technical/operations/"
+  />
+</CardGrid>
+
+## Работа с магазином
 
 <CardGrid>
   <LinkCard
