@@ -1,0 +1,35 @@
+---
+title: Connecting a Store
+description: Connect Wildberries, Ozon, or Yandex Market and verify that BormoStats receives reports.
+---
+
+import Screenshot from '../../../components/Screenshot.astro';
+import screenshot from '../../../assets/marketplace-connections.png';
+
+API keys are issued in your marketplace seller portal. BormoStats uses them to access only the data permitted by the marketplace. Create keys in your store account and treat them like passwords.
+
+## Gather credentials from your seller portal
+
+| Marketplace | What you will need |
+| --- | --- |
+| Wildberries | In the API access section, create tokens for the required categories. To start, enable **Statistics** and **Analytics**. For finance, advertising, pricing, inventory, and reviews, add tokens with the corresponding permissions. |
+| Ozon | In Ozon Seller API key settings, copy your **Client ID** and **API Key**. For advertising reports, Ozon Performance uses a separate **Client ID** and **Client Secret** pair. |
+| Yandex Market | Prepare your **API key**, **Business ID** (account ID), and **Campaign ID** (store ID). Keys for pricing, bids, and reviews can be configured separately. |
+
+## Save the connection
+
+1. Sign in to BormoStats as the owner. Open **Settings** and locate **Marketplace connections**.
+2. Select a marketplace and fill in the required fields. If you only need one store for now, leave the other marketplaces blank.
+3. Click **Save keys**. The **Keys saved** status confirms that BormoStats stored your configuration. To verify permissions, wait for the first sync task to complete.
+
+<Screenshot image={screenshot} alt="Desktop dashboard with Ozon connection settings open and the list of marketplaces." />
+
+Each marketplace in this section maps to one store. When rotating keys, use a new key from the same seller account. If you disable a marketplace, previously loaded reports remain available.
+
+## Find your first data
+
+The scheduler starts collecting data on the next task run. On the [Dashboard](../dashboard/), select your marketplace and a date range with sales. While collection is in progress, reports may show partial data.
+
+If you need historical data for specific days, open **Admin**, select the history loading task (**Backfill**) for your marketplace, and specify the number of days. For example, Ozon sales and finance are loaded by separate tasks. After triggering a backfill, monitor its progress in **System**. [What to check if something fails](../troubleshooting/#no-data-after-connecting).
+
+The [Marketplace matrix](../technical/marketplaces/) lists which keys each report requires. Scheduling and recalculation checks are documented in [Data Collection and Synchronization](../technical/sync/).

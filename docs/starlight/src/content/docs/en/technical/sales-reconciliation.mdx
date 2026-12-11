@@ -1,0 +1,135 @@
+---
+title: Ozon Sale and Return Reconciliation
+description: Step-by-step reconciliation of one SKU from Ozon accruals through ClickHouse and HTTP API to the Sales screen.
+---
+
+import Screenshot from '../../../../components/Screenshot.astro';
+import screenshot from '../../../../assets/sales-return.png';
+
+In the **Sales** report, weekly revenue shows 1,000 ₽ while the net product payout after commission is zero. Let's trace how the sale of one mug and its subsequent return produced those numbers. This walkthrough uses fictional rows and read-only commands. To verify your own store, substitute its dates, account, and product ID.
+
+## Pick One Product and Period
+
+| Field | Example value |
+| --- | --- |
+| Marketplace | Ozon, code `ozon` |
+| Account | `default` |
+| Seller SKU | `UD-MUG-350` |
+| Ozon SKU in Sales report | `9400023` |
+| Period (Moscow time) | December 1 through December 7, 2026 inclusive |
+| Sale | December 1 |
+| Return | December 4 |
+
+In the Ozon seller portal, check the realization accruals report and locate the operations by posting number and SKU. The sale and return can land on two different days. The posting list status describes the order, so use accrual entries when verifying realization.
+
+## Inspect Raw Accruals
+
+An operator with read access to the database can query ClickHouse directly. Connect to the BormoStats database using a test account or an account you are authorized to audit. `FINAL` reads rows with table merge semantics applied.
+
+```sql
+SELECT
+    operation_id,
+    JSONExtractString(payload, 'date') AS report_day,
+    JSONExtractString(payload, 'unit_number') AS posting_number,
+    JSONExtractUInt(product, 'sku') AS sku,
+    toFloat64OrZero(
+        JSONExtractString(product, 'commission', 'sale_amount', 'amount')
+    ) AS sale_amount,
+    toFloat64OrZero(
+        JSONExtractString(product, 'commission', 'commission', 'amount')
+    ) AS commission
+FROM raw_ozon_finance_ops FINAL
+ARRAY JOIN JSONExtractArrayRaw(JSONExtractRaw(payload, 'posting'), 'products') AS product
+WHERE source = 'accrual_by_day'
+  AND account_id = 'default'
+  AND JSONExtractString(payload, 'accrued_category') = 'POSTING'
+  AND JSONExtractUInt(product, 'sku') = 9400023
+  AND JSONExtractString(payload, 'date') BETWEEN '2026-12-01' AND '2026-12-07'
+ORDER BY report_day, operation_id
+```
+
+For this example, two rows with the same posting are expected:
+
+| Day | `sale_amount` | `commission` | What happened |
+| --- | ---: | ---: | --- |
+| Dec 1 | 1,000 | −150 | One mug sold; Ozon withheld commission |
+| Dec 4 | −1,000 | 150 | The mug was returned; sale amount and commission were reversed |
+
+Logistics adjustments may arrive separately. A row without a sale amount in the commission block is not turned into a sale—open the daily finance report to inspect those charges.
+
+## Verify Rows in the Normalized Layer
+
+```sql
+SELECT day, order_id, posting_number, qty, price_gross, payout, is_return
+FROM stg_sales FINAL
+WHERE marketplace = 'ozon'
+  AND account_id = 'default'
+  AND product_id = '9400023'
+  AND day BETWEEN '2026-12-01' AND '2026-12-07'
+ORDER BY day, order_id
+```
+
+In `stg_sales`, the sale row has `qty=1`, `payout=850`, and `is_return=0`. The return row has `qty=-1`, `payout=-850`, and `is_return=1`. Unit price `price_gross` is positive on both rows. For Ozon, `order_id` in this layer holds the accrual operation ID; use `posting_number` to match against the posting.
+
+## Compare the Mart and HTTP API
+
+```sql
+SELECT day, qty, returns_qty, revenue, payout, has_unconfirmed_payout
+FROM mrt_sales_daily FINAL
+WHERE marketplace = 'ozon'
+  AND account_id = 'default'
+  AND product_id = '9400023'
+  AND day BETWEEN '2026-12-01' AND '2026-12-07'
+ORDER BY day
+```
+
+The sales mart and API response share the exact same field semantics. Negative returned quantities from `stg_sales` appear as positive counts in `returns_qty`. `revenue` includes only sales, whereas `payout` nets out reversals.
+
+| `day` | `qty` | `returns_qty` | `revenue` | `payout` |
+| --- | ---: | ---: | ---: | ---: |
+| `2026-12-01` | 1 | 0 | 1,000 | 850 |
+| `2026-12-04` | 0 | 1 | 0 | −850 |
+| Total | 1 | 1 | 1,000 | 0 |
+
+To check via the API, set the environment variables from the [connection example](../api/#list-accounts). This snippet uses `jq` to filter by SKU:
+
+```bash
+curl --fail-with-body --silent --show-error \
+  --cacert "$BORMO_CA" \
+  --header "X-API-Key: $BORMO_API_KEY" \
+  --get "$BORMO_URL/api/v1/sales/daily" \
+  --data-urlencode 'marketplace=ozon' \
+  --data-urlencode 'account_id=default' \
+  --data-urlencode 'date_from=2026-12-01' \
+  --data-urlencode 'date_to=2026-12-07' \
+  --data-urlencode 'limit=2000' \
+  | jq -c '.items[] | select(.product_id == "9400023") |
+           {day, qty, returns_qty, revenue, payout, has_unconfirmed_payout}'
+```
+
+For the two example rows, the filter outputs:
+
+```jsonl
+{"day":"2026-12-01","qty":1,"returns_qty":0,"revenue":1000,"payout":850,"has_unconfirmed_payout":0}
+{"day":"2026-12-04","qty":0,"returns_qty":1,"revenue":0,"payout":-850,"has_unconfirmed_payout":0}
+```
+
+If the API returns multiple pages, check each page for the SKU by passing `pagination.next_offset` as `offset` while keeping the other query parameters unchanged.
+
+## Inspect the Result in the UI
+
+On the **Sales** screen, select Ozon and the same date range, then filter the table by seller SKU or Ozon SKU. The summary cards above the table aggregate the selected period and account. Because this example account contains only these two rows, the cards match the totals for the single mug.
+
+<Screenshot image={screenshot} alt="Sales screen on desktop for Ozon from December 1 to 7, 2026, showing 1,000 RUB revenue, one sale, one return, and zero RUB net payout after commission." />
+
+## Pinpoint Where Numbers Diverged
+
+| Where the expectation broke | What to check |
+| --- | --- |
+| Return is missing from raw accruals | Operation date in Moscow time, selected account, Seller API accrual read scope, and status of `ozon_finance_incremental` |
+| Accruals exist in `raw_*`, but row is missing in `stg_sales` | `POSTING` category, non-zero sale amount and SKU, then the transformation log for the target window |
+| `stg_sales` is accurate, but `mrt_sales_daily` is not yet updated | Last mart rebuild time. After a backfill, confirm that the exact same dates were rebuilt |
+| Mart is accurate, but HTTP API did not return the row | Token organization, account ID, date filters, and pagination |
+| HTTP API and UI show zero after commission, yet Ozon charged logistics | Open **Finance** or **P&L**—standalone deductions appear there rather than in net product payout after commission |
+
+[Data Model](../data-model/) · [Synchronization and Rebuilds](../sync/)

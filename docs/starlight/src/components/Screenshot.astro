@@ -9,6 +9,7 @@ interface Props {
 
 const { image, alt } = Astro.props;
 const screenshot = await getImage({ src: image, width: image.width, format: 'webp' });
+const openLabel = Astro.currentLocale === 'en' ? 'Open full size' : 'Открыть в полном размере';
 ---
 
 <figure class="screenshot">
@@ -21,7 +22,7 @@ const screenshot = await getImage({ src: image, width: image.width, format: 'web
       loading="lazy"
       decoding="async"
     />
-    <span>Открыть в полном размере</span>
+    <span>{openLabel}</span>
   </a>
 </figure>
 

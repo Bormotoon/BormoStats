@@ -1,0 +1,48 @@
+---
+title: Installation and First Sign-In
+description: Start BormoStats with Docker, open it in your browser, and create the owner account.
+---
+
+import Screenshot from '../../../components/Screenshot.astro';
+import screenshot from '../../../assets/owner-setup.png';
+
+You can start by running BormoStats on your local machine. Once you complete the first sign-in, you can connect your store and load reports.
+
+## Prepare your computer
+
+You will need Git, Docker with Docker Compose v2, and `make`. Git downloads the repository, and Docker runs the application services. On Windows, run commands inside Ubuntu via WSL 2. If you use Docker Desktop, enable integration with your Ubuntu distribution in its settings. On macOS and Linux, use your standard terminal.
+
+If Docker Desktop is installed, launch it first. Verify that your terminal recognizes the required commands:
+
+```bash
+git --version
+docker compose version
+make --version
+```
+
+[Install WSL](https://learn.microsoft.com/en-us/windows/wsl/install) · [Docker Desktop WSL integration](https://docs.docker.com/desktop/features/wsl/)
+
+## Download and start BormoStats
+
+Paste the commands one by one, pressing Enter after each:
+
+```bash
+git clone https://github.com/Bormotoon/BormoStats.git
+cd BormoStats
+make up
+```
+
+The `cd` command enters the project directory in your terminal. `make up` creates the `.env` configuration file, starts the services, and initializes the database. On the first launch, Docker pulls the base images and builds the application. Wait for the terminal message showing the sign-in URL.
+
+## Create the owner account
+
+1. Open `https://localhost:18443/ui/` in a browser on the same computer. A local installation generates a self-signed certificate, so your browser may display a security warning. Proceed only when accessing your own installation address.
+2. On the **First launch: create owner** screen, enter your name and email address. Choose a password and confirm it.
+3. In the **Setup key** field, paste the `ADMIN_API_KEY` value printed in your terminal. If you closed the terminal, you can find the key in the `.env` file inside the project folder. Paste only the value after the equals sign.
+4. Click **Create owner**. For subsequent sign-ins, use your email and password. Store the setup key separately—it is required for password recovery.
+
+<Screenshot image={screenshot} alt="First launch of BormoStats in a desktop browser showing the owner account creation form." />
+
+After signing in, the dashboard opens. Until a store is connected, it may appear empty. [Connect a marketplace](../connect-marketplaces/) to start pulling data. If the page fails to load, start with [startup checks](../troubleshooting/#page-does-not-open).
+
+For a production server installation with custom ports and TLS certificates, see the [technical deployment guide](../technical/deployment/).

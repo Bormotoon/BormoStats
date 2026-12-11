@@ -1,0 +1,81 @@
+---
+title: BormoStats
+description: Technical documentation and user guide for BormoStats, an analytics platform for Wildberries, Ozon, and Yandex Market.
+template: splash
+hero:
+  title: BormoStats Documentation
+  tagline: Deploy BormoStats on your own server, explore its architecture, and connect Wildberries, Ozon, and Yandex Market reports.
+  image:
+    file: ../../../../../screenshots/en/dashboard.png
+    alt: BormoStats main screen showing today's tasks, revenue, balances, and charts for a demo store.
+  actions:
+    - text: Technical Guide
+      link: ./technical/
+      icon: right-arrow
+    - text: Quick Start
+      link: ./getting-started/
+      variant: secondary
+---
+
+import { CardGrid, LinkCard } from '@astrojs/starlight/components';
+
+## For Administrators and Developers
+
+<CardGrid>
+  <LinkCard
+    title="Deploy on a server"
+    description="Docker Compose, isolated environments, ports, certificates, and startup verification."
+    href="./technical/deployment/"
+  />
+  <LinkCard
+    title="Understand the architecture"
+    description="Data flow from marketplace APIs through the Celery queue to reports in your browser."
+    href="./technical/architecture/"
+  />
+  <LinkCard
+    title="Connect to the HTTP API"
+    description="Access keys, curl commands, filters, paginated responses, and exports."
+    href="./technical/api/"
+  />
+  <LinkCard
+    title="Check system health"
+    description="Readiness probes, metrics, logs, and troubleshooting procedures."
+    href="./technical/operations/"
+  />
+</CardGrid>
+
+## Working with Your Store
+
+<CardGrid>
+  <LinkCard
+    title="Connect a store"
+    description="Where to obtain API keys and how to verify your first incoming data."
+    href="./connect-marketplaces/"
+  />
+  <LinkCard
+    title="Connect BormoSklad ERP"
+    description="1-Click link for FIFO/AVCO cost of goods, OPEX, inventory, and purchase order drafts."
+    href="./bormosklad/"
+  />
+  <LinkCard
+    title="Understand your finances"
+    description="Breakdown of accruals, deductions, and unit-level profit by SKU."
+    href="./finance/"
+  />
+  <LinkCard
+    title="Plan replenishment"
+    description="Review warehouse stock levels, sales velocity, and recommended reorder quantities."
+    href="./inventory/"
+  />
+  <LinkCard
+    title="Manage pricing and reviews"
+    description="Check buyer prices, configure ad bidding rules, and reply to customer reviews."
+    href="./automation/"
+  />
+</CardGrid>
+
+## Where Your Data Lives
+
+BormoStats runs wherever you install it and opens in your browser. It reads reports through official marketplace APIs—you generate keys in your seller accounts and add them directly to the app. BormoStats is open source and requires no subscription.
+
+The screenshots show a fictional demo store. An interactive screen tour and pricing examples are available on the [project page](https://xn--80abidn3bem.xn--p1ai/projects/bormostats/).

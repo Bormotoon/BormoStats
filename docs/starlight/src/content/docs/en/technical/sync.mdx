@@ -1,0 +1,49 @@
+---
+title: Data Collection and Synchronization
+description: Celery schedule, account sync settings, watermarks, and backfilling missed periods.
+---
+
+import Screenshot from '../../../../components/Screenshot.astro';
+import screenshot from '../../../../assets/task-runs.png';
+
+## Scheduled Tasks
+
+Celery Beat enqueues tasks into Redis, and workers consume them from dedicated queues. Marketplace collectors use the `wb`, `ozon`, and `ym` queues; transformations and mart rebuilds run on the `etl` queue. When customizing worker queue lists, ensure at least one worker consumes every required queue.
+
+Examples from the default schedule in `workers/app/beat_schedule.py`:
+
+| Dataset | Enqueue cadence |
+| --- | --- |
+| Wildberries sales and orders | Every 15 minutes |
+| Ozon postings and Yandex Market orders | Every 20 minutes |
+| Stock levels for all three marketplaces | Every 30 minutes |
+| Ozon accruals | Hourly at minute 50 |
+| Ozon advertising | Every 6 hours at minute 40 |
+| Recent data transformations | At minutes 5 and 35 of every hour |
+| Recent mart rebuilds | At minutes 20 and 50 of every hour |
+
+These timestamps reflect when tasks are queued; actual report freshness depends on queue depth, marketplace API delays, custom sync settings, and subsequent mart rebuilds. In sync settings, you can enable individual datasets and configure the interval, history depth, and overlap days. Overlap re-reads recent days so late returns and accrual adjustments are captured.
+
+## Reading Sync State
+
+- **Watermark** in `sys_watermarks` is stored per source and account. Compare it with the expected data period and previous value for the same source.
+- **Task run log** in `sys_task_runs` shows each actual run, its outcome, row count, and error message. A successful run with zero rows is normal when the marketplace returns no new records.
+- **Mart freshness** shows when an analytical table was last rebuilt. By itself, it does not guarantee that every upstream report for a given day has already landed.
+
+<Screenshot image={screenshot} alt="Task Runs screen on desktop showing successful collector runs, transformations, and an HTTP 429 failure example." />
+
+In the operator UI, open **Task Runs** or **Watermarks**. Programmatic integrations can call `GET /api/v1/sync/status` (with the `marketplace` parameter) and `GET /api/v1/freshness`. Administrative endpoints `/api/v1/admin/task-runs` and `/api/v1/admin/watermarks` require platform operator access.
+
+## Backfilling a Missed Period
+
+1. Identify the marketplace, account, dataset, and date range. On Ozon, separate tasks handle postings, advertising, and accruals—pick the dataset that feeds the report you need.
+2. Trigger a bounded history load in the **Admin** section, or start a manual sync via `POST /api/v1/sync/run` (requires `manager` role or higher). Pass the marketplace, a supported list of `datasets`, and the date range. An empty list selects all datasets for that marketplace. Some datasets only support a current snapshot.
+3. Record the returned run ID. A `queued` response means the request was accepted into the queue; cross-check it against actual entries in the task run log. Repeating the same request may return the existing run ID.
+4. Once ingestion succeeds, check transformations and mart rebuilds. Backfill collectors can enqueue these stages automatically. If a rebuild for your target window did not run, trigger transformations first and then marts in the **Admin** section.
+5. Verify the result in the UI using the exact same dates and account. For finance, also confirm the report type.
+
+## When a Marketplace Rate-Limits Requests
+
+On HTTP `429`, several collectors persist the completed range and schedule a continuation after the cooldown window. Check the latest task run record first—if a retry is already scheduled, wait for it to finish. Adding more worker processes does not increase marketplace API quotas. On `401` or `403`, verify key permissions in the seller portal and which settings source is active. Keys saved in the UI take effect on subsequent runs.
+
+[Troubleshooting by symptom](../operations/) · [Schedule in code](https://github.com/Bormotoon/BormoStats/blob/main/workers/app/beat_schedule.py)

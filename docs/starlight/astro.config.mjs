@@ -23,6 +23,7 @@ export default defineConfig({
       defaultLocale: 'root',
       locales: {
         root: { label: 'Русский', lang: 'ru' },
+        en: { label: 'English', lang: 'en' },
       },
       social: [
         {
@@ -39,13 +40,16 @@ export default defineConfig({
       sidebar: [
         {
           label: 'Первые шаги',
+          translations: { en: 'Getting Started' },
           items: [
             { slug: 'getting-started' },
             { slug: 'connect-marketplaces' },
+            { slug: 'bormosklad' },
           ],
         },
         {
           label: 'Техническая документация',
+          translations: { en: 'Technical Documentation' },
           items: [
             { slug: 'technical' },
             { slug: 'technical/architecture' },
@@ -64,6 +68,7 @@ export default defineConfig({
         },
         {
           label: 'Работа с магазином',
+          translations: { en: 'Seller Guides' },
           items: [
             { slug: 'dashboard' },
             { slug: 'finance' },
@@ -73,6 +78,7 @@ export default defineConfig({
         },
         {
           label: 'Помощь',
+          translations: { en: 'Help' },
           items: [{ slug: 'troubleshooting' }],
         },
       ],
