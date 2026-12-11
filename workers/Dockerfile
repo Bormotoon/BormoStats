@@ -25,7 +25,7 @@ COPY --chown=app:app automation/ ./automation/
 COPY --chown=app:app scripts/ ./scripts/
 
 WORKDIR /app/workers
-ENV PYTHONPATH=/app/workers:/app \
+ENV PYTHONPATH=/app/workers:/app/backend:/app \
     HOME=/tmp \
     XDG_CACHE_HOME=/tmp/.cache
 

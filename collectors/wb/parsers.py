@@ -278,6 +278,17 @@ def _extract_wb_campaign_cpm(item: dict[str, Any]) -> float | None:
         and params[0].get("price") is not None
     ):
         return float(params[0]["price"])
+    # /api/advert/v3/adverts: nms[].bids[].value is in kopecks
+    nms = item.get("nms")
+    if isinstance(nms, list):
+        for nm in nms:
+            if not isinstance(nm, dict):
+                continue
+            bids = nm.get("bids")
+            if isinstance(bids, list):
+                for bid in bids:
+                    if isinstance(bid, dict) and bid.get("value") is not None:
+                        return round(float(bid["value"]) / 100.0, 2)
     return None
 
 
@@ -301,12 +312,16 @@ def parse_wb_campaigns(
             status = str(raw_status or "unknown")
         daily_budget = item.get("dailyBudget")
         cpm = _extract_wb_campaign_cpm(item)
+        settings = item.get("settings")
+        settings_name = settings.get("name") if isinstance(settings, dict) else None
         rows.append(
             {
                 "campaign_id": str(cid),
                 "marketplace": "wb",
                 "account_id": account_id,
-                "title": str(item.get("name") or item.get("campaignName") or f"WB #{cid}"),
+                "title": str(
+                    settings_name or item.get("name") or item.get("campaignName") or f"WB #{cid}"
+                ),
                 "status": status,
                 "daily_budget": float(daily_budget) if daily_budget is not None else None,
                 "current_cpm": cpm,

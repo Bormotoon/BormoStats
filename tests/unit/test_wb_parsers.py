@@ -240,3 +240,22 @@ def test_parse_wb_campaigns_extracts_cpm_fallbacks() -> None:
         "6": 670.0,
         "7": None,
     }
+
+
+def test_parse_wb_campaigns_v3_settings_and_kopecks_cpm() -> None:
+    rows = parse_wb_campaigns(
+        [
+            {
+                "advertId": 8082242,
+                "status": 7,
+                "settings": {"name": "Кампания v3", "paymentType": "cpm"},
+                "nms": [{"nmId": 57420402, "bids": [{"type": "combined", "value": 6000}]}],
+            }
+        ],
+        account_id="wb-1",
+    )
+    assert len(rows) == 1
+    assert rows[0]["campaign_id"] == "8082242"
+    assert rows[0]["title"] == "Кампания v3"
+    assert rows[0]["status"] == "archived"
+    assert rows[0]["current_cpm"] == 60.0

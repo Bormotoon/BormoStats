@@ -133,3 +133,46 @@ def test_set_watermark_passes_utc_aware_datetime(
         monkeypatch.delenv("TZ", raising=False)
         if hasattr(time, "tzset"):
             time.tzset()
+
+
+class _FakeAdvertV3:
+    def __init__(self, pages: dict[str, dict[str, Any]]) -> None:
+        self.pages = pages
+        self.calls: list[dict[str, Any]] = []
+
+    def get(
+        self, path: str, headers: dict[str, str], params: dict[str, Any] | None = None
+    ) -> Any:
+        assert path == endpoints.ADVERT_LIST_PATH
+        assert headers == {"Authorization": "p"}
+        params = params or {}
+        self.calls.append(dict(params))
+        return self.pages.get(str(params.get("next") or ""), {"adverts": [], "next": ""})
+
+    def close(self) -> None:
+        pass
+
+
+def test_promotion_campaigns_uses_v3_pagination(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(endpoints, "ADVERT_LIST_PAGE_LIMIT", 2)
+    fake = _FakeAdvertV3(
+        {
+            "": {
+                "adverts": [{"advertId": 101}, {"advertId": 102}],
+                "next": "cursor-2",
+            },
+            "cursor-2": {
+                "adverts": [{"advertId": 103}],
+                "next": "",
+            },
+        }
+    )
+    client = WbApiClient(statistics_token="s", analytics_token="a", promotion_token="p")
+    client.advert.close()
+    client.advert = fake  # type: ignore[assignment]
+
+    campaigns = client.promotion_campaigns()
+
+    assert [c["advertId"] for c in campaigns] == [101, 102, 103]
+    assert fake.calls == [{"limit": 2}, {"limit": 2, "next": "cursor-2"}]
+    client.close()

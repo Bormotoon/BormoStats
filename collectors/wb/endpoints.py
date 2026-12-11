@@ -36,7 +36,10 @@ STOCKS_WRITE_PATH = "/api/v3/stocks/{warehouse_id}"  # PUT {"stocks": [{"chrtId"
 PRICES_UPLOAD_PATH = "/api/v2/upload/task"  # POST {"data": [{"nmID", "price"}]}
 BIDS_PATH = "/api/advert/v1/bids"  # PATCH {"bids": [{"advert_id", "nm_bids": [...]}]}
 ADVERT_COUNT_PATH = "/adv/v1/promotion/count"
-ADVERT_LIST_PATH = "/adv/v1/promotion/adverts"
+# /adv/v1/promotion/adverts was removed by WB (404); v3 returns paginated campaigns via GET
+ADVERT_LIST_PATH = "/api/advert/v3/adverts"
+ADVERT_LIST_PAGE_LIMIT = 50
+ADVERT_LIST_MAX_PAGES = 200
 ADVERT_FULLSTATS_PATH = "/adv/v2/fullstats"
 
 # Catalogue (history store): product cards and seller prices

@@ -1,15 +1,17 @@
 services:
   backend:
     environment:
-      - REDIS_URL=redis://redis:6379/0
+      # Avoid DNS collision with vibe_redis (alias "redis") on vibe-coding_default
+      - REDIS_URL=redis://${STACK_NAME:-bormostats}-redis-1:6379/0
       - CH_HOST=clickhouse
     networks:
+      - ops
       - private
       - vibe-coding_default
 
   worker:
     environment:
-      - REDIS_URL=redis://redis:6379/0
+      - REDIS_URL=redis://${STACK_NAME:-bormostats}-redis-1:6379/0
       - CH_HOST=clickhouse
     networks:
       - ops

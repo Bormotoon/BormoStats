@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 from typing import Any
 
+import app as _app_pkg
 import structlog
 from app.utils.celery_helpers import shared_task
 from app.utils.runtime import get_ch_client, get_redis_client, log_task_run, new_run_context
@@ -14,9 +16,17 @@ from common.query_cache import bump_generation
 LOGGER = structlog.get_logger(__name__)
 
 
+def _ensure_backend_importable() -> None:
+    """Ensure PEP 420 namespace package ``app`` also resolves ``backend/app`` modules."""
+    backend_app = str(Path(__file__).resolve().parents[3] / "backend" / "app")
+    if Path(backend_app).is_dir() and backend_app not in _app_pkg.__path__:
+        _app_pkg.__path__.append(backend_app)
+
+
 @shared_task(name="tasks.bridge.sync_bormosklad_bridge")
 def sync_bormosklad_bridge() -> dict[str, Any]:
     """Sync active BormoSklad bridges (pull COGS/OPEX, push FBO stocks, rebuild repricer mart)."""
+    _ensure_backend_importable()
     from app.core.config import get_settings
     from app.services.bridge_service import BridgeService
     from app.tasks.marts import _build_price_current
@@ -93,6 +103,7 @@ def sync_bormosklad_bridge() -> dict[str, Any]:
 @shared_task(name="tasks.bridge.push_closed_realizations")
 def push_closed_realizations() -> dict[str, Any]:
     """Push yesterday's closed realization reports to active BormoSklad peers (idempotent)."""
+    _ensure_backend_importable()
     from app.core.config import get_settings
     from app.models.bridge import BridgeRealizationPushRequest
     from app.services.bridge_service import BridgeService, _parse_sync_options

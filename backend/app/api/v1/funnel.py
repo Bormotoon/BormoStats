@@ -791,7 +791,7 @@ def _query_funnel_finance(
               p.campaign_id AS campaign_id,
               toFloat64(sum(if(p.cost_cash_rub > 0 OR p.cost_bonuses > 0,
                                p.cost_cash_rub, p.cost))) AS amount,
-              any(c.type) AS kind,
+              'direct' AS kind,
               any(c.title) AS title
             FROM raw_ym_ads AS p FINAL
             LEFT JOIN dim_ad_campaign AS c FINAL
@@ -809,7 +809,7 @@ def _query_funnel_finance(
               '' AS sku,
               p.campaign_id AS campaign_id,
               toFloat64(sum(p.cost_rub)) AS amount,
-              any(c.type) AS kind,
+              'direct' AS kind,
               any(c.title) AS title
             FROM mrt_ad_performance_daily AS p FINAL
             LEFT JOIN dim_ad_campaign AS c FINAL

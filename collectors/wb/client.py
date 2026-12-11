@@ -65,28 +65,27 @@ class WbApiClient:
     # -- Promotion / Ads --
 
     def promotion_campaigns(self) -> list[dict[str, Any]]:
-        """List WB promotion campaigns via count + adverts endpoints."""
-        count_payload = self.advert.get(endpoints.ADVERT_COUNT_PATH, headers=self._advert_headers())
-        advert_ids: list[int] = []
-        if isinstance(count_payload, dict):
-            for group in count_payload.get("adverts") or []:
-                if not isinstance(group, dict):
-                    continue
-                for item in group.get("advert_list") or []:
-                    if isinstance(item, dict) and item.get("advertId") is not None:
-                        advert_ids.append(int(item["advertId"]))
-        if not advert_ids:
-            return []
+        """List WB promotion campaigns via paginated GET /api/advert/v3/adverts."""
         campaigns: list[dict[str, Any]] = []
-        for idx in range(0, len(advert_ids), 50):
-            chunk = advert_ids[idx : idx + 50]
-            payload = self.advert.post(
+        cursor = ""
+        for _ in range(endpoints.ADVERT_LIST_MAX_PAGES):
+            params: dict[str, Any] = {"limit": endpoints.ADVERT_LIST_PAGE_LIMIT}
+            if cursor:
+                params["next"] = cursor
+            payload = self.advert.get(
                 endpoints.ADVERT_LIST_PATH,
                 headers=self._advert_headers(),
-                json=chunk,
+                params=params,
             )
-            if isinstance(payload, list):
-                campaigns.extend(item for item in payload if isinstance(item, dict))
+            if not isinstance(payload, dict):
+                break
+            page = payload.get("adverts") or []
+            if isinstance(page, list):
+                campaigns.extend(item for item in page if isinstance(item, dict))
+            next_cursor = str(payload.get("next") or "").strip()
+            if not next_cursor or next_cursor == cursor:
+                break
+            cursor = next_cursor
         return campaigns
 
     def promotion_fullstats(
