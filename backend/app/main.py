@@ -18,6 +18,7 @@ from app.api.v1 import (
     ads,
     ai,
     bidder,
+    bridge,
     costs,
     economics,
     exports,
@@ -106,6 +107,7 @@ API_ROUTERS = (
     history,
     reviews,
     sync,
+    bridge,
 )
 
 
@@ -154,6 +156,7 @@ app.add_middleware(
 
 for module in API_ROUTERS:
     app.include_router(module.router, prefix="/api/v1")
+app.include_router(bridge.integrations_router, prefix="/api/v1")
 
 ui_dir = Path(__file__).resolve().parent / "ui"
 ui_static = ui_dir / "dist"
