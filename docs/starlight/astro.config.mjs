@@ -31,6 +31,10 @@ export default defineConfig({
           href: 'https://github.com/Bormotoon/BormoStats',
         },
       ],
+      editLink: {
+        baseUrl: 'https://github.com/Bormotoon/BormoStats/edit/main/docs/starlight/',
+      },
+      lastUpdated: true,
       customCss: ['./src/styles/theme.css'],
       sidebar: [
         {

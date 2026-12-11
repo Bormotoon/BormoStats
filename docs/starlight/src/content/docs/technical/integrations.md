@@ -213,4 +213,26 @@ curl --fail-with-body --silent --show-error \
 
 Сравните `event_id`, `attempt`, `status`, `response_status` и `next_retry_at`. Наличие `delivered` подтверждает, что сервер получателя вернул `2xx`. Если обработка внутри вашей системы упала после ответа, используйте собственный журнал и сохранённое событие.
 
-[HTTP API](../api/) · [Контракт вебхуков в коде](https://github.com/Bormotoon/BormoStats/blob/main/common/webhooks.py)
+## Интеграция с BormoSklad (BormoBridge v1)
+
+BormoBridge v1 связывает BormoStats с ERP/складской системой **BormoSklad** для двустороннего обмена себестоимостью (`COGS`), операционными расходами (`OPEX`), остатками и отчётами реализации, а также для делегирования FBS-остатков и создания черновиков документов в ERP.
+
+Маршруты доступны по префиксу `/api/v1/bridge/*` (и зеркально `/api/v1/integrations/bridge/*`).
+
+| Маршрут | Доступ | Назначение |
+| --- | --- | --- |
+| `GET /api/v1/bridge/discover` | `viewer` | Проверяет готовность автосвязки (`auto_link_ready` при заданном `BORMOSKLAD_PEER_URL`) |
+| `GET /api/v1/bridge/status` | `viewer` | Возвращает статус подключения, опции синхронизации и сводку последнего обмена |
+| `POST /api/v1/bridge/pairing-code` | `admin` | Генерирует одноразовый код сопряжения для 1-Click подключения |
+| `POST /api/v1/bridge/connect` | `admin` | Связывает организацию BormoStats с экземпляром BormoSklad |
+| `PUT /api/v1/bridge/options` | `admin` | Настраивает опции синхронизации (COGS, OPEX, остатки, делегирование FBS) |
+| `POST /api/v1/bridge/sync-now` | `manager` | Запускает немедленную синхронизацию с BormoSklad |
+| `POST /api/v1/bridge/disconnect` | `admin` или HMAC | Разрывает связку и уведомляет BormoSklad |
+| `POST /api/v1/bridge/cogs` | `manager` (`write:catalog`) или HMAC | Принимает пакет себестоимости товаров из ERP |
+| `POST /api/v1/bridge/opex` | `manager` (`write:catalog`) или HMAC | Принимает пакет операционных расходов из ERP |
+| `POST /api/v1/bridge/realization-push` | `manager` | Отправляет отчёты реализации в BormoSklad |
+| `POST /api/v1/bridge/erp-drafts` | `manager` | Создаёт черновик складского документа в BormoSklad |
+
+Входящие запросы от BormoSklad (например, `/cogs`, `/opex`, `/disconnect`) могут авторизовываться либо обычным API-ключом (`X-API-Key` / `Bearer`), либо парой заголовков `X-BormoBridge-Timestamp` и `X-BormoBridge-Signature`, подписанных общим HMAC-секретом организации.
+
+[HTTP API](../api/) · [Контракт вебхуков в коде](https://github.com/Bormotoon/BormoStats/blob/main/common/webhooks.py) · [Контракт BormoBridge в коде](https://github.com/Bormotoon/BormoStats/blob/main/backend/app/api/v1/bridge.py)
