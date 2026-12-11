@@ -708,7 +708,23 @@ function Breakdown({ rows, setRows, onError, onReload, actionsEnabled, params, s
               key: "cost_price",
               label: "Себестоимость",
               type: "money",
-              render: (r) => <EditableNumber value={r.cost_price} onSave={(v) => saveCost(r, v)} label={`Себестоимость ${r.offer_id}`} />,
+              render: (r) => (
+                <div className="flex items-center gap-1.5">
+                  <EditableNumber value={r.cost_price} onSave={(v) => saveCost(r, v)} label={`Себестоимость ${r.offer_id}`} />
+                  {r.cost_source === "bormosklad_fifo" && (
+                    <span
+                      title={
+                        r.replacement_cost_price != null && r.replacement_cost_price > (r.cost_price ?? 0)
+                          ? `Восстановительная себестоимость: ${r.replacement_cost_price} ₽`
+                          : "Себестоимость FIFO из BormoSklad"
+                      }
+                      className="px-1.5 py-0.5 rounded text-[10px] font-medium bg-emerald-100 text-emerald-800 whitespace-nowrap"
+                    >
+                      FIFO Sklad
+                    </span>
+                  )}
+                </div>
+              ),
             },
             { key: "fees_rub", label: "Комиссии", type: "money", render: (r) => <FeesCell row={r} /> },
             {
@@ -902,7 +918,23 @@ function Costs({ onImported }) {
                       <div className="font-mono text-xs">{c.offer_id}</div>
                       {c.title && <div className="text-xs text-[var(--color-on-surface-variant)] truncate max-w-[260px]">{c.title}</div>}
                     </td>
-                    <td className={tdClass}><Money value={c.cost_price_rub} /></td>
+                    <td className={tdClass}>
+                      <div className="flex items-center gap-1.5">
+                        <Money value={c.cost_price_rub} />
+                        {c.source === "bormosklad_fifo" && (
+                          <span
+                            title={
+                              c.replacement_cost_rub != null && c.replacement_cost_rub > c.cost_price_rub
+                                ? `Восстановительная: ${c.replacement_cost_rub} ₽`
+                                : "FIFO из BormoSklad"
+                            }
+                            className="px-1.5 py-0.5 rounded text-[10px] font-medium bg-emerald-100 text-emerald-800 whitespace-nowrap"
+                          >
+                            FIFO Sklad
+                          </span>
+                        )}
+                      </div>
+                    </td>
                     <td className={`${tdClass} text-xs text-[var(--color-on-surface-variant)]`}>{formatAsOf(c.updated_at)}</td>
                     <td className={tdClass}>
                       <button

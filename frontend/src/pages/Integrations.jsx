@@ -4,6 +4,7 @@ import { useI18n } from "../utils/i18n.jsx";
 import { request } from "../utils/api.js";
 import { Spinner } from "../components/StatusChip.jsx";
 import SyncPanel from "../components/SyncPanel.jsx";
+import BormoSkladBridgeCard from "../components/BormoSkladBridgeCard.jsx";
 import { Plus, Trash, PaperPlaneRight, Check, XCircle, ArrowsClockwise, Lightning, Copy } from "@phosphor-icons/react";
 
 const DELIVERY_STYLES = {
@@ -140,6 +141,7 @@ export default function Integrations() {
       {notice && (
         <div role="status" className="md3-card-elevated p-3 border-l-4 border-green-500 text-sm">{notice}</div>
       )}
+      <BormoSkladBridgeCard />
       {revealedSecret && (
         <div role="alert" className="md3-card-elevated p-3 border-l-4 border-amber-500 space-y-2">
           <p className="text-sm font-semibold">

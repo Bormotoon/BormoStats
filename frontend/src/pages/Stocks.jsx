@@ -1,7 +1,7 @@
 import { useState, useEffect, useMemo } from "react";
 import { useSearchParams } from "react-router-dom";
 import { useI18n } from "../utils/i18n.jsx";
-import { requestAll } from "../utils/api.js";
+import { request, requestAll } from "../utils/api.js";
 import { sum, numberFmt, ruDate, marketplaceName } from "../utils/formats.js";
 import MetricCard from "../components/MetricCard.jsx";
 import DataTable from "../components/DataTable.jsx";
@@ -17,6 +17,8 @@ export default function Stocks() {
   const [data, setData] = useState(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
+  const [draftNotice, setDraftNotice] = useState("");
+  const [draftBusy, setDraftBusy] = useState(false);
 
   useEffect(() => {
     let cancelled = false;
@@ -69,8 +71,35 @@ export default function Stocks() {
     .map((p) => ({ label: p.offer_id || "—", value: p.units, title: p.title, marketplace: p.marketplace }));
   const asOf = rows[0]?.day;
 
+  const handleCreateErpDraft = async (row) => {
+    setDraftBusy(true);
+    setDraftNotice("");
+    try {
+      await request("/api/v1/bridge/erp-drafts", {
+        method: "POST",
+        body: {
+          draft_type: "purchaseorder",
+          offer_id: row.offer_id,
+          assortment_id: row.assortment_id || null,
+          quantity: Number(row.reorder_qty || 1),
+          price_rub: Number(row.cost_price_rub || 0),
+        },
+      });
+      setDraftNotice(`Черновик заказа поставщику для ${row.offer_id} (${row.reorder_qty} шт.) создан в BormoSklad`);
+    } catch (err) {
+      setError(err.message || "Не удалось создать черновик в BormoSklad");
+    } finally {
+      setDraftBusy(false);
+    }
+  };
+
   return (
     <div className="space-y-4">
+      {draftNotice && (
+        <div className="rounded-xl border border-emerald-500/30 bg-emerald-500/10 p-3 text-sm text-emerald-800">
+          {draftNotice}
+        </div>
+      )}
       <div className="grid grid-cols-2 md:grid-cols-4 gap-3">
         <MetricCard
           label={t("stocks.totalStock")}
@@ -123,7 +152,7 @@ export default function Stocks() {
         </div>
         <DataTable
           rows={rows}
-          preferredColumns={[
+          columns={[
             "day",
             "image_url",
             "offer_id",
@@ -135,6 +164,26 @@ export default function Stocks() {
             "avg_daily_sales_14d",
             "days_until_stockout",
             "reorder_qty",
+            "erp_available_qty",
+            "erp_intransit_qty",
+            {
+              key: "erp_draft_action",
+              label: "Заказ в ERP",
+              exportable: false,
+              render: (row) =>
+                Number(row.reorder_qty || 0) > 0 && row.offer_id ? (
+                  <button
+                    type="button"
+                    disabled={draftBusy}
+                    onClick={() => handleCreateErpDraft(row)}
+                    className="px-2.5 py-1 rounded-full text-xs font-medium bg-[var(--color-primary-container)] text-[var(--color-on-primary-container)] hover:opacity-80 disabled:opacity-50 whitespace-nowrap"
+                  >
+                    + Черновик в Sklad
+                  </button>
+                ) : (
+                  "—"
+                ),
+            },
           ]}
           exportName={`Остатки ${ruDate(asOf)}`}
           rowClassName={(row) => (isLow(row) ? "bg-[var(--color-error-container)]/60" : "")}
