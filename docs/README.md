@@ -2,6 +2,7 @@
 
 ## Start Here
 
+- [Russian technical and seller guides (Starlight)](./starlight/README.md)
 - [Application overview and quick start](../README.md)
 - [Architecture](./architecture.md)
 - [Environments](./environments.md)

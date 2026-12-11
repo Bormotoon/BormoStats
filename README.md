@@ -470,6 +470,8 @@ cd frontend && npm run build && npm run screenshots   # → docs/screenshots/{en
 
 ## 📖 Документация
 
+[Документация BormoStats](https://bormotoon.github.io/BormoStats/) содержит инструкции по установке, подключению магазинов и работе с отчётами. Технический раздел описывает архитектуру, HTTP API, развёртывание и эксплуатацию. [Локальная сборка сайта](docs/starlight/README.md).
+
 | Тема | Документы |
 |---|---|
 | Устройство | [Архитектура](docs/architecture.md) · [Каталог данных](docs/data_catalog.md) · [Хранилище истории](docs/history.md) · [Окружения](docs/environments.md) |

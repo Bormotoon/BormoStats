@@ -1,0 +1,76 @@
+---
+title: BormoStats
+description: Техническая документация и руководство для пользователей BormoStats, системы аналитики Wildberries, Ozon и Яндекс Маркета.
+template: splash
+hero:
+  title: Документация BormoStats
+  tagline: Установите BormoStats на свой сервер, разберитесь в его архитектуре и подключите отчёты Wildberries, Ozon и Яндекс Маркета.
+  image:
+    file: ../../../../screenshots/ru/dashboard.png
+    alt: Главный экран BormoStats с задачами на сегодня, выручкой, балансами и графиками демо-магазина.
+  actions:
+    - text: Техническое руководство
+      link: ./technical/
+      icon: right-arrow
+    - text: Быстрый старт
+      link: ./getting-started/
+      variant: secondary
+---
+
+import { CardGrid, LinkCard } from '@astrojs/starlight/components';
+
+## Для администраторов и разработчиков
+
+<CardGrid>
+  <LinkCard
+    title="Развернуть на сервере"
+    description="Docker Compose, отдельные окружения, порты, сертификаты и проверка запуска."
+    href="./technical/deployment/"
+  />
+  <LinkCard
+    title="Разобраться в архитектуре"
+    description="Путь данных от API площадки через очередь Celery до отчёта в браузере."
+    href="./technical/architecture/"
+  />
+  <LinkCard
+    title="Подключиться к HTTP API"
+    description="Ключи доступа, команды curl, фильтры, постраничные ответы и экспорт."
+    href="./technical/api/"
+  />
+  <LinkCard
+    title="Проверить состояние системы"
+    description="Проверки готовности, метрики, логи и порядок разбора отказов."
+    href="./technical/operations/"
+  />
+</CardGrid>
+
+## Работа с магазином
+
+<CardGrid>
+  <LinkCard
+    title="Подключить магазин"
+    description="Где взять ключи и как проверить, что появились первые данные."
+    href="./connect-marketplaces/"
+  />
+  <LinkCard
+    title="Разобраться в деньгах"
+    description="Из чего складываются начисления, удержания и прибыль по товарам."
+    href="./finance/"
+  />
+  <LinkCard
+    title="Спланировать поставку"
+    description="Проверьте остатки на складах, скорость продаж и рекомендуемый объём дозаказа."
+    href="./inventory/"
+  />
+  <LinkCard
+    title="Работать с ценами и отзывами"
+    description="Проверьте цены, настройте рекламные ставки и ответьте на отзывы покупателей."
+    href="./automation/"
+  />
+</CardGrid>
+
+## Где хранятся данные
+
+BormoStats работает там, где вы его установили, и открывается в браузере. Он читает отчёты через официальные интерфейсы площадок. Для этого вы сами создаёте ключи в кабинетах продавца и добавляете их в программу. Код BormoStats открыт, подписка не нужна.
+
+На скриншотах показан вымышленный магазин. Интерактивный обзор экранов и примеры работы с ценами есть на [странице проекта](https://xn--80abidn3bem.xn--p1ai/projects/bormostats/).
