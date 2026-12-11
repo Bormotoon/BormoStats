@@ -63,7 +63,7 @@ services:
   clickhouse:
     # 26.3 LTS: newer ClickHouse builds need AVX2 (x86-64-v3), which the production host
     # (Intel i7-3770) lacks; 26.8 dies with "Illegal instruction". See .github/dependabot.yml.
-    image: clickhouse/clickhouse-server:26.3.70.5@sha256:f467bd4517a270c55c616ae9ad95eb53dd8f363ec9e0134b7cef0057a4243dae
+    image: clickhouse/clickhouse-server:26.3.77.6@sha256:87196df3ffd59b4dc2652951cca8f7e4ba11440e5a261964603bac49d6ddccdf
     restart: unless-stopped
     logging: *default-logging
     ports:
