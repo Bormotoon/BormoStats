@@ -13,6 +13,8 @@ class AdditionalExpense(BaseModel):
     month: str
     expense_date: date | None = Field(default=None, ge=date(1970, 1, 1), le=date(2149, 6, 6))
     description: str = ""
+    source: str = "manual"
+    external_ref: str = ""
     created_at: datetime | None = None
     updated_at: datetime | None = None
 

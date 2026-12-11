@@ -78,6 +78,16 @@ product_totals AS (
     AND s.account_id = l.account_id
     AND s.day = l.current_day
   GROUP BY s.marketplace, s.account_id, s.product_id
+),
+offer_erp AS (
+  SELECT
+    offer_id,
+    any(erp_available_qty) AS erp_available_qty,
+    any(erp_intransit_qty) AS erp_intransit_qty,
+    any(assortment_id) AS assortment_id
+  FROM dim_offer_cost FINAL
+  WHERE organization_id = %(organization_id)s
+  GROUP BY offer_id
 )
 SELECT
   s.day AS day,
@@ -124,7 +134,10 @@ SELECT
   ) AS reorder_qty,
   if(%(include_costs)s = 1 AND any(c.cost_price_rub) > 0, any(c.cost_price_rub),
      if(%(include_costs)s = 1 AND any(lc.cost_price_rub) > 0, any(lc.cost_price_rub), NULL)) AS cost_price_rub,
-  if(%(include_costs)s = 1 AND cost_price_rub IS NOT NULL, round(sum(s.stock_end) * cost_price_rub, 2), NULL) AS stock_value_rub
+  if(%(include_costs)s = 1 AND cost_price_rub IS NOT NULL, round(sum(s.stock_end) * cost_price_rub, 2), NULL) AS stock_value_rub,
+  any(oe.erp_available_qty) AS erp_available_qty,
+  any(oe.erp_intransit_qty) AS erp_intransit_qty,
+  any(oe.assortment_id) AS assortment_id
 FROM scoped AS s
 INNER JOIN latest AS l
   ON s.marketplace = l.marketplace
@@ -153,6 +166,8 @@ LEFT JOIN product_totals AS pt
   ON s.marketplace = pt.marketplace
   AND s.account_id = pt.account_id
   AND s.product_id = pt.product_id
+LEFT JOIN offer_erp AS oe
+  ON n.article = oe.offer_id
 GROUP BY s.day, s.marketplace, s.account_id, s.product_id, s.warehouse_id
 ORDER BY stock_end ASC, s.marketplace, s.product_id
 LIMIT %(limit)s

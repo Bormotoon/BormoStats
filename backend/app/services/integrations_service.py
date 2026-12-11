@@ -68,6 +68,40 @@ class IntegrationsService:
     def push_stock(
         self, items: list[StockUpdateItem], marketplace: str | None = None
     ) -> list[StockUpdateResult]:
+        from app.services.bridge_service import BridgeService, _parse_sync_options
+
+        bridge = BridgeService(self._ch, self._settings, self._org)
+        conn = bridge.get_connection()
+        if conn and conn.get("status") == "active":
+            opts = _parse_sync_options(conn.get("sync_options_json"))
+            if opts.sync_fbo_stocks:
+                targets = [
+                    mp for mp in ("wb", "ozon", "ym") if marketplace is None or marketplace == mp
+                ]
+                try:
+                    bridge.delegate_fbs_stock_to_sklad(
+                        [item.model_dump() for item in items],
+                        marketplace=marketplace,
+                    )
+                    delegated_results = [
+                        StockUpdateResult(marketplace=mp, success=True) for mp in targets
+                    ]
+                except Exception as exc:
+                    LOGGER.warning("bridge_fbs_delegation_failed", error=str(exc))
+                    delegated_results = [
+                        StockUpdateResult(marketplace=mp, success=False, errors=[str(exc)])
+                        for mp in targets
+                    ]
+                self.emit_event(
+                    "stock.update.completed",
+                    {
+                        "items": len(items),
+                        "delegated_to": "bormosklad",
+                        "results": [result.model_dump() for result in delegated_results],
+                    },
+                )
+                return delegated_results
+
         cfg, _ = scoped_settings(self._ch, self._settings, self._org)
         # Keep the original cached settings untouched; this service is per request.
         resolved = IntegrationsService(self._ch, cfg, self._org)

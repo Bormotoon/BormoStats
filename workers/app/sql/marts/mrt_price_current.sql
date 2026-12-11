@@ -34,7 +34,7 @@ INSERT INTO mrt_price_current
   commission_pct, commission_rub, acquiring_rub, logistics_rub, fees_rub,
   cost_price, margin_rub, margin_pct, breakeven_price,
   min_price, auto_actions_enabled, price_index_color, price_seen_at, built_at,
-  ym_costs_ready, ym_fee_source
+  ym_costs_ready, ym_fee_source, replacement_cost_price, cost_source
 )
 WITH
   {built_at:DateTime} AS build_ts,
@@ -382,9 +382,14 @@ WITH
   costs AS
   (
     SELECT a.marketplace AS marketplace, a.account_id AS account_id, c.offer_id AS offer_id,
-      c.cost_price_rub AS cost_price
+      c.cost_price_rub AS cost_price,
+      c.replacement_cost_rub AS replacement_cost_price,
+      c.source AS cost_source
     FROM (SELECT marketplace, account_id, organization_id FROM dim_account FINAL) AS a
-    INNER JOIN (SELECT organization_id, offer_id, cost_price_rub FROM dim_offer_cost FINAL) AS c
+    INNER JOIN (
+      SELECT organization_id, offer_id, cost_price_rub, replacement_cost_rub, source
+      FROM dim_offer_cost FINAL
+    ) AS c
       ON c.organization_id = a.organization_id
   ),
   legacy_costs AS
@@ -515,7 +520,9 @@ SELECT
   round(if((p.marketplace != 'ym' OR ((ifNull(z.fee_samples, 0) > 0 OR q.fee IS NOT NULL)
     AND (z.acquiring_unit IS NOT NULL OR q.acquiring IS NOT NULL)
     AND (z.logistics_unit IS NOT NULL OR q.logistics IS NOT NULL))) AND commission_pct < 100,
-    (cost_price + acquiring_rub + logistics_rub) / (1 - commission_pct / 100), NULL), 2)
+    (if(cost_price IS NOT NULL OR k.replacement_cost_price IS NOT NULL,
+        greatest(ifNull(cost_price, 0), ifNull(k.replacement_cost_price, 0)),
+        NULL) + acquiring_rub + logistics_rub) / (1 - commission_pct / 100), NULL), 2)
     AS breakeven_price,
   p.min_price AS min_price,
   p.auto_actions_enabled AS auto_actions_enabled,
@@ -526,7 +533,9 @@ SELECT
     AND (z.acquiring_unit IS NOT NULL OR q.acquiring IS NOT NULL)
     AND (z.logistics_unit IS NOT NULL OR q.logistics IS NOT NULL)), NULL) AS ym_costs_ready,
   if(p.marketplace != 'ym', '', if(ifNull(z.fee_samples, 0) > 0, 'actual',
-    if(q.fee IS NOT NULL, 'forecast', 'unknown'))) AS ym_fee_source
+    if(q.fee IS NOT NULL, 'forecast', 'unknown'))) AS ym_fee_source,
+  k.replacement_cost_price AS replacement_cost_price,
+  coalesce(nullIf(k.cost_source, ''), 'manual') AS cost_source
 FROM priced AS p
 LEFT JOIN products AS i
   ON i.marketplace = p.marketplace AND i.account_id = p.account_id AND i.product_id = p.product_id

@@ -32,6 +32,8 @@ _EXP_COLUMNS: tuple[tuple[str, str], ...] = (
     ("month", "Date"),
     ("expense_date", "Nullable(Date)"),
     ("description", "String"),
+    ("source", "String"),
+    ("external_ref", "String"),
     ("created_at", "DateTime"),
     ("updated_at", "DateTime"),
 )
@@ -595,6 +597,8 @@ class PnlService:
                 "month": f"{expense.month}-01",
                 "expense_date": expense.expense_date,
                 "description": expense.description,
+                "source": expense.source,
+                "external_ref": expense.external_ref,
                 "created_at": expense.created_at,
                 "updated_at": expense.updated_at,
             },
@@ -610,6 +614,8 @@ def _row_to_expense(r: dict[str, Any]) -> AdditionalExpense:
         month=str(r["month"])[:7],
         expense_date=r.get("expense_date"),
         description=r["description"],
+        source=str(r.get("source") or "manual"),
+        external_ref=str(r.get("external_ref") or ""),
         created_at=r.get("created_at"),
         updated_at=r.get("updated_at"),
     )

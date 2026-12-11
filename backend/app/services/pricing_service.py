@@ -35,7 +35,8 @@ _PRICE_COLS = (
     " p.breakeven_price AS breakeven_price, p.min_price AS min_price,"
     " p.auto_actions_enabled AS auto_actions_enabled, p.price_index_color AS price_index_color,"
     " p.price_seen_at AS price_seen_at, p.ym_costs_ready AS ym_costs_ready,"
-    " p.ym_fee_source AS ym_fee_source"
+    " p.ym_fee_source AS ym_fee_source,"
+    " p.replacement_cost_price AS replacement_cost_price, p.cost_source AS cost_source"
 )
 # the latest rule per card; a card may carry an older rule created through /repricer/rules
 _RULES = (
@@ -317,6 +318,10 @@ class PricingService:
         rows = query_dicts(
             self._ch,
             "SELECT c.offer_id AS offer_id, c.cost_price_rub AS cost_price_rub,"
+            " c.replacement_cost_rub AS replacement_cost_rub,"
+            " c.erp_available_qty AS erp_available_qty,"
+            " c.erp_intransit_qty AS erp_intransit_qty,"
+            " c.source AS source, c.assortment_id AS assortment_id,"
             " c.updated_at AS updated_at, card.title AS title, card.image_url AS image_url"
             " FROM dim_offer_cost AS c FINAL"
             " LEFT JOIN (SELECT p.offer_id AS offer_id,"
@@ -332,6 +337,11 @@ class PricingService:
             OfferCost(
                 offer_id=r["offer_id"],
                 cost_price_rub=float(r["cost_price_rub"]),
+                replacement_cost_rub=_opt_float(r.get("replacement_cost_rub")),
+                erp_available_qty=_opt_float(r.get("erp_available_qty")),
+                erp_intransit_qty=_opt_float(r.get("erp_intransit_qty")),
+                source=str(r.get("source") or "manual"),
+                assortment_id=str(r.get("assortment_id") or ""),
                 updated_at=str(r["updated_at"]),
                 title=r.get("title") or None,
                 image_url=r.get("image_url") or None,
@@ -481,6 +491,8 @@ def _breakdown_row(r: dict[str, Any]) -> PriceBreakdownRow:
         ym_costs_ready=None if r.get("ym_costs_ready") is None else bool(r["ym_costs_ready"]),
         ym_fee_source=str(r.get("ym_fee_source") or ""),
         cost_price=_opt_float(r.get("cost_price")),
+        replacement_cost_price=_opt_float(r.get("replacement_cost_price")),
+        cost_source=str(r.get("cost_source") or "manual"),
         margin_rub=_opt_float(r.get("margin_rub")),
         margin_pct=_opt_float(r.get("margin_pct")),
         breakeven_price=_opt_float(r.get("breakeven_price")),

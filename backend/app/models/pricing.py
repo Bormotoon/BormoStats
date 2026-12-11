@@ -36,6 +36,8 @@ class PriceBreakdownRow(BaseModel):
     ym_costs_ready: bool | None = None
     ym_fee_source: str = ""
     cost_price: float | None = None
+    replacement_cost_price: float | None = None
+    cost_source: str = "manual"
     margin_rub: float | None = None
     margin_pct: float | None = None
     breakeven_price: float | None = None
@@ -92,6 +94,11 @@ class TargetPriceSet(BaseModel):
 class OfferCost(BaseModel):
     offer_id: str
     cost_price_rub: float
+    replacement_cost_rub: float | None = None
+    erp_available_qty: float | None = None
+    erp_intransit_qty: float | None = None
+    source: str = "manual"
+    assortment_id: str = ""
     updated_at: str | None = None
     title: str | None = None
     image_url: str | None = Field(default=None, description="Photo of the article's card")

@@ -135,6 +135,21 @@ class ArticleEconomicsService:
             LOGGER.exception("article_economics_dim_offer_costs_failed", organization_id=self.org)
             warnings.append("Не удалось загрузить себестоимость артикулов из ClickHouse.")
 
+        history_offer_costs: dict[str, Decimal] = {}
+        try:
+            for r in self.ch.query(
+                "SELECT offer_id, argMax(cost_price_rub, effective_day)"
+                " FROM dim_offer_cost_history FINAL"
+                " WHERE organization_id = {oid:String}"
+                " AND effective_day >= {start:Date} AND effective_day <= {stop:Date}"
+                " GROUP BY offer_id",
+                parameters=params,
+            ).result_rows:
+                if r[1] is not None:
+                    history_offer_costs[str(r[0])] = number(r[1])
+        except Exception:
+            LOGGER.debug("article_economics_cost_history_skipped", organization_id=self.org)
+
         sku_costs: dict[tuple[str, str], Decimal] = {}
         if self.org == "default":
             try:
@@ -155,6 +170,8 @@ class ArticleEconomicsService:
                 return offer_costs[(mp, acc, sku)]
             if (mp, acc, offer) in offer_costs:
                 return offer_costs[(mp, acc, offer)]
+            if offer in history_offer_costs:
+                return history_offer_costs[offer]
             if offer in dim_offer_costs:
                 return dim_offer_costs[offer]
             if (mp, sku) in sku_costs:
