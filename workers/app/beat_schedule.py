@@ -218,4 +218,8 @@ beat_schedule = {
         "task": "tasks.exports.prune_exports",
         "schedule": crontab(minute="40", hour="2"),
     },
+    "bridge_sync_bormosklad": {
+        "task": "tasks.bridge.sync_bormosklad_bridge",
+        "schedule": crontab(minute="*/30"),
+    },
 }

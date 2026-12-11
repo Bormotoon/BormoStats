@@ -84,6 +84,7 @@ celery_app = Celery(
         "app.tasks.exports",
         "app.tasks.history",
         "app.tasks.reviews",
+        "app.tasks.bridge",
     ],
 )
 

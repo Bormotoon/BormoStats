@@ -31,6 +31,7 @@ TASK_ROUTES: dict[str, dict[str, str]] = {
     "tasks.repricer.*": {"queue": "marketplace_actions"},
     "tasks.reviews.*": {"queue": "marketplace_actions"},
     "tasks.webhooks.*": {"queue": "webhooks"},
+    "tasks.bridge.*": {"queue": "etl"},
     "tasks.exports.*": {"queue": "automation"},
     "tasks.history.wb_catalog_snapshot": {"queue": "wb"},
     "tasks.history.ozon_catalog_snapshot": {"queue": "ozon"},

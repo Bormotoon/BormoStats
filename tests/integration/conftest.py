@@ -103,6 +103,8 @@ TRUNCATE_TABLES = (
     "dim_ad_campaign",
     "dim_ad_rule",
     "dim_additional_expense",
+    "sys_bridge_connection",
+    "dim_offer_cost_history",
 )
 
 

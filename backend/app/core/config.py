@@ -126,6 +126,12 @@ class Settings(BaseSettings):
         default="20/minute", alias="ADMIN_RATE_LIMIT_PER_MINUTE"
     )
 
+    bormosklad_peer_url: str = Field(default="", alias="BORMOSKLAD_PEER_URL")
+    bridge_shared_secret: str = Field(default="", alias="BORMO_BRIDGE_SHARED_SECRET")
+    bridge_allow_private_targets: bool = Field(
+        default=True, alias="BORMO_BRIDGE_ALLOW_PRIVATE_TARGETS"
+    )
+
     @field_validator("review_auto_reply_actions_enabled", mode="before")
     @classmethod
     def _empty_str_to_none(cls, value: object) -> object:
