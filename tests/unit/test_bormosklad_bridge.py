@@ -756,8 +756,6 @@ def test_bridge_pim_cards_unmatched_skus_ping_and_multiline_drafts() -> None:
     # productiontask without plan_id must raise BridgeProtocolError
     with pytest.raises(BridgeProtocolError, match="plan_id"):
         svc.create_erp_draft_in_sklad(
-            BridgeErpDraftCreateRequest(
-                draft_type="productiontask", offer_id="SKU-A", quantity=2
-            ),
+            BridgeErpDraftCreateRequest(draft_type="productiontask", offer_id="SKU-A", quantity=2),
             transport=httpx.MockTransport(draft_handler),
         )

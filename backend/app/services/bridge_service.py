@@ -919,24 +919,23 @@ class BridgeService:
             for row in rows:
                 aid = str(row.get("assortment_id") or "")
                 oid_key = str(
-                    row.get("offer_id")
-                    or (missing_offers[0] if len(missing_offers) == 1 else "")
+                    row.get("offer_id") or (missing_offers[0] if len(missing_offers) == 1 else "")
                 )
                 if aid and oid_key:
                     resolved_aids[oid_key] = aid
 
         out_lines: list[dict[str, Any]] = []
-        for ln in raw_lines:
-            aid = ln["assortment_id"] or resolved_aids.get(ln["offer_id"], "")
+        for raw_ln in raw_lines:
+            aid = str(raw_ln["assortment_id"]) or resolved_aids.get(str(raw_ln["offer_id"]), "")
             entry: dict[str, Any] = {
-                "offer_id": ln["offer_id"],
-                "quantity": str(ln["quantity"]),
-                "price_minor": _to_minor_money(float(ln["price_rub"])),
+                "offer_id": raw_ln["offer_id"],
+                "quantity": str(raw_ln["quantity"]),
+                "price_minor": _to_minor_money(float(raw_ln["price_rub"])),
             }
             if aid:
                 entry["assortment_id"] = aid
-            if ln.get("plan_id"):
-                entry["plan_id"] = str(ln["plan_id"])
+            if raw_ln.get("plan_id"):
+                entry["plan_id"] = str(raw_ln["plan_id"])
             out_lines.append(entry)
 
         payload: dict[str, Any] = {
