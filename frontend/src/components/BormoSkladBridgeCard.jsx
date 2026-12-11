@@ -10,6 +10,7 @@ import {
   PlugsConnected,
 } from "@phosphor-icons/react";
 import { request } from "../utils/api.js";
+import { BRIDGE_STATUS_CHANGED_EVENT } from "./Layout.jsx";
 
 const SYNC_OPTION_LABELS = [
   ["sync_cogs", "Себестоимость FIFO/AVCO и защита Репрайсера"],
@@ -38,6 +39,7 @@ export default function BormoSkladBridgeCard() {
     try {
       const data = await request("/api/v1/bridge/status");
       setStatus(data);
+      window.dispatchEvent(new CustomEvent(BRIDGE_STATUS_CHANGED_EVENT, { detail: data }));
       const discovered = data?.auto_discovered_peer_url || data?.peer_base_url || "";
       if (discovered) {
         setPeerUrl((prev) => prev || discovered);
@@ -85,6 +87,7 @@ export default function BormoSkladBridgeCard() {
         },
       });
       setStatus(res);
+      window.dispatchEvent(new CustomEvent(BRIDGE_STATUS_CHANGED_EVENT, { detail: res }));
       setNotice("Интеграция с BormoSklad успешно подключена");
     } catch (err) {
       setError(err.message || "Ошибка подключения к BormoSklad");
@@ -158,6 +161,7 @@ export default function BormoSkladBridgeCard() {
         admin: true,
       });
       setStatus(res);
+      window.dispatchEvent(new CustomEvent(BRIDGE_STATUS_CHANGED_EVENT, { detail: res }));
       setNotice("Интеграция отключена. Все загруженные данные сохранены.");
     } catch (err) {
       setError(err.message || "Ошибка при отключении моста");
@@ -288,10 +292,10 @@ export default function BormoSkladBridgeCard() {
                 <a
                   href={status.peer_base_url}
                   target="_blank"
-                  rel="noreferrer"
+                  rel="noopener noreferrer"
                   className="inline-flex items-center gap-1 text-[var(--color-primary)] hover:underline"
                 >
-                  Открыть BormoSklad <ArrowSquareOut size={12} />
+                  Открыть склад <ArrowSquareOut size={12} />
                 </a>
               )}
             </div>

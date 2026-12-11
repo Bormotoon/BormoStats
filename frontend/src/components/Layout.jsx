@@ -5,13 +5,14 @@ import { useI18n } from "../utils/i18n.jsx";
 import AccountSwitcher from "./AccountSwitcher.jsx";
 import SettingsPanel from "./SettingsPanel.jsx";
 import FreshnessBanner from "./FreshnessBanner.jsx";
-import { getCurrentPrincipal } from "../utils/api.js";
+import { getCurrentPrincipal, request } from "../utils/api.js";
 
 export const SHOP_RENAMED_EVENT = "bormostats:shop-renamed";
+export const BRIDGE_STATUS_CHANGED_EVENT = "bormostats:bridge-status-changed";
 import {
   ChartLineUp, ShoppingCart, Warehouse, Funnel, Megaphone,
   Target, Drop, ListChecks, ShieldCheck, Monitor, CurrencyCircleDollar, CurrencyRub, Tag, ChartBar, ChartPie,
-  Gear, List, ArrowClockwise, Translate, Notepad, Plugs, Wallet, ClockCounterClockwise, Storefront, ChatCircleText,
+  Gear, List, ArrowClockwise, ArrowSquareOut, Translate, Notepad, Plugs, Wallet, ClockCounterClockwise, Storefront, ChatCircleText,
 } from "@phosphor-icons/react";
 
 const NAV_ITEMS = [
@@ -53,6 +54,7 @@ export default function Layout({ children, onReload }) {
   const currentPath = location.pathname.replace(/^\/+/, "").split("/")[0] || "dashboard";
   const [platformAdmin, setPlatformAdmin] = useState(false);
   const [shopName, setShopName] = useState("");
+  const [skladUrl, setSkladUrl] = useState("");
   const { t, lang, setLang } = useI18n();
 
   const preservedQuery = (() => {
@@ -75,7 +77,23 @@ export default function Layout({ children, onReload }) {
     // the settings panel renames the shop
     const onRename = (e) => setShopName(e.detail || "");
     window.addEventListener(SHOP_RENAMED_EVENT, onRename);
-    return () => window.removeEventListener(SHOP_RENAMED_EVENT, onRename);
+
+    // BormoBridge connection state for "Открыть склад" quick-launch button
+    const applyBridge = (data) => {
+      if (data?.connected && data?.peer_base_url) {
+        setSkladUrl(data.peer_base_url);
+      } else {
+        setSkladUrl("");
+      }
+    };
+    request("/api/v1/bridge/status").then(applyBridge).catch(() => setSkladUrl(""));
+    const onBridgeChange = (e) => applyBridge(e.detail);
+    window.addEventListener(BRIDGE_STATUS_CHANGED_EVENT, onBridgeChange);
+
+    return () => {
+      window.removeEventListener(SHOP_RENAMED_EVENT, onRename);
+      window.removeEventListener(BRIDGE_STATUS_CHANGED_EVENT, onBridgeChange);
+    };
   }, []);
 
   const toggleLang = () => setLang(lang === "ru" ? "en" : "ru");
@@ -187,6 +205,19 @@ export default function Layout({ children, onReload }) {
           </div>
 
           <div className="flex items-center gap-2 shrink-0">
+            {skladUrl && (
+              <a
+                href={skladUrl}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-[var(--color-primary)]/40 bg-[var(--color-primary)]/10 text-xs font-semibold text-[var(--color-primary)] hover:bg-[var(--color-primary)]/20 transition-colors whitespace-nowrap"
+                title={lang === "ru" ? "Открыть BormoSklad в новой вкладке" : "Open BormoSklad in a new tab"}
+              >
+                <Warehouse size={15} weight="duotone" aria-hidden="true" />
+                <span>{lang === "ru" ? "Открыть склад" : "Open Warehouse"}</span>
+                <ArrowSquareOut size={13} aria-hidden="true" />
+              </a>
+            )}
             {shopName && (
               <span className="hidden sm:flex items-center gap-2 px-3 py-1.5 rounded-lg bg-[var(--color-primary-container)] text-sm font-bold text-[var(--color-on-primary-container)] max-w-[220px]" title={t("common.shop")}>
                 <Storefront size={16} weight="fill" aria-hidden="true" />
