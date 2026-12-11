@@ -6,6 +6,27 @@
 [семантического версионирования (SemVer)](https://semver.org/); для каждого релиза указаны
 соответствующие миграции базы данных.
 
+## [1.6.0] — 2026-12-11
+
+**Усиление безопасности, производительности и полноты интеграции BormoBridge ↔ BormoSklad (автовыгрузка отчётов реализации, PIM-каталог, реактивный пересчёт витрины Репрайсера, пакетное FBS-делегирование и диагностика).**
+
+### Добавлено
+
+- **PIM-каталог и диагностика моста:**
+  - Эндпоинт `GET /api/v1/bridge/catalog-cards` для передачи карточек и штрихкодов в BormoSklad (`sync_pim_catalog`).
+  - Эндпоинты `POST /api/v1/bridge/ping` (проверка связи и замер задержки) и `GET /api/v1/bridge/unmatched-skus` (артикулы без привязки к FIFO-себестоимости).
+  - Кнопка **«Проверить связь»**, отображение `last_synced_at` / `last_error` и отдельная настройка `delegate_fbs_stocks` в `BormoSkladBridgeCard`.
+- **Автоматическая выгрузка отчётов реализации:** Celery-задача `tasks.bridge.push_closed_realizations` по расписанию (ежедневно в `04:15 UTC`) с распределением реальной логистики из `mrt_finance_daily`.
+- **Мультистрочные ERP-черновики:** поддержка `lines`, `warehouse_id`, `target_wh_id`, `counterparty_id` и валидация `plan_id` для `productiontask` в `POST /api/v1/bridge/erp-drafts`.
+- **Реактивная защита Репрайсера:** автоматический пересчёт `mrt_price_current` после получения обновлённой себестоимости из BormoSklad.
+- **Переменная окружения `BORMO_BRIDGE_SELF_URL`:** явный внутренний адрес BormoStats для обратных вызовов моста в Docker/LAN.
+
+### Изменено и исправлено
+
+- **Безопасность:** закрыт IDOR в `push_realization_to_sklad` (`INNER JOIN dim_account` по `organization_id`), добавлена проверка `status == 'active'` и защита от replay при HMAC-аутентификации, убран небезопасный fallback-секрет pairing-кодов, заблокированы IPv4-mapped IPv6 и `0.0.0.0` в SSRF-валидаторе.
+- **Целостность данных:** запрос FBO-остатков теперь берёт `max(day)` в разрезе каждой пары `(marketplace, account_id)` организации; добавлена обработка OPEX tombstones (`is_deleted`) и очистка старого месяца при переносе даты расхода.
+- **Надёжность и скорость:** ошибки изолированы по организациям в `sync_bormosklad_bridge` и по потокам COGS/OPEX/FBO в `sync_now`; делегирование FBS-остатков переведено на 1 пакетный вызов `/fbs-stock-delegate-batch`; `PUT /options` и `POST /disconnect` синхронизируются с пиром двусторонне; исправлен баг лишних запросов `GET /status` при вводе URL в UI.
+
 ## [1.5.5] — 2026-12-09
 
 **Самодостаточный Docker-appliance («Zero-Host-Dependency»), автоматический `migrator`, сетевой доступ `backend` и защита диска от переполнения системными таблицами (миграция `0062`).**

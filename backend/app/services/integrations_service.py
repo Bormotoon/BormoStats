@@ -74,7 +74,7 @@ class IntegrationsService:
         conn = bridge.get_connection()
         if conn and conn.get("status") == "active":
             opts = _parse_sync_options(conn.get("sync_options_json"))
-            if opts.sync_fbo_stocks:
+            if opts.delegate_fbs_stocks:
                 targets = [
                     mp for mp in ("wb", "ozon", "ym") if marketplace is None or marketplace == mp
                 ]

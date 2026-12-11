@@ -13,7 +13,8 @@ import { request } from "../utils/api.js";
 
 const SYNC_OPTION_LABELS = [
   ["sync_cogs", "Себестоимость FIFO/AVCO и защита Репрайсера"],
-  ["sync_fbo_stocks", "Зеркалирование остатков FBO и единый FBS-пуш"],
+  ["sync_fbo_stocks", "Зеркалирование остатков FBO в ERP"],
+  ["delegate_fbs_stocks", "Единый FBS-пуш остатков через BormoSklad"],
   ["sync_realization", "Выгрузка отчётов реализации (Отчёт комиссионера)"],
   ["sync_opex_expenses", "Приём OPEX-расходов из банка/кассы в P&L"],
   ["sync_supply_planning", "Остатки ERP и черновики заказов поставщикам"],
@@ -37,21 +38,38 @@ export default function BormoSkladBridgeCard() {
     try {
       const data = await request("/api/v1/bridge/status");
       setStatus(data);
-      if (!peerUrl && data?.auto_discovered_peer_url) {
-        setPeerUrl(data.auto_discovered_peer_url);
-      } else if (!peerUrl && data?.peer_base_url) {
-        setPeerUrl(data.peer_base_url);
+      const discovered = data?.auto_discovered_peer_url || data?.peer_base_url || "";
+      if (discovered) {
+        setPeerUrl((prev) => prev || discovered);
       }
     } catch (err) {
       setError(err.message || "Не удалось загрузить статус BormoBridge");
     } finally {
       setLoading(false);
     }
-  }, [peerUrl]);
+  }, []);
 
   useEffect(() => {
     loadStatus();
   }, [loadStatus]);
+
+  const handlePing = async () => {
+    setBusy(true);
+    setError("");
+    setNotice("");
+    try {
+      const res = await request("/api/v1/bridge/ping", { method: "POST" });
+      if (res?.ok) {
+        setNotice(`Связь с BormoSklad активна (${res.latency_ms} мс)`);
+      } else {
+        setError(res?.error || "Сервер BormoSklad не отвечает");
+      }
+    } catch (err) {
+      setError(err.message || "Ошибка проверки соединения");
+    } finally {
+      setBusy(false);
+    }
+  };
 
   const handleConnect = async () => {
     setBusy(true);
@@ -281,8 +299,20 @@ export default function BormoSkladBridgeCard() {
               <span>SKU FIFO: <strong>{status.synced_cogs_count ?? 0}</strong></span>
               <span>OPEX: <strong>{status.synced_opex_count ?? 0}</strong></span>
               <span>FBO-склады: <strong>{status.fbo_mirror_warehouses_count ?? 0}</strong></span>
+              {status.last_synced_at && (
+                <span>
+                  Синхронизация:{" "}
+                  <strong>{new Date(status.last_synced_at).toLocaleString("ru-RU")}</strong>
+                </span>
+              )}
             </div>
           </div>
+
+          {status.last_error && (
+            <div className="rounded-lg border border-amber-400/50 bg-amber-500/10 px-3 py-2 text-xs text-amber-800">
+              Последняя ошибка синхронизации: {status.last_error}
+            </div>
+          )}
 
           <div className="grid grid-cols-1 md:grid-cols-2 gap-2 pt-1">
             {SYNC_OPTION_LABELS.map(([key, label]) => (
@@ -311,6 +341,14 @@ export default function BormoSkladBridgeCard() {
             >
               <ArrowsClockwise size={14} />
               Синхронизировать сейчас
+            </button>
+            <button
+              type="button"
+              disabled={busy}
+              onClick={handlePing}
+              className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-full text-xs font-medium border border-[var(--color-outline-variant)] hover:bg-[var(--color-surface-container)] disabled:opacity-50"
+            >
+              Проверить связь
             </button>
             <button
               type="button"

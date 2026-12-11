@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
+import time
 from typing import Annotated, Any
 
 import clickhouse_connect
@@ -40,6 +42,26 @@ from common.bridge import BridgeProtocolError, generate_pairing_code, verify_bri
 
 router = APIRouter(prefix="/bridge", tags=["bridge"])
 integrations_router = APIRouter(prefix="/integrations/bridge", tags=["bridge"])
+
+_HMAC_REPLAY_TTL_SECONDS = 310
+_HMAC_REPLAY_MAX_ENTRIES = 10_000
+_hmac_replay_seen: dict[str, int] = {}
+
+
+def _check_and_record_hmac_replay(org_id: str, ts: int, signature: str) -> None:
+    now = int(time.time())
+    if len(_hmac_replay_seen) >= _HMAC_REPLAY_MAX_ENTRIES:
+        expired = [k for k, exp in _hmac_replay_seen.items() if exp <= now]
+        for k in expired:
+            _hmac_replay_seen.pop(k, None)
+    key = hashlib.sha256(f"{org_id}:{ts}:{signature}".encode()).hexdigest()
+    exp = _hmac_replay_seen.get(key)
+    if exp is not None and exp > now:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="BormoBridge HMAC replay detected",
+        )
+    _hmac_replay_seen[key] = now + _HMAC_REPLAY_TTL_SECONDS
 
 
 def _extract_bearer(authorization: str | None) -> str:
@@ -80,13 +102,22 @@ async def _resolve_bridge_inbound_auth(
                 detail="Invalid X-BormoBridge-Timestamp",
             ) from exc
 
-        secrets_dict = BridgeService(ch, settings, org_id).get_secrets()
+        bridge_svc = BridgeService(ch, settings, org_id)
+        conn = bridge_svc.get_connection()
+        if not conn or conn.get("status") != "active":
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="BormoBridge connection is not active",
+            )
+        secrets_dict = bridge_svc.get_secrets(conn)
         hmac_secret = secrets_dict.get("hmac_secret", "")
         if not verify_bridge_signature(hmac_secret, ts, body, x_bridge_signature):
             raise HTTPException(
                 status_code=status.HTTP_401_UNAUTHORIZED,
                 detail="Invalid BormoBridge HMAC signature",
             )
+        if request.method in {"POST", "PUT", "PATCH", "DELETE"}:
+            _check_and_record_hmac_replay(org_id, ts, x_bridge_signature)
         ctx = AuthContext(
             principal_id="bormosklad-bridge-hmac",
             organization_id=org_id,
@@ -193,12 +224,16 @@ def _register_routes(target: APIRouter) -> None:
         auth: AdminAuth,
         settings: Annotated[Settings, Depends(get_app_settings)],
     ) -> BridgePairingCodeResponse:
-        base_url = str(request.base_url).rstrip("/")
-        code, expires_at = generate_pairing_code(
-            auth.organization_id,
-            base_url,
-            settings.bridge_shared_secret or settings.webhook_secret_key,
-        )
+        base_url = settings.bridge_self_url.strip().rstrip("/") or str(request.base_url).rstrip("/")
+        secret = settings.bridge_shared_secret or settings.webhook_secret_key
+        try:
+            code, expires_at = generate_pairing_code(
+                auth.organization_id,
+                base_url,
+                secret,
+            )
+        except BridgeProtocolError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
         return BridgePairingCodeResponse(pairing_code=code, expires_at=expires_at)
 
     @target.post("/connect", response_model=BridgeStatusRead)
@@ -216,12 +251,18 @@ def _register_routes(target: APIRouter) -> None:
     @target.put("/options", response_model=BridgeStatusRead)
     def update_bridge_options(
         options: BridgeSyncOptions,
-        auth: AdminAuth,
+        auth: BridgeInboundAdminAuth,
         ch: Annotated[clickhouse_connect.driver.Client, Depends(get_ch_client)],
         settings: Annotated[Settings, Depends(get_app_settings)],
+        x_bridge_origin: Annotated[str | None, Header(alias="X-BormoBridge-Origin")] = None,
     ) -> BridgeStatusRead:
+        notify_peer = (
+            x_bridge_origin != "bormosklad" and auth.principal_id != "bormosklad-bridge-hmac"
+        )
         try:
-            return BridgeService(ch, settings, auth.organization_id).update_options(options)
+            return BridgeService(ch, settings, auth.organization_id).update_options(
+                options, notify_peer=notify_peer
+            )
         except BridgeProtocolError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
 
@@ -243,8 +284,11 @@ def _register_routes(target: APIRouter) -> None:
         ch: Annotated[clickhouse_connect.driver.Client, Depends(get_ch_client)],
         settings: Annotated[Settings, Depends(get_app_settings)],
         cache: QueryCacheDependency,
+        x_bridge_origin: Annotated[str | None, Header(alias="X-BormoBridge-Origin")] = None,
     ) -> BridgeStatusRead:
-        notify_peer = auth.principal_id != "bormosklad-bridge-hmac"
+        notify_peer = (
+            x_bridge_origin != "bormosklad" and auth.principal_id != "bormosklad-bridge-hmac"
+        )
         return BridgeService(ch, settings, auth.organization_id).disconnect(
             notify_peer=notify_peer,
             cache=cache,
@@ -301,6 +345,34 @@ def _register_routes(target: APIRouter) -> None:
             )
         except BridgeProtocolError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    @target.get("/catalog-cards")
+    def get_bridge_catalog_cards(
+        auth: BridgeInboundCatalogAuth,
+        ch: Annotated[clickhouse_connect.driver.Client, Depends(get_ch_client)],
+        settings: Annotated[Settings, Depends(get_app_settings)],
+        limit: int = 5000,
+    ) -> dict[str, Any]:
+        cards = BridgeService(ch, settings, auth.organization_id).list_catalog_cards(limit=limit)
+        return {"items": cards, "count": len(cards)}
+
+    @target.get("/unmatched-skus")
+    def get_bridge_unmatched_skus(
+        auth: ViewerAuth,
+        ch: Annotated[clickhouse_connect.driver.Client, Depends(get_ch_client)],
+        settings: Annotated[Settings, Depends(get_app_settings)],
+        limit: int = 200,
+    ) -> dict[str, Any]:
+        items = BridgeService(ch, settings, auth.organization_id).list_unmatched_skus(limit=limit)
+        return {"items": items, "count": len(items)}
+
+    @target.post("/ping")
+    def ping_bridge_peer(
+        auth: ViewerAuth,
+        ch: Annotated[clickhouse_connect.driver.Client, Depends(get_ch_client)],
+        settings: Annotated[Settings, Depends(get_app_settings)],
+    ) -> dict[str, Any]:
+        return BridgeService(ch, settings, auth.organization_id).ping_peer()
 
 
 _register_routes(router)

@@ -69,6 +69,8 @@ def generate_pairing_code(
     ttl_seconds: int = 600,
 ) -> tuple[str, datetime]:
     """Generate a short-lived ``bbp_<b64>.<hmac_hex>`` pairing code."""
+    if not secret or not secret.strip():
+        raise BridgeProtocolError("pairing secret must be configured")
     expires_at = datetime.now(UTC) + timedelta(seconds=ttl_seconds)
     payload = {
         "org_id": organization_id,
@@ -79,12 +81,17 @@ def generate_pairing_code(
     encoded = _b64url_encode(
         json.dumps(payload, separators=(",", ":"), sort_keys=True).encode("utf-8")
     )
-    sig_key = secret.encode("utf-8") if secret else b"bormobridge-ephemeral"
+    sig_key = secret.encode("utf-8")
     sig = hmac.new(sig_key, encoded.encode("ascii"), hashlib.sha256).hexdigest()
     return f"{_PAIRING_PREFIX}{encoded}.{sig}", expires_at
 
 
-def decode_pairing_code(pairing_code: str, secret: str | None = None) -> dict[str, Any]:
+def decode_pairing_code(
+    pairing_code: str,
+    secret: str | None = None,
+    *,
+    verify_signature: bool = True,
+) -> dict[str, Any]:
     """Decode and validate a ``bbp_<b64>.<sig>`` pairing code."""
     token = pairing_code.strip()
     if not token.startswith(_PAIRING_PREFIX):
@@ -96,7 +103,9 @@ def decode_pairing_code(pairing_code: str, secret: str | None = None) -> dict[st
     if not encoded or not sig:
         raise BridgeProtocolError("malformed pairing code")
 
-    if secret:
+    if verify_signature:
+        if not secret or not secret.strip():
+            raise BridgeProtocolError("pairing secret is required to verify pairing code")
         expected_sig = hmac.new(
             secret.encode("utf-8"), encoded.encode("ascii"), hashlib.sha256
         ).hexdigest()
@@ -144,8 +153,12 @@ def validate_bridge_peer_url(url: str, *, allow_private: bool = True) -> str:
         ip = ipaddress.ip_address(host)
     except ValueError:
         ip = None
-    if ip is not None and ip.is_link_local:
-        raise BridgeProtocolError("link-local addresses are forbidden")
+    if ip is not None:
+        v4 = ip.ipv4_mapped if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped else ip
+        if str(v4) in _METADATA_HOSTS:
+            raise BridgeProtocolError("cloud metadata host is forbidden")
+        if v4.is_link_local or v4.is_multicast or v4.is_unspecified:
+            raise BridgeProtocolError("link-local or reserved addresses are forbidden")
 
     if not allow_private:
         try:

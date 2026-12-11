@@ -65,7 +65,11 @@ def test_pairing_code_generation_and_bormosklad_payload_decoding() -> None:
     with pytest.raises(BridgeProtocolError):
         decode_pairing_code(code, secret="wrong-secret")
 
-    # Simulate a BormoSklad-issued pairing code with tid + url
+    # Empty secret must be rejected on generation and strict verification
+    with pytest.raises(BridgeProtocolError):
+        generate_pairing_code("org-1", "https://stats.example.com/", "", 600)
+
+    # Simulate a BormoSklad-issued pairing code with tid + url (peek without signature verification)
     sklad_payload = {
         "tid": "tenant-42",
         "url": "https://sklad.internal",
@@ -73,7 +77,9 @@ def test_pairing_code_generation_and_bormosklad_payload_decoding() -> None:
     }
     b64 = base64.urlsafe_b64encode(json.dumps(sklad_payload).encode()).decode().rstrip("=")
     sklad_code = f"bbp_{b64}.deadbeef"
-    decoded_sklad = decode_pairing_code(sklad_code)
+    with pytest.raises(BridgeProtocolError):
+        decode_pairing_code(sklad_code)
+    decoded_sklad = decode_pairing_code(sklad_code, verify_signature=False)
     assert decoded_sklad["tid"] == "tenant-42"
     assert decoded_sklad["url"] == "https://sklad.internal"
 
@@ -84,6 +90,8 @@ def test_pairing_code_generation_and_bormosklad_payload_decoding() -> None:
         "",
         "file:///etc/passwd",
         "http://169.254.169.254/latest/meta-data",
+        "http://[::ffff:169.254.169.254]/latest/meta-data",
+        "http://0.0.0.0:8000",
         "http://metadata.google.internal/computeMetadata/v1",
         "https://user:pass@sklad.example.com",
         "https://sklad.example.com\nX-Injected: 1",
@@ -441,9 +449,13 @@ def test_bridge_outbound_contracts_match_bormosklad() -> None:
     assert line["gross_sales_minor"] == 15_000_000
     assert line["commission_minor"] == 2_250_000
     assert line["logistics_minor"] == 0
-    # Verify stg_sales SQL uses price_gross/payout, not nonexistent columns
+    # Verify stg_sales SQL uses price_gross/payout and enforces org isolation via dim_account
     stg_queries = [sql for sql, _ in ch.queries if "FROM stg_sales" in sql]
     assert stg_queries and "price_gross" in stg_queries[0] and "payout" in stg_queries[0]
+    assert "dim_account" in stg_queries[0] and "organization_id" in stg_queries[0]
+    # Verify FBO SQL uses per-account latest day CTE
+    fbo_queries = [sql for sql, _ in ch.queries if "FROM mrt_stock_daily" in sql]
+    assert fbo_queries and "GROUP BY s.marketplace, s.account_id" in fbo_queries[0]
 
     # 3. ERP drafts -> draft_type + lines
     service.create_erp_draft_in_sklad(
@@ -477,3 +489,275 @@ def test_bridge_outbound_contracts_match_bormosklad() -> None:
         "offer_id": "ART-1",
         "target_qty": 42,
     }
+
+
+def test_bridge_hmac_rejects_paused_connection() -> None:
+    hmac_secret = "http-hmac-secret"
+    master_key = "test-master-key"
+    encrypted = encode_bridge_secrets({"hmac_secret": hmac_secret}, master_key)
+    ch = FakeClickHouse()
+    ch.on(
+        "FROM sys_bridge_connection",
+        [
+            {
+                "organization_id": "org-a",
+                "peer_product": "bormosklad",
+                "peer_base_url": "http://sklad.local",
+                "peer_tenant_id": "t1",
+                "status": "paused",
+                "service_user_id": "svc-1",
+                "encrypted_payload": encrypted,
+                "sync_options_json": "{}",
+                "linked_skus_count": 0,
+                "fbo_mirror_warehouses_count": 0,
+                "last_synced_at": None,
+                "last_error": "",
+                "revision": 1,
+                "updated_at": None,
+            }
+        ],
+    )
+    settings = Settings(webhook_secret_key=master_key)
+    app.dependency_overrides[get_ch_client] = lambda: ch
+    app.dependency_overrides[get_app_settings] = lambda: settings
+    app.dependency_overrides[get_query_cache] = lambda: MagicMock()
+    try:
+        with TestClient(app) as client:
+            body = json.dumps(
+                {"organization_id": "org-a", "items": [{"offer_id": "SKU-1", "cost_price_rub": 10}]}
+            ).encode("utf-8")
+            ts = int(time.time())
+            sig = compute_bridge_signature(hmac_secret, ts, body)
+            res = client.post(
+                "/api/v1/bridge/cogs",
+                content=body,
+                headers={
+                    "Content-Type": "application/json",
+                    "X-Organization-Id": "org-a",
+                    "X-BormoBridge-Timestamp": str(ts),
+                    "X-BormoBridge-Signature": sig,
+                },
+            )
+            assert res.status_code == 401
+    finally:
+        app.dependency_overrides.clear()
+
+
+def test_bridge_opex_tombstones_and_month_drift() -> None:
+    ch = FakeClickHouse()
+    ch.on(
+        "SELECT external_ref, month FROM dim_additional_expense",
+        [{"external_ref": "sklad_moved", "month": date(2026, 11, 1)}],
+    )
+    service = BridgeService(ch, Settings(webhook_secret_key="k"), "org-a")
+    cache = MagicMock()
+    count = service.ingest_opex_batch(
+        [
+            BridgeOpexPushItem(
+                external_ref="sklad_deleted",
+                category="Аренда",
+                amount_rub=0.0,
+                expense_date=date(2026, 12, 1),
+                month="2026-12",
+                description="Отменено",
+                is_deleted=True,
+            ),
+            BridgeOpexPushItem(
+                external_ref="sklad_moved",
+                category="Аренда",
+                amount_rub=15000.0,
+                expense_date=date(2026, 12, 2),
+                month="2026-12",
+                description="Перенесено в декабрь",
+                is_deleted=False,
+            ),
+        ],
+        cache=cache,
+    )
+    assert count == 2
+    delete_cmds = ch.commands_matching("ALTER TABLE dim_additional_expense DELETE")
+    assert len(delete_cmds) == 2
+    assert any("sklad_deleted" in str(params) for _, params in delete_cmds)
+    assert any("sklad_moved" in str(params) for _, params in delete_cmds)
+    opex_inserts = [ins for ins in ch.inserts if ins[0] == "dim_additional_expense"]
+    assert len(opex_inserts) == 1
+    assert len(opex_inserts[0][1]) == 1
+    assert opex_inserts[0][1][0][0] == "sklad_moved"
+
+
+def test_bridge_hmac_replay_is_rejected_and_batch_fbs_uses_single_call() -> None:
+    hmac_secret = "replay-hmac-secret"
+    master_key = "test-master-key"
+    encrypted = encode_bridge_secrets(
+        {
+            "hmac_secret": hmac_secret,
+            "sklad_bridge_token": "tok-1",
+            "peer_tenant_id": "t-1",
+        },
+        master_key,
+    )
+    ch = FakeClickHouse()
+    ch.on(
+        "FROM sys_bridge_connection",
+        [
+            {
+                "organization_id": "org-replay",
+                "peer_product": "bormosklad",
+                "peer_base_url": "http://sklad.local",
+                "peer_tenant_id": "t-1",
+                "status": "active",
+                "service_user_id": "svc-1",
+                "encrypted_payload": encrypted,
+                "sync_options_json": "{}",
+                "linked_skus_count": 0,
+                "fbo_mirror_warehouses_count": 0,
+                "last_synced_at": None,
+                "last_error": "",
+                "revision": 1,
+                "updated_at": None,
+            }
+        ],
+    )
+    settings = Settings(webhook_secret_key=master_key)
+    app.dependency_overrides[get_ch_client] = lambda: ch
+    app.dependency_overrides[get_app_settings] = lambda: settings
+    app.dependency_overrides[get_query_cache] = lambda: MagicMock()
+    try:
+        with TestClient(app) as client:
+            body = json.dumps(
+                {
+                    "organization_id": "org-replay",
+                    "items": [{"offer_id": "SKU-R1", "cost_price_rub": 50.0}],
+                }
+            ).encode("utf-8")
+            ts = int(time.time())
+            sig = compute_bridge_signature(hmac_secret, ts, body)
+            hdrs = {
+                "Content-Type": "application/json",
+                "X-Organization-Id": "org-replay",
+                "X-BormoBridge-Timestamp": str(ts),
+                "X-BormoBridge-Signature": sig,
+            }
+            first = client.post("/api/v1/bridge/cogs", content=body, headers=hdrs)
+            assert first.status_code == 200
+            replay = client.post("/api/v1/bridge/cogs", content=body, headers=hdrs)
+            assert replay.status_code == 401
+    finally:
+        app.dependency_overrides.clear()
+
+    # Multi-item FBS delegation uses 1 batch call instead of N*3 calls
+    calls: list[tuple[str, Any]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls.append((request.url.path, json.loads(request.content.decode("utf-8"))))
+        return httpx.Response(200, json={"status": "queued", "channels": 1})
+
+    svc = BridgeService(ch, settings, "org-replay")
+    res = svc.delegate_fbs_stock_to_sklad(
+        [{"sku": "A1", "stock": 5}, {"sku": "A2", "stock": 10}],
+        transport=httpx.MockTransport(handler),
+    )
+    assert res == {"status": "delegated", "delegated": 6}
+    assert len(calls) == 1
+    assert calls[0][0] == "/api/v2/integrations/bridge/fbs-stock-delegate-batch"
+    assert len(calls[0][1]) == 6
+
+
+def test_bridge_pim_cards_unmatched_skus_ping_and_multiline_drafts() -> None:
+    from app.models.bridge import BridgeErpDraftLineRequest
+
+    master_key = "test-master-key"
+    encrypted = encode_bridge_secrets(
+        {"hmac_secret": "h-sec", "sklad_bridge_token": "tok-1", "peer_tenant_id": "t-1"},
+        master_key,
+    )
+    ch = FakeClickHouse()
+    ch.on(
+        "FROM sys_bridge_connection",
+        [
+            {
+                "organization_id": "org-3",
+                "peer_product": "bormosklad",
+                "peer_base_url": "http://sklad.local",
+                "peer_tenant_id": "t-1",
+                "status": "active",
+                "service_user_id": "svc-1",
+                "encrypted_payload": encrypted,
+                "sync_options_json": "{}",
+                "linked_skus_count": 0,
+                "fbo_mirror_warehouses_count": 0,
+                "last_synced_at": None,
+                "last_error": "",
+                "revision": 1,
+                "updated_at": None,
+            }
+        ],
+    )
+    ch.on(
+        "FROM dim_product AS p FINAL",
+        [
+            {
+                "marketplace": "wb",
+                "offer_id": "UNLINKED-1",
+                "external_product_id": "999",
+                "barcode": "4600000000001",
+                "title": "Товар 1",
+            }
+        ],
+    )
+    ch.on(
+        "SELECT offer_id, assortment_id FROM dim_offer_cost",
+        [
+            {"offer_id": "SKU-A", "assortment_id": "aid-a"},
+            {"offer_id": "SKU-B", "assortment_id": "aid-b"},
+        ],
+    )
+    svc = BridgeService(ch, Settings(webhook_secret_key=master_key), "org-3")
+
+    cards = svc.list_catalog_cards()
+    assert len(cards) == 1 and cards[0]["offer_id"] == "UNLINKED-1"
+
+    unmatched = svc.list_unmatched_skus()
+    assert len(unmatched) == 1 and unmatched[0]["offer_id"] == "UNLINKED-1"
+
+    ping_res = svc.ping_peer(
+        transport=httpx.MockTransport(
+            lambda _r: httpx.Response(200, json={"product": "bormosklad", "bridge_protocol": "v1"})
+        )
+    )
+    assert ping_res["ok"] is True
+    assert ping_res["peer"]["product"] == "bormosklad"
+
+    # Multi-line move draft with target_wh_id
+    captured: list[dict[str, Any]] = []
+
+    def draft_handler(request: httpx.Request) -> httpx.Response:
+        captured.append(json.loads(request.content.decode("utf-8")))
+        return httpx.Response(201, json={"status": "created", "id": "doc-1"})
+
+    svc.create_erp_draft_in_sklad(
+        BridgeErpDraftCreateRequest(
+            draft_type="move",
+            target_wh_id="wh-target-1",
+            lines=[
+                BridgeErpDraftLineRequest(offer_id="SKU-A", quantity=5, price_rub=100),
+                BridgeErpDraftLineRequest(offer_id="SKU-B", quantity=3, price_rub=200),
+            ],
+        ),
+        transport=httpx.MockTransport(draft_handler),
+    )
+    assert len(captured) == 1
+    assert captured[0]["draft_type"] == "move"
+    assert captured[0]["target_wh_id"] == "wh-target-1"
+    assert len(captured[0]["lines"]) == 2
+    assert captured[0]["lines"][0]["assortment_id"] == "aid-a"
+    assert captured[0]["lines"][1]["assortment_id"] == "aid-b"
+
+    # productiontask without plan_id must raise BridgeProtocolError
+    with pytest.raises(BridgeProtocolError, match="plan_id"):
+        svc.create_erp_draft_in_sklad(
+            BridgeErpDraftCreateRequest(
+                draft_type="productiontask", offer_id="SKU-A", quantity=2
+            ),
+            transport=httpx.MockTransport(draft_handler),
+        )

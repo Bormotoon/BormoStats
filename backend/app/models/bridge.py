@@ -12,6 +12,7 @@ from pydantic import BaseModel, Field
 class BridgeSyncOptions(BaseModel):
     sync_cogs: bool = True
     sync_fbo_stocks: bool = True
+    delegate_fbs_stocks: bool = True
     sync_realization: bool = True
     sync_opex_expenses: bool = True
     sync_supply_planning: bool = True
@@ -20,7 +21,7 @@ class BridgeSyncOptions(BaseModel):
 
 class BridgeDiscoverResponse(BaseModel):
     product: Literal["bormostats"] = "bormostats"
-    version: str = "1.5.5"
+    version: str = "1.6.0"
     bridge_protocol: Literal["v1"] = "v1"
     auto_link_ready: bool = False
 
@@ -79,6 +80,7 @@ class BridgeOpexPushItem(BaseModel):
     expense_date: date
     month: str = Field(pattern=r"^\d{4}-(0[1-9]|1[0-2])$")
     description: str = Field(default="", max_length=500)
+    is_deleted: bool = False
 
 
 class BridgeOpexPushBatch(BaseModel):
@@ -94,12 +96,25 @@ class BridgeRealizationPushRequest(BaseModel):
     period_key: str | None = None
 
 
-class BridgeErpDraftCreateRequest(BaseModel):
-    draft_type: Literal["purchaseorder", "move", "productiontask"] = "purchaseorder"
+class BridgeErpDraftLineRequest(BaseModel):
     offer_id: str = Field(min_length=1, max_length=OFFER_ID_MAX)
     assortment_id: str | None = None
     quantity: float = Field(gt=0, le=1_000_000)
     price_rub: float = Field(default=0.0, ge=0)
+    plan_id: str | None = None
+
+
+class BridgeErpDraftCreateRequest(BaseModel):
+    draft_type: Literal["purchaseorder", "move", "productiontask"] = "purchaseorder"
+    offer_id: str | None = Field(default=None, min_length=1, max_length=OFFER_ID_MAX)
+    assortment_id: str | None = None
+    quantity: float = Field(default=1.0, gt=0, le=1_000_000)
+    price_rub: float = Field(default=0.0, ge=0)
+    plan_id: str | None = None
+    warehouse_id: str | None = None
+    target_wh_id: str | None = None
+    counterparty_id: str | None = None
+    lines: list[BridgeErpDraftLineRequest] | None = None
 
 
 class BridgeSyncSummary(BaseModel):

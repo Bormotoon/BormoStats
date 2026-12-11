@@ -316,6 +316,21 @@ BormoStats/
 
 </details>
 
+## 🔄 Synchronization with BormoSklad (BormoBridge)
+
+**BormoStats** and **BormoSklad** connect into a unified ERP + Analytics loop via the **BormoBridge** protocol (1-Click Link in **Integrations**):
+
+- **Marketplaces (WB, Ozon, Yandex Market) ↔ BormoStats:** BormoStats ingests sales, orders, commissions, logistics, prices, and FBO stocks via official marketplace APIs and manages storefront prices through the Repricer.
+- **BormoSklad → BormoStats:**
+  - **FIFO/AVCO COGS, replacement cost & ERP stock** — pushed in real time on document posting (in 1,000-item chunks with retry/backoff) and reconciled every 30 minutes, triggering an automatic Repricer mart refresh (`mrt_price_current`) to protect margins.
+  - **Operating expenses (OPEX)** — posted payments and bank statements sync into P&L, including deletion tombstones and month-drift cleanup.
+- **BormoStats → BormoSklad:**
+  - **FBO mirror stocks** — synced every 30 minutes into virtual FBO warehouses (`FBO-WB`, `FBO-OZON`, `FBO-YM`), automatically zeroing out depleted SKUs.
+  - **Realization reports** — pushed daily (`04:15 UTC`) or on demand into idempotent commission reports with sales, returns, commissions, and actual period logistics.
+  - **PIM catalog & ERP replenishment drafts** — product cards/barcodes enrich ERP SKU links, and multi-line purchase orders or warehouse moves can be created directly from the Stocks page.
+  - **Unified FBS stock push** — optional single-batch FBS stock delegation to BormoSklad (`delegate_fbs_stocks`) to prevent conflicting marketplace updates.
+- **Security & diagnostics:** `HMAC-SHA256` with replay protection, strict tenant isolation, bidirectional option/disconnect sync with zero data loss, **Sync Now**, **Ping**, and unmatched SKU diagnostics (`/api/v1/bridge/unmatched-skus`).
+
 ## 📡 API
 
 Every endpoint lives under `/api/v1` and requires an `X-API-Key` header (or a session token from `POST /api/v1/auth/login`).

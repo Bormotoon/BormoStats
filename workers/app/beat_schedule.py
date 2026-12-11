@@ -222,4 +222,8 @@ beat_schedule = {
         "task": "tasks.bridge.sync_bormosklad_bridge",
         "schedule": crontab(minute="*/30"),
     },
+    "bridge_push_closed_realizations": {
+        "task": "tasks.bridge.push_closed_realizations",
+        "schedule": crontab(minute="15", hour="4"),
+    },
 }

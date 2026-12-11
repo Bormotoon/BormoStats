@@ -5,6 +5,27 @@
 All notable changes to this project are documented here. The project follows
 [Semantic Versioning](https://semver.org/); database migrations are listed per release.
 
+## [1.6.0] — 2026-12-11
+
+**BormoBridge ↔ BormoSklad security, reliability, and feature upgrade (scheduled realization push, PIM catalog export, reactive Repricer mart refresh, batch FBS delegation, and diagnostics).**
+
+### Added
+
+- **PIM catalog & bridge diagnostics:**
+  - `GET /api/v1/bridge/catalog-cards` for exporting marketplace cards/barcodes to BormoSklad (`sync_pim_catalog`).
+  - `POST /api/v1/bridge/ping` (live peer connectivity and latency check) and `GET /api/v1/bridge/unmatched-skus`.
+  - **Ping** button, `last_synced_at` / `last_error` display, and dedicated `delegate_fbs_stocks` toggle in `BormoSkladBridgeCard`.
+- **Scheduled realization push:** daily Celery task `tasks.bridge.push_closed_realizations` (`04:15 UTC`) with actual period logistics allocated from `mrt_finance_daily`.
+- **Multi-line ERP drafts:** support for `lines`, `warehouse_id`, `target_wh_id`, `counterparty_id`, and `plan_id` validation in `POST /api/v1/bridge/erp-drafts`.
+- **Reactive Repricer guard:** automatic `mrt_price_current` refresh after ingesting updated COGS from BormoSklad.
+- **`BORMO_BRIDGE_SELF_URL` setting:** dedicated internal URL for peer callbacks in Docker/LAN deployments.
+
+### Changed & Fixed
+
+- **Security:** fixed IDOR in `push_realization_to_sklad` (`INNER JOIN dim_account` scoped to `organization_id`), enforced `status == 'active'` and HMAC replay protection on mutating endpoints, removed hardcoded pairing fallback secret, and blocked IPv4-mapped IPv6 / `0.0.0.0` in SSRF validation.
+- **Data integrity:** FBO stock query now computes `max(day)` per `(marketplace, account_id)` of the organization; added OPEX tombstones (`is_deleted`) and month-drift cleanup in `dim_additional_expense`.
+- **Reliability & UX:** isolated per-org and per-stream errors in `sync_bormosklad_bridge` / `sync_now`; batched multi-item FBS delegation into a single `/fbs-stock-delegate-batch` call; added bidirectional `options` and `disconnect` sync; fixed keystroke status refetch bug in `BormoSkladBridgeCard`.
+
 ## [1.5.5] — 2026-12-09
 
 **Zero-Host-Dependency Docker appliance, automatic `migrator` init container, `backend` outbound network fix, and disk protection TTL for system tables (Migration `0062`).**
