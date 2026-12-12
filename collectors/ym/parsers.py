@@ -522,17 +522,35 @@ def _report_rows(
             )
             or ""
         )
+        offer_val = str(_first(record, "offerId", "shopSku", "offer_id", "Ваш SKU", "SKU") or "")
+        order_raw = _first(record, "orderId", "Номер заказа или отгрузки", "Номер заказа", "Заказ")
         raw_tx_id = _first(record, "transactionId", "id", "ID транзакции")
         if raw_tx_id is not None and str(raw_tx_id).strip():
             tx_id = str(raw_tx_id).strip()
         else:
-            fingerprint = json.dumps(record, sort_keys=True, default=str)
+            if kind in {"finance", "finance_bonuses"}:
+                # Exclude volatile payment/transfer status fields so status transitions
+                # (e.g. pending -> paid) replace the existing row instead of doubling it,
+                # while keeping `#occ` to preserve legitimate identical rows within a snapshot.
+                stable_identity = {
+                    "day": day.isoformat(),
+                    "order_id": _int(order_raw) or "",
+                    "offer_id": offer_val,
+                    "tx_type": tx_type,
+                    "tx_source": tx_source,
+                    "svc_name": svc_name,
+                    "bonus_ym": bonus_ym,
+                    "amount": f"{amount_val:.2f}",
+                    "qty": _int(_first(record, "count", "quantity", "Количество") or 0),
+                    "act": str(_first(record, "actNumber", "Номер акта или УПД") or "").strip(),
+                    "comment": str(_first(record, "comment", "Комментарии") or "").strip(),
+                }
+                fingerprint = json.dumps(stable_identity, sort_keys=True, ensure_ascii=True)
+            else:
+                fingerprint = json.dumps(record, sort_keys=True, default=str)
             occ = seen_fingerprints[fingerprint]
             seen_fingerprints[fingerprint] += 1
             tx_id = hashlib.sha256(f"{fingerprint}#{occ}".encode()).hexdigest()
-
-        offer_val = str(_first(record, "offerId", "shopSku", "offer_id", "Ваш SKU", "SKU") or "")
-        order_raw = _first(record, "orderId", "Номер заказа или отгрузки", "Номер заказа", "Заказ")
         row_base = _rows([record], run_id, account_id)[0]
         if offer_val and not row_base["offer_id"]:
             row_base["offer_id"] = offer_val

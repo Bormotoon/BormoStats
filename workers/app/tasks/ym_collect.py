@@ -10,6 +10,7 @@ from datetime import UTC, date, datetime, timedelta
 from typing import Any
 from zoneinfo import ZoneInfo
 
+import structlog
 from app.celery_app import celery_app
 from app.utils import marketplace_credentials as credentials
 from app.utils.celery_helpers import shared_task
@@ -38,6 +39,8 @@ from collectors.ym.parsers import (
     parse_united_netting_bonuses,
 )
 from common.marketplace_credentials import ensure_ym_account_registered
+
+LOGGER = structlog.get_logger(__name__)
 
 YM_BUSINESS_ID = os.getenv("YM_BUSINESS_ID", "")
 YM_CAMPAIGN_ID = os.getenv("YM_CAMPAIGN_ID", "")
@@ -355,6 +358,7 @@ def _collect(
                     "dim_ad_campaign",
                     "raw_ym_offer_mappings",
                     "raw_ym_tariff_quotes",
+                    "raw_ym_marketplace_services",
                 }:
                     enriched = _enrich_product_ids(
                         client, enriched, ch_client=ch, account_id=resolved_account
@@ -382,6 +386,7 @@ def _collect(
                     "dim_ad_campaign",
                     "raw_ym_offer_mappings",
                     "raw_ym_tariff_quotes",
+                    "raw_ym_marketplace_services",
                 }:
                     records = _enrich_product_ids(
                         client, records, ch_client=ch, account_id=resolved_account
@@ -1127,12 +1132,19 @@ def _collect_report(
                     records, run_id=run_id, account_id=account_id
                 )
                 if bonus_rows:
-                    with contextlib.suppress(Exception):
+                    try:
                         insert_rows(
                             get_ch_client(),
                             "raw_ym_netting_bonuses",
                             NETTING_BONUSES_COLUMNS,
                             bonus_rows,
+                        )
+                    except Exception:
+                        LOGGER.warning(
+                            "ym_netting_bonuses_insert_failed",
+                            account_id=account_id,
+                            rows=len(bonus_rows),
+                            exc_info=True,
                         )
             return [
                 {
@@ -1333,7 +1345,7 @@ def ym_netting_bonuses_month(year: int | None = None, month: int | None = None) 
 
     return _collect(
         "ym_netting_bonuses_month",
-        "ym_finance",
+        "ym_netting_bonuses",
         "raw_ym_netting_bonuses",
         NETTING_BONUSES_COLUMNS,
         fetch,
@@ -1377,7 +1389,7 @@ def ym_marketplace_services_collect(
 
     return _collect(
         "ym_marketplace_services_collect",
-        "ym_finance",
+        "ym_marketplace_services",
         "raw_ym_marketplace_services",
         MARKETPLACE_SERVICES_COLUMNS,
         fetch,
@@ -1397,8 +1409,10 @@ def ym_finance_recent() -> dict[str, Any]:
         parse_united_netting,
     )
     if res.get("status") in {"success", "partial"}:
-        with contextlib.suppress(Exception):
+        try:
             res["services_sync"] = ym_marketplace_services_collect(days=7)
+        except Exception:
+            LOGGER.warning("ym_marketplace_services_recent_sync_failed", exc_info=True)
     return res
 
 
@@ -1418,10 +1432,12 @@ def ym_finance_backfill_days(
         date_to=date_to,
     )
     if res.get("status") in {"success", "partial"}:
-        with contextlib.suppress(Exception):
+        try:
             res["services_sync"] = ym_marketplace_services_collect(
                 days=days, date_from=date_from, date_to=date_to
             )
+        except Exception:
+            LOGGER.warning("ym_marketplace_services_backfill_sync_failed", exc_info=True)
         trigger_post_backfill_rebuild(
             days,
             get_redis_client(),

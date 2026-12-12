@@ -53,7 +53,9 @@ def read_xlsx_sheets(content: bytes) -> dict[str, list[dict[str, Any]]]:
         for sh in wb.findall(".//m:sheet", ns):
             name = sh.attrib["name"]
             rid = sh.attrib[rel_id_attr]
-            root = ET.fromstring(z.read("xl/" + rmap[rid].lstrip("/")))
+            target = rmap[rid].lstrip("/")
+            sheet_path = target if target.startswith("xl/") else f"xl/{target}"
+            root = ET.fromstring(z.read(sheet_path))
             raw_rows: list[dict[str, str]] = []
             for row in root.findall(".//m:sheetData/m:row", ns):
                 vals: dict[str, str] = {}
@@ -462,8 +464,25 @@ class YmClient:
                 if not url:
                     return {}
                 validate_outbound_url(url, resolve=False)
-                resp = httpx.get(url, timeout=120)
-                resp.raise_for_status()
+                resp: httpx.Response | None = None
+                last_exc: Exception | None = None
+                for attempt in range(3):
+                    try:
+                        resp = httpx.get(url, timeout=120)
+                        if getattr(resp, "status_code", 200) >= 500 and attempt < 2:
+                            sleep_seconds(float(2**attempt))
+                            continue
+                        resp.raise_for_status()
+                        break
+                    except httpx.TransportError as exc:
+                        last_exc = exc
+                        if attempt < 2:
+                            sleep_seconds(float(2**attempt))
+                            continue
+                        raise
+                if resp is None:
+                    assert last_exc is not None
+                    raise last_exc
                 raw_bytes = resp.content
                 if zipfile.is_zipfile(io.BytesIO(raw_bytes)):
                     with zipfile.ZipFile(io.BytesIO(raw_bytes)) as z:

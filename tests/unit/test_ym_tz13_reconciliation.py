@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import csv
 import json
+import os
 import pathlib
 import xml.etree.ElementTree as ET
 import zipfile
@@ -20,9 +21,11 @@ from collectors.ym.parsers import (
     parse_united_netting_bonuses,
 )
 
-REF_DIR = pathlib.Path(
-    "/home/borm/VibeCoding/PedObraz/BormoStats_—_ТЗ_1_3_и_официальные_отчёты"  # noqa: RUF001
+_REPO_REF_DIR = (
+    pathlib.Path(__file__).resolve().parents[2] / "BormoStats_—_ТЗ_1_3_и_официальные_отчёты"  # noqa: RUF001
 )
+_ENV_REF_DIR = os.getenv("YM_TZ13_REF_DIR", "").strip()
+REF_DIR = pathlib.Path(_ENV_REF_DIR) if _ENV_REF_DIR else _REPO_REF_DIR
 
 
 class _Result:
@@ -997,3 +1000,202 @@ def test_united_netting_only_mode_uses_confirmed_netting_bonuses() -> None:
     assert row["bonus_accrued_rub"] == pytest.approx(784.0, abs=0.01)
     assert row["bonus_netted_rub"] == pytest.approx(772.94, abs=0.01)
     assert row["profit"] == pytest.approx(1735.0 - 780.75 - 86.75 - 500.0, abs=0.01)
+
+
+def test_netting_status_change_keeps_stable_tx_id_and_preserves_multiplicity() -> None:
+    """TZ 1.3 §5.3: status transitions must not double rows; identical rows keep #0/#1."""
+    base_rec_pending = {
+        "Дата транзакции": "09.12.2026 00:00",
+        "Номер заказа или отгрузки": "6.5423539457E10",
+        "Ваш SKU": "LF911",
+        "Тип транзакции": "Удержание",
+        "Источник транзакции": "Оплата услуг Маркета",
+        "Название товара (к начислению) или услуги (к удержанию)\n": "Отзывы за баллы",
+        "Сумма транзакции, ₽": "-25.0",
+        "Статус": "Будет удержан из платежей покупателей",
+    }
+    base_rec_paid = {**base_rec_pending, "Статус": "Удержан"}
+    rows_pending = parse_united_netting([base_rec_pending, dict(base_rec_pending)], "r1", "acc1")
+    rows_paid = parse_united_netting([base_rec_paid, dict(base_rec_paid)], "r2", "acc1")
+    assert len(rows_pending) == 2
+    assert len(rows_paid) == 2
+    assert rows_pending[0]["transaction_id"] != rows_pending[1]["transaction_id"]
+    assert rows_pending[0]["transaction_id"] == rows_paid[0]["transaction_id"]
+    assert rows_pending[1]["transaction_id"] == rows_paid[1]["transaction_id"]
+
+
+def test_boost_impressions_not_double_counted_when_service_name_has_pokazy() -> None:
+    """TZ 1.3 §5.2: boost impressions in raw_ym_finance (service_name) must dedup with services."""
+    ch = _MockYmCh(
+        accounts=[("ym", "acc1")],
+        catalogue=[
+            {
+                "marketplace": "ym",
+                "account_id": "acc1",
+                "product_id": "p1",
+                "offer_id": "SKU-IMP",
+                "title": "SKU IMP",
+                "image_url": None,
+            }
+        ],
+        costs={"SKU-IMP": 100.0},
+        ym_sales=[
+            {
+                "day": date(2026, 11, 18),
+                "account_id": "acc1",
+                "order_id": "555001",
+                "offer_id": "SKU-IMP",
+                "product_id": "p1",
+                "is_return": 0,
+                "qty": 1,
+                "price_gross": 1000.0,
+                "eff_buyer_price": 1000.0,
+            }
+        ],
+        ym_services=[
+            {
+                "account_id": "acc1",
+                "service_sheet": "boost_impressions",
+                "service_category": "marketing",
+                "event_date": date(2026, 11, 18),
+                "order_id": None,
+                "offer_id": "",
+                "campaign_id": "11263831",
+                "cost_after_netting": 11.50,
+                "netted_bonuses": 1021.34,
+                "promo_bonuses": 0.0,
+                "cost_before_netting": 1032.84,
+                "record_type": "Начисление",
+            }
+        ],
+        ym_finance=[
+            {
+                "account_id": "acc1",
+                "transaction_id": "tx-imp-cash",
+                "event_date": date(2026, 11, 18),
+                "order_id": None,
+                "offer_id": "",
+                "transaction_type": "Удержание",
+                "service_type": "Оплата услуг Маркета",
+                "service_name": "Буст продаж, оплата за показы",
+                "transaction_source": "Оплата услуг Маркета",
+                "payment_status": "Удержан",
+                "amount": -11.50,
+                "payout": 0.0,
+            }
+        ],
+    )
+    res = ArticleEconomicsService(ch, "default").build(
+        date(2026, 11, 18), date(2026, 11, 20), account_id="acc1", marketplace="ym"
+    )
+    unalloc = next(r for r in res["items"] if r["sku"] == "unallocated")
+    assert unalloc["marketing"] == pytest.approx(1032.84, abs=0.01)
+
+
+def test_empty_finance_day_does_not_mark_complete_services_partial() -> None:
+    """TZ 1.3 §2.3: a legitimate empty day must not force partial/estimated when orders covered."""
+    ch = _MockYmCh(
+        accounts=[("ym", "acc1")],
+        catalogue=[
+            {
+                "marketplace": "ym",
+                "account_id": "acc1",
+                "product_id": "p1",
+                "offer_id": "SKU-COV",
+                "title": "SKU COV",
+                "image_url": None,
+            }
+        ],
+        costs={"SKU-COV": 100.0},
+        ym_sales=[
+            {
+                "day": date(2026, 11, 18),
+                "account_id": "acc1",
+                "order_id": "555002",
+                "offer_id": "SKU-COV",
+                "product_id": "p1",
+                "is_return": 0,
+                "qty": 1,
+                "price_gross": 1000.0,
+                "eff_buyer_price": 1000.0,
+            }
+        ],
+        ym_services=[
+            {
+                "account_id": "acc1",
+                "service_sheet": "placement",
+                "service_category": "commission",
+                "event_date": date(2026, 11, 18),
+                "order_id": 555002,
+                "offer_id": "SKU-COV",
+                "campaign_id": "",
+                "cost_after_netting": 100.0,
+                "netted_bonuses": 0.0,
+                "promo_bonuses": 0.0,
+                "cost_before_netting": 100.0,
+                "record_type": "Начисление",
+            },
+            {
+                "account_id": "acc1",
+                "service_sheet": "payment_acceptance",
+                "service_category": "acquiring",
+                "event_date": date(2026, 11, 18),
+                "order_id": 555002,
+                "offer_id": "SKU-COV",
+                "campaign_id": "",
+                "cost_after_netting": 0.12,
+                "netted_bonuses": 0.0,
+                "promo_bonuses": 0.0,
+                "cost_before_netting": 0.12,
+                "record_type": "Начисление",
+            },
+            {
+                "account_id": "acc1",
+                "service_sheet": "payment_transfer",
+                "service_category": "acquiring",
+                "event_date": date(2026, 11, 18),
+                "order_id": 555002,
+                "offer_id": "SKU-COV",
+                "campaign_id": "",
+                "cost_after_netting": 15.0,
+                "netted_bonuses": 0.0,
+                "promo_bonuses": 0.0,
+                "cost_before_netting": 15.0,
+                "record_type": "Начисление",
+            },
+            {
+                "account_id": "acc1",
+                "service_sheet": "delivery_customer",
+                "service_category": "logistics",
+                "event_date": date(2026, 11, 18),
+                "order_id": 555002,
+                "offer_id": "SKU-COV",
+                "campaign_id": "",
+                "cost_after_netting": 50.0,
+                "netted_bonuses": 0.0,
+                "promo_bonuses": 0.0,
+                "cost_before_netting": 50.0,
+                "record_type": "Начисление",
+            },
+            {
+                "account_id": "acc1",
+                "service_sheet": "middle_mile",
+                "service_category": "logistics",
+                "event_date": date(2026, 11, 18),
+                "order_id": 555002,
+                "offer_id": "SKU-COV",
+                "campaign_id": "",
+                "cost_after_netting": 20.0,
+                "netted_bonuses": 0.0,
+                "promo_bonuses": 0.0,
+                "cost_before_netting": 20.0,
+                "record_type": "Начисление",
+            },
+        ],
+    )
+    res = ArticleEconomicsService(ch, "default").build(
+        date(2026, 11, 18), date(2026, 11, 20), account_id="acc1", marketplace="ym"
+    )
+    row = next(r for r in res["items"] if r["offer_id"] == "SKU-COV")
+    assert res["finance_status"] == "complete"
+    assert row["is_estimated"] is False

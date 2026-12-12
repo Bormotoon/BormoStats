@@ -1456,10 +1456,22 @@ class ArticleEconomicsService:
                     ):
                         for sku_k, part in _bind_order_skus(aid_val, oid_str, off_str, amt):
                             ym_sku_bonus_accrued[(aid_val, sku_k)] += part
-                    elif tx_type == "Возврат списания" and "совместных акциях" in tx_src:
+                    elif (
+                        tx_type == "Возврат списания"
+                        and "совместных акциях" in tx_src
+                        and b_status != "cancelled"
+                    ):
                         restore_amt = abs(amt)
+                        if any(t in b_svc for t in ("невыкуп", "возврат")):
+                            rest_exp = "reverse_logistics"
+                        elif any(t in b_svc for t in ("средняя миля", "достав")):
+                            rest_exp = "logistics"
+                        elif any(t in b_svc for t in ("буст", "продвиж", "маркетинг")):
+                            rest_exp = "marketing"
+                        else:
+                            rest_exp = "commission"
                         for sku_k, part in _bind_order_skus(aid_val, oid_str, off_str, restore_amt):
-                            engines[("ym", aid_val)].rows[sku_k]["commission"] -= part
+                            engines[("ym", aid_val)].rows[sku_k][rest_exp] -= part
                             engines[("ym", aid_val)].raw_total += part
                             ym_sku_bonus_netted[(aid_val, sku_k)] -= part
                             ym_sku_has_netting_coverage[(aid_val, sku_k)] = True
@@ -1607,7 +1619,7 @@ class ArticleEconomicsService:
                         if (
                             exp_field == "marketing"
                             and aid_val in ym_boost_impressions_from_services
-                            and "показ" in svc_type.lower()
+                            and "показ" in svc_full.lower()
                         ):
                             continue
                         if offer_str:
@@ -1913,7 +1925,11 @@ class ArticleEconomicsService:
                 raw_fin_rows = ym_finance_rows_by_acc.get(aid_val, 0)
 
                 # Rule 1: Never reconcile against 0 / missing finance report!
-                if raw_fin_rows == 0 and (fin_days == 0 or target_net == ZERO):
+                if (
+                    raw_fin_rows == 0
+                    and not ym_services_loaded
+                    and (fin_days == 0 or target_net == ZERO)
+                ):
                     if eng.raw_total != ZERO or ym_orders_loaded:
                         if ym_finance_status == "complete":
                             ym_finance_status = "missing"
@@ -1925,10 +1941,16 @@ class ArticleEconomicsService:
                             )
                     continue
 
-                if (
-                    len(ym_finance_days.get(aid_val, set())) < total_req_days
-                    and fin_days < total_req_days
-                    and ym_finance_status == "complete"
+                acc_has_estimated_sku = any(
+                    est for (a_k, _), est in ym_sku_estimated.items() if a_k == aid_val
+                )
+                if ym_finance_status == "complete" and (
+                    (
+                        not ym_services_loaded
+                        and len(ym_finance_days.get(aid_val, set())) < total_req_days
+                        and fin_days < total_req_days
+                    )
+                    or (ym_services_loaded and acc_has_estimated_sku)
                 ):
                     ym_finance_status = "partial"
 
