@@ -147,7 +147,7 @@ export default function Integrations() {
           <p className="text-sm font-semibold">
             Секрет подписи для «{revealedSecret.name}» — показывается один раз. Сохраните его у получателя.
           </p>
-          <div className="flex items-center gap-2">
+          <div data-tour="secret" className="flex items-center gap-2">
             <code className="text-xs break-all bg-[var(--color-surface-container)] px-2 py-1 rounded">{revealedSecret.secret}</code>
             <button
               type="button"
@@ -161,7 +161,7 @@ export default function Integrations() {
           <button type="button" onClick={() => setRevealedSecret(null)} className="text-xs underline">Я сохранил секрет</button>
         </div>
       )}
-      <div className="flex gap-2 border-b border-[var(--color-outline-variant)] pb-2">
+      <div data-tour="tabs" className="flex gap-2 border-b border-[var(--color-outline-variant)] pb-2">
         {["sync", "stock", "webhooks", "logs"].map((tKey) => (
           <button
             key={tKey}
@@ -181,26 +181,26 @@ export default function Integrations() {
       {tab === "stock" && (
         <div className="space-y-4">
           <div className="md3-card-elevated p-4 space-y-3">
-            <h3 className="text-sm font-semibold text-[var(--color-on-surface)]">
+            <h3 data-tour="stocks" className="text-sm font-semibold text-[var(--color-on-surface)]">
               Отправить остатки на маркетплейсы
             </h3>
             <p className="text-xs text-[var(--color-on-surface-variant)]">
               Формат: <code>sku, количество</code>{marketplace === "ym" ? (stockConfig?.ym_stock_mode === "partner" ? ", partner warehouse id" : "; адресат: настроенная кампания и группа складов") : ", warehouse_id"}
             </p>
-            <textarea
+            <textarea data-tour="rows"
               className="w-full px-3 py-2 rounded-lg border border-[var(--color-outline)] bg-[var(--color-surface)] text-sm min-h-[100px] font-mono"
               value={skuInput}
               onChange={(e) => setSkuInput(e.target.value)}
               placeholder={marketplace === "ym" && stockConfig?.ym_stock_mode !== "partner" ? "article-01, 50&#10;article-02, 25" : "article-01, 50, 7543&#10;article-02, 25, 7543"}
             />
             {(marketplace !== "ym" || stockConfig?.ym_stock_mode === "partner") && <div className="flex gap-2 items-center">
-              <input
+              <input data-tour="quantity"
                 className="w-32 px-2 py-1 rounded border border-[var(--color-outline)] bg-[var(--color-surface)] text-sm"
                 value={stockInput}
                 onChange={(e) => setStockInput(e.target.value)}
                 placeholder="0 (обнулить)"
               />
-              <input
+              <input data-tour="warehouse"
                 className="w-32 px-2 py-1 rounded border border-[var(--color-outline)] bg-[var(--color-surface)] text-sm"
                 value={warehouseInput}
                 onChange={(e) => setWarehouseInput(e.target.value)}
@@ -208,7 +208,7 @@ export default function Integrations() {
               />
             </div>}
             <div>
-              <button
+              <button data-tour="send"
                 onClick={handlePushStock}
                 className="flex items-center gap-1 px-4 py-1.5 rounded-full bg-[var(--color-primary)] text-white text-sm font-medium"
               >
@@ -250,7 +250,7 @@ export default function Integrations() {
             <span className="text-sm font-semibold text-[var(--color-on-surface)]">
               Webhook подписки
             </span>
-            <button
+            <button data-tour="subscription"
               onClick={() => setShowForm(!showForm)}
               className="flex items-center gap-1 px-3 py-1 rounded-full bg-[var(--color-primary)] text-white text-sm font-medium"
             >
@@ -259,7 +259,7 @@ export default function Integrations() {
           </div>
 
           {showForm && (
-            <div className="md3-card-elevated p-3 space-y-2">
+            <div data-tour="endpoint" className="md3-card-elevated p-3 space-y-2">
               <input
                 className="w-full px-2 py-1 rounded border border-[var(--color-outline)] bg-[var(--color-surface)] text-sm"
                 value={form.name}
@@ -316,7 +316,7 @@ export default function Integrations() {
                     </div>
                   )}
                 </div>
-                <div className="flex gap-1">
+                <div data-tour="manage" className="flex gap-1">
                   <button
                     onClick={() => handleTest(sub)}
                     aria-label="Отправить тестовое событие"
@@ -349,7 +349,7 @@ export default function Integrations() {
       )}
 
       {tab === "logs" && (
-        <div className="space-y-2">
+        <div data-tour="logs" className="space-y-2">
           {logs.length === 0 ? (
             <p className="text-sm text-[var(--color-on-surface-variant)] py-8 text-center">Нет логов</p>
           ) : (

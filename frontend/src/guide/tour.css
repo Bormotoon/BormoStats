@@ -1,0 +1,52 @@
+.guide-popover.page-tour {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  max-height: calc(100dvh - 24px);
+  overflow: auto;
+  overscroll-behavior: contain;
+}
+.page-tour .guide-popover-title { font-size: 17px; line-height: 1.35; font-weight: 800; }
+.page-tour .guide-popover-content-inner { font-size: 14px; line-height: 1.55; }
+.page-tour .guide-popover-content .prose { color: #394e56 !important; }
+.page-tour .guide-popover-close-btn { color: #486369; }
+.page-tour .guide-popover-footer { order: 1; }
+.page-tour .tour-progress {
+  height: 4px;
+  margin: 6px 16px 0;
+  background: #e4eff0;
+  border-radius: 4px;
+  overflow: hidden;
+}
+.page-tour .tour-progress > div {
+  height: 100%;
+  background: linear-gradient(90deg, #1d5e6b, #27958c);
+  transform-origin: left;
+  border-radius: inherit;
+  transition: transform .75s cubic-bezier(.35, 0, .25, 1);
+}
+@starting-style {
+  .page-tour .tour-progress > div { transform: scaleX(0) !important; }
+}
+.page-tour .step-next, .page-tour .step-previous {
+  min-height: 36px;
+  padding: 0 15px;
+  font-size: 14px;
+  font-weight: 700;
+}
+.page-tour .step-next { background: #1d5e6b; color: white; }
+.page-tour .step-previous { background: #edf4f5; color: #1d5e6b; border-color: transparent; }
+.page-tour .step-next:hover { background: #124c57; }
+.page-tour .step-previous:hover { background: #ddecf0; }
+.page-tour button:focus-visible { outline: 2px solid #489bb0; outline-offset: 2px; }
+.page-tour .steps-count { color: #52696f; font-size: 13px; font-weight: 650; white-space: nowrap; }
+.page-tour .step-next svg { transition: transform .3s ease; }
+@media (hover: hover) and (prefers-reduced-motion: no-preference) {
+  .page-tour .step-next:hover svg { transform: translateX(3px); }
+}
+@media (prefers-reduced-motion: reduce) {
+  .guide-overlay.page-tour-overlay, .page-tour * { animation: none !important; transition: none !important; }
+}
+@media (max-width: 380px) {
+  .page-tour .step-next, .page-tour .step-previous { padding: 0 9px; }
+  .page-tour .step-action { gap: 6px; }
+}

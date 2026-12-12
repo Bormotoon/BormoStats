@@ -69,16 +69,17 @@ export default function AdminActions() {
       )}
 
       <div className="md3-card-elevated p-4 space-y-4">
-        <div>
-          <label className="block text-xs font-semibold text-[var(--color-on-surface-variant)] mb-1.5">{t("adminActions.action")}</label>
+        <div data-tour="action">
+          <label htmlFor="admin-action" className="block text-xs font-semibold text-[var(--color-on-surface-variant)] mb-1.5">{t("adminActions.action")}</label>
           <select
+            id="admin-action"
             value={selected.id}
             onChange={(e) => {
               const action = ADMIN_ACTIONS.find((a) => a.id === e.target.value) || ADMIN_ACTIONS[0];
               setSelected(action);
               setDays(action.daysDefault || 14);
             }}
-            className="w-full px-3 py-2 rounded-lg bg-[var(--color-surface-container)] border border-[var(--color-outline-variant)] text-sm text-[var(--color-on-surface)] focus:outline-none focus:border-[var(--color-primary)]"
+            className="w-full"
           >
             {ADMIN_ACTIONS.map((a) => (
               <option key={a.id} value={a.id}>{t(`adminActions.actionLabels.${a.id}`)}</option>
@@ -89,7 +90,7 @@ export default function AdminActions() {
         <p className="text-sm text-[var(--color-on-surface-variant)]">{t(`adminActions.actionDescs.${selected.id}`)}</p>
 
         {selected.hasDays && (
-          <div>
+          <div data-tour="params">
             <label className="block text-xs font-semibold text-[var(--color-on-surface-variant)] mb-1.5">
               {t("adminActions.days")} ({selected.daysMin}&ndash;{selected.daysMax})
             </label>
@@ -104,7 +105,7 @@ export default function AdminActions() {
           </div>
         )}
 
-        <button
+        <button data-tour="run"
           onClick={runAction}
           disabled={loading}
           className="px-6 py-2.5 rounded-full bg-[var(--color-primary)] text-white font-semibold text-sm hover:opacity-90 transition-opacity disabled:opacity-50"
@@ -129,7 +130,7 @@ export default function AdminActions() {
           animate={{ opacity: 1, y: 0 }}
           className="md3-card-elevated p-4"
         >
-          <h3 className="text-sm font-semibold text-[var(--color-on-surface)] mb-2">{t("adminActions.response")}</h3>
+          <h3 data-tour="result" className="text-sm font-semibold text-[var(--color-on-surface)] mb-2">{t("adminActions.response")}</h3>
           <pre className="font-mono text-xs text-[var(--color-on-surface-variant)] whitespace-pre-wrap overflow-auto max-h-96">
             {JSON.stringify(response, null, 2)}
           </pre>

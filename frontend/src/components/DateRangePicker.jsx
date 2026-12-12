@@ -74,7 +74,11 @@ export default function DateRangePicker({ dateFrom, dateTo, onChange }) {
     </button>
     {open && createPortal(<div ref={panel} id={id} role="dialog" aria-label={text.title} tabIndex={-1} className="date-range-panel" style={position}
       onKeyDown={event => {
-        if (event.key === 'Escape') { event.preventDefault(); close(); }
+        if (event.key === 'Escape') {
+          if (CSS.supports('selector(select:open)') && event.target.closest('select:open')) return;
+          event.preventDefault();
+          close();
+        }
         if (event.key === 'Tab') {
           const elements = [...panel.current.querySelectorAll('button:not(:disabled), select, input')];
           const first = elements[0], last = elements[elements.length - 1];

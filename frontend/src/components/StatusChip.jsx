@@ -39,7 +39,7 @@ export function Badge({ children, variant = "default" }) {
 
 export function Spinner() {
   return (
-    <div className="flex items-center justify-center py-16">
+    <div data-tour="loading" className="flex items-center justify-center py-16">
       <div className="w-6 h-6 border-2 border-[var(--color-outline-variant)] border-t-[var(--color-primary)] rounded-full animate-spin" />
     </div>
   );
@@ -48,7 +48,7 @@ export function Spinner() {
 export function EmptyState({ message }) {
   const { t } = useI18n();
   return (
-    <div className="rounded-xl border border-dashed border-[var(--color-outline-variant)] text-[var(--color-on-surface-variant)] text-center py-12 px-4">
+    <div data-tour="empty" className="rounded-xl border border-dashed border-[var(--color-outline-variant)] text-[var(--color-on-surface-variant)] text-center py-12 px-4">
       <p className="text-sm">{message || t("common.noData")}</p>
     </div>
   );

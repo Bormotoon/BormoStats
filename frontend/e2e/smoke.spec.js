@@ -100,6 +100,101 @@ test("platform-only pages are hidden and show the API's denial", async ({ page }
   expect(await page.evaluate(() => sessionStorage.getItem("bormostats_api_key"))).toBe(USER_KEY);
 });
 
+test("sidebar settings scroll independently by wheel and keyboard", async ({ page }) => {
+  await page.setViewportSize({ width: 1280, height: 520 });
+  await mockApi(page);
+  await signInWithKey(page);
+  await openSettings(page);
+  const panel = page.getByRole("region", { name: /Настройки|Settings/ });
+  const signOut = panel.getByRole("button", { name: /Выйти|Sign out/ });
+  await expect(panel).toBeVisible();
+  await panel.hover();
+  await expect(signOut).not.toBeInViewport();
+  await page.mouse.wheel(0, 2000);
+  await expect(signOut).toBeInViewport({ ratio: 1 });
+  await panel.press("Home");
+  await expect.poll(() => panel.evaluate((node) => node.scrollTop)).toBe(0);
+  await panel.press("End");
+  await expect(signOut).toBeInViewport({ ratio: 1 });
+  await expect(page.getByRole("navigation").getByRole("link").first()).toBeInViewport();
+  await openSettings(page);
+  await expect(panel).toHaveCount(0);
+});
+
+test("warehouse fields follow the card width, not the browser width", async ({ page }) => {
+  await mockApi(page);
+  await page.route("**/users/me", (route) => json(route, 200, { ...principal, role: "owner" }));
+  await page.route("**/marketplace-credentials", (route) => json(route, 200, []));
+  await page.route("**/api/v1/integrations/**", (route) => json(route, 200, []));
+  await signInWithKey(page);
+  await page.goto("#/integrations");
+  await openSettings(page);
+  const fields = async (container) => {
+    const inputs = container.getByLabel("URL сервера BormoSklad").or(container.getByLabel(/Код привязки/));
+    await expect(inputs).toHaveCount(2);
+    // Measure both fields in the same frame while the page slides into view.
+    const [url, code] = await inputs.evaluateAll((nodes) => nodes.map((node) => node.getBoundingClientRect().toJSON()));
+    return { url, code };
+  };
+  const sidebar = await fields(page.locator("aside"));
+  expect(sidebar.code.y).toBeGreaterThan(sidebar.url.y + sidebar.url.height);
+  expect(sidebar.code.width).toBe(sidebar.url.width);
+  const full = await fields(page.locator("main"));
+  expect(full.code.y).toBeCloseTo(full.url.y);
+  expect(full.code.x).toBeGreaterThan(full.url.x + full.url.width);
+});
+
+test("the tour menu keeps equal insets around actions with a long page title", async ({ page }) => {
+  await page.emulateMedia({ reducedMotion: "reduce" });
+  await mockApi(page);
+  await signInWithKey(page);
+  await page.goto("#/economics");
+  await page.getByRole("button", { name: "Пройти обучение", exact: true }).click();
+  const menu = page.getByRole("group", { name: "Экономика по артикулам" });
+  for (const width of [1599, 320]) {
+    await page.setViewportSize({ width, height: 901 });
+    const box = await menu.boundingBox();
+    const button = await menu.getByRole("button", { name: "Пройти обучение по странице" }).boundingBox();
+    expect(button.x - box.x).toBeCloseTo(box.x + box.width - button.x - button.width);
+    expect(await menu.evaluate((el) => el.scrollWidth - el.clientWidth)).toBe(0);
+  }
+});
+
+test("history translates dataset labels and keeps their API identifiers", async ({ page }) => {
+  await mockApi(page);
+  await page.route("**/history/repos", (route) => json(route, 200, { items: [
+    { repo: "sales" }, { repo: "stocks", entities: 0, commits: 0 },
+  ] }));
+  await signInWithKey(page);
+  await page.goto("#/history");
+  const datasets = page.getByRole("combobox", { name: "Данные" });
+  await expect(datasets.locator("option")).toHaveText(["Продажи", "Остатки"]);
+  await datasets.click();
+  await expect(datasets.getByRole("option", { name: "Остатки" })).toBeVisible();
+  await page.keyboard.press("ArrowDown");
+  await page.keyboard.press("Escape");
+  await expect(datasets).toHaveValue("sales");
+  await datasets.click();
+  await datasets.getByRole("option", { name: "Остатки" }).click();
+  await expect(datasets).toHaveValue("stocks");
+  await expect(page.locator("main")).toContainText("0 записей, 0 версий");
+  await expect(page.locator("main")).not.toContainText("undefined");
+});
+
+test("Escape closes the month selector before the date range dialog", async ({ page }) => {
+  await mockApi(page);
+  await signInWithKey(page);
+  await page.locator(".date-range-trigger").click();
+  const calendar = page.locator(".date-range-panel");
+  const month = calendar.getByRole("combobox").first();
+  await month.click();
+  await page.keyboard.press("Escape");
+  await expect(calendar).toBeVisible();
+  await expect(month).toBeFocused();
+  await page.keyboard.press("Escape");
+  await expect(calendar).toHaveCount(0);
+});
+
 test("sign out clears the key and returns to the sign-in form", async ({ page }) => {
   await mockApi(page);
   await signInWithKey(page);
@@ -138,6 +233,32 @@ async function templateSheet(page, button) {
   const text = Buffer.concat(bytes).toString("utf8");
   return text.slice(text.indexOf("<sheetData>"), text.indexOf("</sheetData>"));
 }
+
+test("a selected offer scrolls the price table without moving the document", async ({ page }) => {
+  await page.setViewportSize({ width: 1599, height: 901 });
+  await mockApi(page);
+  const rows = Array.from({ length: 28 }, (_, i) => ({
+    ...priceRow(`sku${i}`, 450), marketplace: "ozon", mp_discount_samples: 0, mp_discount_pct: null,
+  }));
+  await page.route("**/pricing/breakdown", (route) => json(route, 200, rows));
+  await signInWithKey(page);
+  await page.goto("#/pricing?mp=ozon&offer=default%3Asku18");
+  const selected = page.locator('[data-row-key="default:sku18"]');
+  await expect(selected).toBeInViewport();
+  await selected.getByLabel("Желаемая цена sku18").focus();
+  const table = page.locator("main .table-scroll");
+  await expect.poll(() => table.evaluate((el) => el.scrollTop)).toBeGreaterThan(0);
+  for (const height of [901, 620]) {
+    await page.setViewportSize({ width: 1599, height });
+    const scrollAreas = await page.evaluate(() => {
+      const areas = [document.scrollingElement, ...document.querySelectorAll("main div")];
+      return areas.filter((el) => el.scrollHeight > el.clientHeight + 1 &&
+        (el === document.scrollingElement || getComputedStyle(el).overflowY === "auto")).length;
+    });
+    expect(scrollAreas).toBe(1);
+    expect(await page.evaluate(() => document.scrollingElement.scrollHeight)).toBe(height);
+  }
+});
 
 test("price templates hold only the headers and an upload marks the loaded articles", async ({ page }) => {
   await mockApi(page);
@@ -192,3 +313,91 @@ test("viewer role loads dashboard safely even when daily pnl returns 403", async
   await expect(page.locator("h2, h3").first()).toBeVisible();
 });
 
+
+test("page tours follow navigation, support keyboard controls and never submit forms", async ({ page }) => {
+  await mockApi(page);
+  const writes = [];
+  page.on("request", (request) => {
+    if (request.method() !== "GET" && request.url().includes("/api/")) writes.push(request.url());
+  });
+  const start = async () => {
+    await page.getByRole("button", { name: "Пройти обучение", exact: true }).click();
+    await page.getByRole("button", { name: "Пройти обучение по странице" }).click();
+  };
+  await page.goto("#/dashboard");
+  await start();
+  await expect(page.getByRole("dialog", { name: "Вход в BormoStats" })).toBeVisible();
+  await page.keyboard.press("ArrowRight");
+  await expect(page.getByRole("dialog", { name: "Электронная почта" })).toBeVisible();
+  await page.getByRole("button", { name: "Назад" }).click();
+  await expect(page.getByRole("dialog", { name: "Вход в BormoStats" })).toBeVisible();
+  await page.keyboard.press("Escape");
+  await expect(page.locator("#root")).not.toHaveAttribute("inert", "");
+  await signInWithKey(page);
+  await start();
+  await expect(page.getByRole("dialog", { name: "Как дела у магазина" })).toBeVisible();
+  await page.goto("#/sales");
+  await expect(page.getByRole("dialog")).toHaveCount(0);
+  await start();
+  await expect(page.getByRole("dialog", { name: "Разберите продажи" })).toBeVisible();
+  for (let i = 0; i < 20; i++) {
+    const next = page.getByRole("dialog").locator(".step-next");
+    const last = (await next.innerText()) === "Готово";
+    await next.click();
+    if (last) break;
+  }
+  await expect(page.getByRole("button", { name: "Пройти обучение", exact: true })).toBeFocused();
+  expect(writes).toEqual([]);
+});
+
+test("reduced motion keeps tour progress without animated transitions", async ({ page }) => {
+  await page.emulateMedia({ reducedMotion: "reduce" });
+  await mockApi(page);
+  await page.goto("#/dashboard");
+  await page.getByRole("button", { name: "Пройти обучение", exact: true }).click();
+  await page.getByRole("button", { name: "Пройти обучение по странице" }).click();
+  const progress = page.locator(".tour-progress > div");
+  const width = () => progress.evaluate((bar) => bar.getBoundingClientRect().width);
+  const first = await width();
+  expect(first).toBeGreaterThan(0);
+  await page.keyboard.press("ArrowRight");
+  await expect(page.getByRole("dialog", { name: "Электронная почта" })).toBeVisible();
+  expect(await width()).toBeCloseTo(first * 2, 1);
+  const animations = await page.locator(".page-tour, .page-tour-overlay").evaluateAll((nodes) =>
+    nodes.flatMap((node) => node.getAnimations({ subtree: true })).length,
+  );
+  expect(animations).toBe(0);
+  await page.keyboard.press("ArrowLeft");
+  await expect(page.getByRole("dialog", { name: "Вход в BormoStats" })).toBeVisible();
+  expect(await width()).toBeCloseTo(first, 1);
+});
+
+test("dismissing the menu and hiding tours across pages are separate choices", async ({ page }) => {
+  await mockApi(page);
+  await signInWithKey(page);
+  const trigger = page.getByRole("button", { name: "Пройти обучение", exact: true });
+  const prompt = page.getByRole("dialog", { name: "Закрыть обучение?" });
+  const closeMenu = async () => {
+    await trigger.click();
+    await page.getByRole("button", { name: "Закрыть", exact: true }).click();
+    await expect(prompt).toBeVisible();
+  };
+  await closeMenu();
+  await prompt.getByText("Отмена").click();
+  await expect(page.getByRole("button", { name: "Пройти обучение по странице" })).toBeVisible();
+  await page.keyboard.press("Escape");
+  await closeMenu();
+  await prompt.getByRole("button", { name: "Закрыть" }).click();
+  await expect(trigger).toBeVisible();
+  await closeMenu();
+  await prompt.getByRole("checkbox").check();
+  await prompt.getByRole("button", { name: "Скрыть кнопку" }).click();
+  await expect(trigger).toHaveCount(0);
+  await page.goto("#/sales");
+  await page.reload();
+  await expect(page.locator("main h1")).toBeVisible();
+  await expect(trigger).toHaveCount(0);
+  await openSettings(page);
+  await page.getByRole("button", { name: "Вернуть кнопку обучения" }).click();
+  await expect(trigger).toBeVisible();
+});

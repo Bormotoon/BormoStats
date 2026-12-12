@@ -146,7 +146,7 @@ export default function MarketplaceConnections({ principal }) {
 
   return (
     <section className="space-y-2 border-t border-[var(--color-outline-variant)] pt-3">
-      <h2 className="text-sm font-semibold">{t("marketplaceConnections.title")}</h2>
+      <h2 data-tour="connections" className="text-sm font-semibold">{t("marketplaceConnections.title")}</h2>
       <p className="text-xs text-[var(--color-on-surface-variant)]">{t("marketplaceConnections.hint")}</p>
       {error && <div role="alert" className="space-y-2 text-xs text-[var(--color-error)]">{error}<button type="button" className="block underline" onClick={() => setReload((v) => v + 1)}>{t("marketplaceConnections.reload")}</button></div>}
       {!error && !connections && <p role="status" className="text-xs">{t("marketplaceConnections.loading")}</p>}

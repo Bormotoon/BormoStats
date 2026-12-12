@@ -23,7 +23,7 @@ const SYNC_OPTION_LABELS = [
 ];
 
 const inputClass =
-  "w-full px-3 py-2 rounded-lg bg-[var(--color-surface-container)] border border-[var(--color-outline-variant)] text-sm text-[var(--color-on-surface)] placeholder:text-[var(--color-on-surface-variant)] focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--color-primary)]";
+  "min-w-0 w-full px-3 py-2 rounded-lg bg-[var(--color-surface-container)] border border-[var(--color-outline-variant)] text-base sm:text-sm text-[var(--color-on-surface)] placeholder:text-[var(--color-on-surface-variant)] focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--color-primary)]";
 
 export default function BormoSkladBridgeCard() {
   const [status, setStatus] = useState(null);
@@ -181,19 +181,12 @@ export default function BormoSkladBridgeCard() {
   const connected = Boolean(status?.connected);
 
   return (
-    <div className="md3-card-elevated p-4 space-y-3">
-      <div className="flex flex-wrap items-center justify-between gap-2">
-        <div className="flex items-center gap-2">
-          <PlugsConnected size={18} className="text-[var(--color-primary)]" />
-          <div>
-            <h3 className="text-sm font-semibold text-[var(--color-on-surface)]">
-              Интеграция с BormoSklad ERP (BormoBridge v1)
-            </h3>
-            <p className="text-xs text-[var(--color-on-surface-variant)]">
-              Двусторонний обмен себестоимостью FIFO, OPEX, остатками FBO/ERP и черновиками заказов
-            </p>
-          </div>
-        </div>
+    <div className="md3-card-elevated @container min-w-0 p-3 space-y-3 [overflow-wrap:anywhere]">
+      <div data-tour="sklad" className="flex flex-wrap items-center justify-between gap-2">
+        <h3 className="flex items-center gap-2 text-sm font-semibold text-[var(--color-on-surface)]">
+          <PlugsConnected size={18} aria-hidden className="shrink-0 text-[var(--color-primary)]" />
+          BormoSklad ERP
+        </h3>
         {connected ? (
           <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-xs font-medium bg-emerald-100 text-emerald-800">
             <CheckCircle size={13} weight="fill" />
@@ -205,6 +198,9 @@ export default function BormoSkladBridgeCard() {
           </span>
         )}
       </div>
+      <p className="text-xs leading-relaxed text-[var(--color-on-surface-variant)]">
+        BormoBridge v1 передаёт между системами данные о себестоимости, расходах и остатках, а также черновики заказов.
+      </p>
 
       {error && (
         <div className="rounded-lg border border-red-400/40 bg-red-500/10 px-3 py-2 text-xs text-red-700">
@@ -219,8 +215,8 @@ export default function BormoSkladBridgeCard() {
 
       {!connected ? (
         <div className="space-y-3">
-          <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
-            <label className="block space-y-1">
+          <div className="grid grid-cols-1 @lg:grid-cols-2 items-end gap-3">
+            <label className="grid min-w-0 gap-1.5">
               <span className="text-xs font-medium text-[var(--color-on-surface-variant)]">
                 URL сервера BormoSklad
               </span>
@@ -228,42 +224,42 @@ export default function BormoSkladBridgeCard() {
                 type="url"
                 value={peerUrl}
                 onChange={(e) => setPeerUrl(e.target.value)}
-                placeholder="https://sklad.example.com"
+                placeholder="https://sklad.example"
                 className={inputClass}
               />
             </label>
-            <label className="block space-y-1">
+            <label className="grid min-w-0 gap-1.5">
               <span className="text-xs font-medium text-[var(--color-on-surface-variant)]">
-                Код привязки (bbp_…, опционально)
+                Код привязки (необязательно)
               </span>
               <input
                 type="text"
                 value={pairingCode}
                 onChange={(e) => setPairingCode(e.target.value)}
-                placeholder="bbp_..."
+                placeholder="bbp_…"
                 className={`${inputClass} font-mono`}
               />
             </label>
           </div>
 
-          <div className="flex flex-wrap items-center gap-2">
+          <div className="flex flex-col @lg:flex-row gap-2">
             <button
               type="button"
               disabled={busy}
               onClick={handleConnect}
-              className="inline-flex items-center gap-1.5 px-4 py-2 rounded-full text-xs font-medium bg-[var(--color-primary)] text-white hover:opacity-90 disabled:opacity-50"
+              className="inline-flex items-center justify-center gap-2 px-3 py-2 rounded-lg text-sm font-medium bg-[var(--color-primary)] text-white hover:opacity-90 disabled:opacity-50"
             >
-              <Lightning size={14} weight="fill" />
-              Включить интеграцию с BormoSklad в 1 клик
+              <Lightning size={16} weight="fill" aria-hidden className="shrink-0" />
+              Подключить
             </button>
             <button
               type="button"
               disabled={busy}
               onClick={handleGeneratePairing}
-              className="inline-flex items-center gap-1.5 px-3 py-2 rounded-full text-xs font-medium border border-[var(--color-outline-variant)] hover:bg-[var(--color-surface-container)] disabled:opacity-50"
+              className="inline-flex items-center justify-center gap-2 px-3 py-2 rounded-lg text-sm font-medium border border-[var(--color-outline-variant)] hover:bg-[var(--color-surface-container)] disabled:opacity-50"
             >
-              <Key size={14} />
-              Сгенерировать код привязки
+              <Key size={16} aria-hidden className="shrink-0" />
+              Создать код
             </button>
           </div>
 
@@ -318,7 +314,7 @@ export default function BormoSkladBridgeCard() {
             </div>
           )}
 
-          <div className="grid grid-cols-1 md:grid-cols-2 gap-2 pt-1">
+          <div className="grid grid-cols-1 @lg:grid-cols-2 gap-2 pt-1">
             {SYNC_OPTION_LABELS.map(([key, label]) => (
               <label
                 key={key}
@@ -329,28 +325,28 @@ export default function BormoSkladBridgeCard() {
                   checked={Boolean(status.sync_options?.[key])}
                   disabled={busy}
                   onChange={() => handleToggleOption(key)}
-                  className="rounded border-[var(--color-outline)]"
+                  className="shrink-0 rounded border-[var(--color-outline)]"
                 />
                 <span>{label}</span>
               </label>
             ))}
           </div>
 
-          <div className="flex flex-wrap items-center gap-2 pt-1">
+          <div className="flex flex-col @lg:flex-row @lg:flex-wrap gap-2 pt-1">
             <button
               type="button"
               disabled={busy}
               onClick={handleSyncNow}
-              className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-full text-xs font-medium bg-[var(--color-primary)] text-white hover:opacity-90 disabled:opacity-50"
+              className="inline-flex items-center justify-center gap-1.5 px-3.5 py-2 rounded-lg text-xs font-medium bg-[var(--color-primary)] text-white hover:opacity-90 disabled:opacity-50"
             >
-              <ArrowsClockwise size={14} />
+              <ArrowsClockwise size={14} aria-hidden className="shrink-0" />
               Синхронизировать сейчас
             </button>
             <button
               type="button"
               disabled={busy}
               onClick={handlePing}
-              className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-full text-xs font-medium border border-[var(--color-outline-variant)] hover:bg-[var(--color-surface-container)] disabled:opacity-50"
+              className="inline-flex items-center justify-center gap-1.5 px-3.5 py-2 rounded-lg text-xs font-medium border border-[var(--color-outline-variant)] hover:bg-[var(--color-surface-container)] disabled:opacity-50"
             >
               Проверить связь
             </button>
@@ -358,9 +354,9 @@ export default function BormoSkladBridgeCard() {
               type="button"
               disabled={busy}
               onClick={handleDisconnect}
-              className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-full text-xs font-medium border border-red-400/50 text-red-700 hover:bg-red-500/10 disabled:opacity-50"
+              className="inline-flex items-center justify-center gap-1.5 px-3.5 py-2 rounded-lg text-xs font-medium border border-red-400/50 text-red-700 hover:bg-red-500/10 disabled:opacity-50"
             >
-              <Plug size={14} />
+              <Plug size={14} aria-hidden className="shrink-0" />
               Отключить интеграцию (без потери данных)
             </button>
           </div>

@@ -78,7 +78,7 @@ export default function Ads() {
   if (!rows.length) {
     return (
       <div className="space-y-4">
-        <div className="grid grid-cols-2 md:grid-cols-4 gap-3">
+        <div data-tour="summary" className="grid grid-cols-2 md:grid-cols-4 gap-3">
           <MetricCard label="Денежный расход на рекламу" value="Нет данных" subvalue="Отчёт за период не загружен" />
           <MetricCard label="Списано бонусов" value="Нет данных" subvalue="Бонусы учитываются отдельно от денег" />
           <MetricCard label={t("ads.revenue")} value="Нет данных" />
@@ -100,7 +100,7 @@ export default function Ads() {
   return (
     <div className="space-y-4">
       {boostNotice}
-      <div className="grid grid-cols-2 md:grid-cols-6 gap-3">
+      <div data-tour="summary" className="grid grid-cols-2 md:grid-cols-6 gap-3">
         <MetricCard label="Денежный расход" value={moneyFmt(totalCashCost)} subvalue="Реальные списания бюджета" accent="error" />
         <MetricCard label="Списано бонусов" value={numberFmt(totalBonusesSpent)} subvalue="Не уменьшают денежную прибыль" />
         <MetricCard label="Бонусы начислено/комп." value={numberFmt(totalBonusesAccrued)} />
@@ -109,7 +109,7 @@ export default function Ads() {
         <MetricCard label={t("ads.avgAcos")} value={percentFmt(ratio(rows, "cost", "revenue"))} subvalue={t("ads.acosHint")} accent="warning" />
       </div>
 
-      <div className="grid grid-cols-1 lg:grid-cols-4 gap-3">
+      <div data-tour="trends" className="grid grid-cols-1 lg:grid-cols-4 gap-3">
         <div className="lg:col-span-2">
           <AreaChartCard title={t("ads.costByDay")} data={groupSeries(rows, "day", "cost")} dataKey="value" name={t("ads.cost")} color="var(--color-error)" currency />
         </div>
@@ -119,7 +119,7 @@ export default function Ads() {
       </div>
 
       <section className="md3-card-elevated p-4">
-        <h3 className="text-sm font-semibold text-[var(--color-on-surface)] mb-3">{t("ads.adsDaily")}</h3>
+        <h3 data-tour="daily" className="text-sm font-semibold text-[var(--color-on-surface)] mb-3">{t("ads.adsDaily")}</h3>
         <DataTable rows={rows} exportName={`Реклама ${periodLabel(filters.dateFrom, filters.dateTo)}`} preferredColumns={["day", "marketplace", "campaign_id", "impressions", "clicks", "cost", "orders", "revenue", "acos", "romi"]} />
       </section>
     </div>

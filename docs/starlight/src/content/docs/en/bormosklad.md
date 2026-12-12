@@ -7,12 +7,12 @@ If you manage warehouse and financial accounting in **BormoSklad**, connect it v
 
 ## 1-Click connection
 
-The **BormoSklad ERP Integration (BormoBridge v1)** card is available to administrators and owners under **Settings** and **Integrations**.
+Administrators and owners can connect a warehouse.
 
-1. Open **Settings** or **Integrations** and find the **BormoSklad ERP Integration** card.
+1. Open **Settings** or **Integrations** and find the **BormoSklad ERP** card. In the sidebar, scroll down within the settings panel.
 2. Check the **BormoSklad server URL** field. If the `BORMOSKLAD_PEER_URL` environment variable is set on the server, the address is prefilled automatically.
-3. When pairing with a code, paste the one-time `bbp_…` code into **Pairing code** (or click **Generate pairing code** to copy a code and paste it in BormoSklad).
-4. Click **Enable BormoSklad integration in 1 click**. The card status will change to **Active**.
+3. If you have a one-time `bbp_…` code from BormoSklad, paste it into **Pairing code**. To start pairing from BormoStats, select **Create code** (Создать код), copy the code and paste it in BormoSklad.
+4. Select **Connect** (Подключить). The card status changes to **Active**.
 
 ## Configure synchronization streams
 

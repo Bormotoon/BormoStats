@@ -69,6 +69,13 @@ export default function History() {
 
   if (repos === null && !error) return <Spinner />;
   const repoNames = [...new Set((repos || []).map((r) => r.repo))];
+  const summaries = (repos || []).filter((r) => r.repo === repo).map((r) => {
+    const counts = [];
+    if (r.entities != null) counts.push(`${numberFmt(r.entities)} ${t("history.entities")}`);
+    if (r.commits != null) counts.push(`${numberFmt(r.commits)} ${t("history.versions")}`);
+    if (r.first_seen_at) counts.push(`${t("history.since")} ${String(r.first_seen_at).slice(0, 10)}`);
+    return [r.marketplace, counts.join(", ")].filter(Boolean).join(": ");
+  }).filter(Boolean);
   const rows = (result?.items || []).map(flatten);
   const inputClass = "px-3 py-2 rounded-lg bg-[var(--color-surface-container)] border border-[var(--color-outline-variant)] text-sm";
 
@@ -77,34 +84,34 @@ export default function History() {
       <section className="md3-card-elevated p-4 space-y-3">
         <p className="text-sm text-[var(--color-on-surface-variant)]">{t("history.intro")}</p>
         <div className="flex flex-wrap gap-3 items-end">
-          <label className="flex flex-col gap-1 text-xs">
+          <label data-tour="repo" className="flex flex-col gap-1 text-xs min-w-40 max-w-full">
             {t("history.dataset")}
-            <select className={inputClass} value={repo} onChange={(e) => setRepo(e.target.value)}>
+            <select className="w-full" value={repo} onChange={(e) => setRepo(e.target.value)}>
               {repoNames.map((name) => (
                 <option key={name} value={name}>{t(`history.repos.${name}`) === `history.repos.${name}` ? name : t(`history.repos.${name}`)}</option>
               ))}
             </select>
           </label>
-          <label className="flex flex-col gap-1 text-xs">
+          <label data-tour="market" className="flex flex-col gap-1 text-xs min-w-40">
             {t("history.marketplace")}
-            <select className={inputClass} value={marketplace} onChange={(e) => setMarketplace(e.target.value)}>
+            <select value={marketplace} onChange={(e) => setMarketplace(e.target.value)}>
               <option value="">{t("common.all")}</option>
               <option value="ozon">Ozon</option>
               <option value="wb">WB</option>
               <option value="ym">Яндекс Маркет</option>
             </select>
           </label>
-          <label className="flex flex-col gap-1 text-xs">
+          <label data-tour="time" className="flex flex-col gap-1 text-xs">
             {t("history.at")}
             <input type="datetime-local" className={inputClass} value={at} onChange={(e) => setAt(e.target.value)} />
           </label>
-          <button type="button" className="px-4 py-2 rounded-lg bg-[var(--color-primary)] text-[var(--color-on-primary)] text-sm font-semibold" disabled={!repo || loading} onClick={() => load(0)}>
+          <button data-tour="show" type="button" className="px-4 py-2 rounded-lg bg-[var(--color-primary)] text-[var(--color-on-primary)] text-sm font-semibold" disabled={!repo || loading} onClick={() => load(0)}>
             {t("history.show")}
           </button>
         </div>
-        {repos && repos.length > 0 && (
+        {summaries.length > 0 && (
           <p className="text-xs text-[var(--color-on-surface-variant)]">
-            {repos.filter((r) => r.repo === repo).map((r) => `${r.marketplace || "—"}: ${numberFmt(r.entities)} ${t("history.entities")}, ${numberFmt(r.commits)} ${t("history.versions")}, ${t("history.since")} ${String(r.first_seen_at).slice(0, 10)}`).join(" · ")}
+            {summaries.join(" · ")}
           </p>
         )}
       </section>
@@ -114,7 +121,7 @@ export default function History() {
       {!loading && result && !rows.length && <EmptyState message={t("history.empty")} />}
       {!loading && rows.length > 0 && (
         <section className="md3-card-elevated p-4 space-y-3">
-          <div className="flex justify-between items-center text-sm">
+          <div data-tour="pages" className="flex justify-between items-center text-sm">
             <span>{t("history.shown")} {numberFmt(offset + 1)}–{numberFmt(offset + rows.length)}</span>
             <span className="flex gap-2">
               <button type="button" className={inputClass} disabled={offset === 0} onClick={() => load(Math.max(0, offset - PAGE_SIZE))}>←</button>

@@ -132,6 +132,7 @@ export default function DataTable({
   selectedKey,
   onRowClick,
   stateKey,
+  className = "",
   maxHeight = "70vh",
   minWidth = 640,
   footer,
@@ -196,7 +197,7 @@ export default function DataTable({
   };
 
   return (
-    <div className="space-y-2">
+    <div className={`space-y-2 ${className}`}>
       {(exportName || (filterable && hasFilters)) && (
         <div className="flex flex-wrap items-center justify-end gap-2 text-xs text-[var(--color-on-surface-variant)]">
           {hasFilters && (
@@ -214,7 +215,7 @@ export default function DataTable({
             </>
           )}
           {exportName && (
-            <button
+            <button data-tour="excel"
               type="button"
               onClick={exportRows}
               disabled={!visible.length}
@@ -225,9 +226,9 @@ export default function DataTable({
           )}
         </div>
       )}
-      <div className="overflow-auto rounded-xl border border-[var(--color-outline-variant)]" style={{ maxHeight }}>
+      <div className="table-scroll rounded-xl border border-[var(--color-outline-variant)]" style={{ maxHeight }}>
         <table ref={tableRef} className="w-full text-sm" style={{ minWidth }}>
-          <thead className="sticky top-0 z-10 bg-[var(--color-surface-container)]">
+          <thead data-tour="table" className="sticky top-0 z-10 bg-[var(--color-surface-container)]">
             <tr>
               {cols.map((col) => {
                 const sorted = sort.key === col.key;
@@ -305,7 +306,7 @@ export default function DataTable({
       </div>
       {visible.length > limit && (
         <div className="flex justify-center">
-          <button
+          <button data-tour="more"
             type="button"
             onClick={() => setShown(limit + PAGE * 5)}
             className="px-4 py-1.5 rounded-full border border-[var(--color-outline-variant)] text-sm hover:bg-[var(--color-surface-container)]"

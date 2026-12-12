@@ -72,7 +72,7 @@ export default function Repricer() {
   return (
     <div className="space-y-4">
       {error && <div role="alert" className="md3-card-elevated p-3 border-l-4 border-red-500 text-sm text-red-700">{error}</div>}
-      <div className="flex gap-2 border-b border-[var(--color-outline-variant)]">
+      <div data-tour="tabs" className="flex gap-2 border-b border-[var(--color-outline-variant)]">
         <button
           onClick={() => setTab("rules")}
           className={`px-4 py-2 text-sm font-semibold border-b-2 transition-colors ${
@@ -106,7 +106,7 @@ export default function Repricer() {
           )}
           {rules.map((rule) => (
             <motion.div key={rule.rule_id} layout className="md3-card-elevated p-4">
-              <div className="flex items-start justify-between">
+              <div data-tour="rule" className="flex items-start justify-between">
                 <div>
                   <h3 className="font-semibold text-sm">
                     {marketplaceName(rule.marketplace)} — {rule.product_id}
@@ -133,7 +133,7 @@ export default function Repricer() {
                   </button>
                 </div>
               </div>
-              <div className="grid grid-cols-3 gap-4 mt-3 text-sm">
+              <div data-tour="bounds" className="grid grid-cols-3 gap-4 mt-3 text-sm">
                 <div>
                   <span className="text-xs text-[var(--color-on-surface-variant)]">Min price</span>
                   <p className="font-mono font-semibold">{moneyFmt(rule.min_price)}</p>
@@ -157,7 +157,7 @@ export default function Repricer() {
       )}
 
       {tab === "breakeven" && (
-        <section className="md3-card-elevated p-4">
+        <section data-tour="breakeven" className="md3-card-elevated p-4">
           <DataTable
             rows={breakeven}
             preferredColumns={["marketplace", "account_id", "offer_id", "product_id", "current_price", "cost_price", "breakeven_price", "commission_pct", "logistics_rub"]}

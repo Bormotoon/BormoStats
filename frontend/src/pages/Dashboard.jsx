@@ -170,7 +170,7 @@ export default function Dashboard() {
     <div className="space-y-4">
       {tasks.length > 0 && (
         <section className="md3-card-elevated p-4">
-          <h3 className="text-sm font-semibold text-[var(--color-on-surface)] mb-3 flex items-center gap-2">
+          <h3 data-tour="tasks" className="text-sm font-semibold text-[var(--color-on-surface)] mb-3 flex items-center gap-2">
             <ListChecks size={16} weight="fill" className="text-[var(--color-primary)]" />
             Задачи на сегодня ({tasks.length})
           </h3>
@@ -206,7 +206,7 @@ export default function Dashboard() {
         </section>
       )}
 
-      <div className="grid grid-cols-4 md:grid-cols-6 gap-3">
+      <div data-tour="summary" className="grid grid-cols-4 md:grid-cols-6 gap-3">
         <MetricCard
           label={t("common.health")}
           value={
@@ -255,7 +255,7 @@ export default function Dashboard() {
         />
       </div>
 
-      <div className="grid grid-cols-2 md:grid-cols-4 gap-3">
+      <div data-tour="balance" className="grid grid-cols-2 md:grid-cols-4 gap-3">
         {state.balance.map((b) => (
           <MetricCard
             key={`${b.marketplace}|${b.account_id}`}
@@ -353,7 +353,7 @@ export default function Dashboard() {
           }
           className="lg:col-span-1"
         />
-        <div className="lg:col-span-3">
+        <div data-tour="revenue" className="lg:col-span-3">
           <AreaChartCard
             title={`${t("dashboard.revenueTrend")} ${period}`}
             data={revenueChartData}
@@ -365,7 +365,7 @@ export default function Dashboard() {
       </div>
 
       <div className="grid grid-cols-1 lg:grid-cols-4 gap-3">
-        <div className="lg:col-span-3">
+        <div data-tour="adSpend" className="lg:col-span-3">
           <AreaChartCard
             title={`${t("dashboard.adSpendTrend")} ${period}`}
             data={adChartData}
@@ -393,7 +393,7 @@ export default function Dashboard() {
             currency
           />
           <section className="md3-card-elevated p-4">
-            <h3 className="text-sm font-semibold mb-3">Показатели по дням</h3>
+            <h3 data-tour="daily" className="text-sm font-semibold mb-3">Показатели по дням</h3>
             {state.pnl?.notes?.map((note) => (
               <p key={note} className="text-xs text-[var(--color-on-surface-variant)] mb-2">
                 {note}
@@ -410,7 +410,7 @@ export default function Dashboard() {
       )}
 
       <section className="md3-card-elevated p-4">
-        <h3 className="text-sm font-semibold text-[var(--color-on-surface)] mb-3">
+        <h3 data-tour="best" className="text-sm font-semibold text-[var(--color-on-surface)] mb-3">
           {t("dashboard.topProducts")} {period}
         </h3>
         {salesRows.some((row) => row.marketplace === "ym") && (

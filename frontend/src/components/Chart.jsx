@@ -32,7 +32,7 @@ export function AreaChartCard({ title, data, dataKey = "value", name = "Value", 
   const gradientId = (i) => `gradient-${title.replace(/[^\p{L}\p{N}]+/gu, "-")}-${i}`;
 
   return (
-    <section className="md3-card-elevated p-4">
+    <section data-tour="chart" className="md3-card-elevated p-4">
       <h3 className="text-sm font-semibold text-[var(--color-on-surface)] mb-3">{title}</h3>
       <ResponsiveContainer width="100%" height={height}>
         <AreaChart data={data} margin={{ top: 4, right: 4, bottom: 4, left: -8 }}>
@@ -66,7 +66,7 @@ export function BarChartCard({ title, data, dataKey = "value", name = "Value", c
   if (!data?.length) return <ChartEmpty title={title} />;
 
   return (
-    <section className="md3-card-elevated p-4">
+    <section data-tour="bar" className="md3-card-elevated p-4">
       <h3 className="text-sm font-semibold text-[var(--color-on-surface)] mb-1">{title}</h3>
       {subtitle && <p className="text-xs text-[var(--color-on-surface-variant)] mb-3">{subtitle}</p>}
       <ResponsiveContainer width="100%" height={categorical ? height + 50 : height}>

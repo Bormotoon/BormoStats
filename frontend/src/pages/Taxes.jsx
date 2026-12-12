@@ -90,7 +90,7 @@ export default function Taxes() {
 
     return (
       <div className="space-y-4">
-        <div className="grid grid-cols-2 md:grid-cols-4 gap-3">
+        <div data-tour="summary" className="grid grid-cols-2 md:grid-cols-4 gap-3">
           <div className="md3-card-elevated p-4">
             <div className="text-xs text-[var(--color-on-surface-variant)] uppercase tracking-wider">
               Налогооблагаемая база
@@ -129,7 +129,7 @@ export default function Taxes() {
           </div>
 
           <div className="md3-card-elevated p-4">
-            <div className="text-xs text-[var(--color-on-surface-variant)] uppercase tracking-wider">
+            <div data-tour="status" className="text-xs text-[var(--color-on-surface-variant)] uppercase tracking-wider">
               Статус расчёта
             </div>
             <div
@@ -146,7 +146,7 @@ export default function Taxes() {
         </div>
 
         <section className="md3-card-elevated p-4">
-          <h3 className="text-sm font-semibold text-[var(--color-on-surface)] mb-3">
+          <h3 data-tour="tax" className="text-sm font-semibold text-[var(--color-on-surface)] mb-3">
             Налоги по маркетплейсам и периодам (P&L Overlay)
           </h3>
           <DataTable
@@ -171,7 +171,7 @@ export default function Taxes() {
 
   return (
     <div className="space-y-4">
-      <div className="grid grid-cols-2 md:grid-cols-5 gap-3">
+      <div data-tour="summary" className="grid grid-cols-2 md:grid-cols-5 gap-3">
         <div className="md3-card-elevated p-4">
           <div className="text-xs text-[var(--color-on-surface-variant)]">Налогооблагаемая база</div>
           <div className="text-lg font-semibold">{moneyFmt(income)}</div>
@@ -196,7 +196,7 @@ export default function Taxes() {
         </div>
       </div>
       <section className="md3-card-elevated p-4">
-        <h3 className="text-sm font-semibold text-[var(--color-on-surface)] mb-3">Сводная таблица</h3>
+        <h3 data-tour="tax" className="text-sm font-semibold text-[var(--color-on-surface)] mb-3">Сводная таблица</h3>
         <DataTable
           rows={summary}
           preferredColumns={["period", "income", "net_accrued", "usn", "over300k", "fixed", "total"]}

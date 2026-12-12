@@ -55,7 +55,7 @@ export default function FiltersBar({ pageId }) {
   const activePreset = dateTo === today ? PRESETS.find((p) => dateFrom === isoDay(1 - p.days))?.days : undefined;
 
   return (
-    <div className="mb-4 flex flex-wrap items-end gap-3 p-3 rounded-xl border border-[var(--color-outline-variant)] bg-[var(--color-surface-container-low)]">
+    <div data-tour="period" className="mb-4 flex flex-wrap items-end gap-3 p-3 rounded-xl border border-[var(--color-outline-variant)] bg-[var(--color-surface-container-low)]">
       <div className="flex items-center gap-2 text-sm font-semibold text-[var(--color-on-surface)] self-center">
         <CalendarBlank size={16} aria-hidden="true" />
         {t("filters.period")}
@@ -96,7 +96,7 @@ export default function FiltersBar({ pageId }) {
 
 function TaskRunsLimit({ searchParams, setSearchParams, t }) {
   return (
-    <div className="mb-4">
+    <div data-tour="limit" className="mb-4">
       <label className="inline-flex flex-col gap-1">
         <span className="text-xs font-semibold text-[var(--color-on-surface-variant)]">{t("filters.taskRunsLimit")}</span>
         <input

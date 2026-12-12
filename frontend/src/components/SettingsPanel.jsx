@@ -42,8 +42,8 @@ export function usePrincipal() {
   return { principal, settings };
 }
 
-export default function SettingsPanel() {
-  const { t } = useI18n();
+export default function SettingsPanel({ onRestoreHelp }) {
+  const { t, lang } = useI18n();
   const { principal, settings } = usePrincipal();
   const [apiBaseInput, setApiBaseInput] = useState(settings.apiBase);
   const [keyInput, setKeyInput] = useState(settings.apiKey);
@@ -64,7 +64,12 @@ export default function SettingsPanel() {
 
   return (
     <div className="px-4 py-3 space-y-3">
-      <div className="rounded-lg bg-[var(--color-surface-container)] px-3 py-2 text-xs text-[var(--color-on-surface-variant)]" aria-live="polite">
+      {onRestoreHelp && (
+        <button type="button" onClick={onRestoreHelp} className="text-sm font-bold text-[var(--color-primary)] underline">
+          {lang === "ru" ? "Вернуть кнопку обучения" : "Show tour button"}
+        </button>
+      )}
+      <div data-tour="profile" className="rounded-lg bg-[var(--color-surface-container)] px-3 py-2 text-xs text-[var(--color-on-surface-variant)]" aria-live="polite">
         {principal ? (
           <div className="flex items-start gap-2">
             <UserCircle size={18} aria-hidden="true" className="shrink-0 mt-0.5" />
@@ -83,7 +88,7 @@ export default function SettingsPanel() {
         )}
       </div>
 
-      <label className="block">
+      <label data-tour="apiKey" className="block">
         <span className="text-xs font-semibold text-[var(--color-on-surface-variant)] block mb-1.5">{t("common.adminApiKey")}</span>
         <input
           type="password"
@@ -96,7 +101,7 @@ export default function SettingsPanel() {
           className={inputClass}
         />
       </label>
-      <label className="flex items-center gap-2 text-sm text-[var(--color-on-surface)]">
+      <label data-tour="remember" className="flex items-center gap-2 text-sm text-[var(--color-on-surface)]">
         <input
           type="checkbox"
           checked={settings.rememberKey}
@@ -106,7 +111,7 @@ export default function SettingsPanel() {
       </label>
 
       {principal?.auth_method === "admin_key" && (
-        <label className="block">
+        <label data-tour="organization" className="block">
           <span className="text-xs font-semibold text-[var(--color-on-surface-variant)] block mb-1.5">{t("common.organization")}</span>
           <input
             type="text"
@@ -119,7 +124,7 @@ export default function SettingsPanel() {
         </label>
       )}
 
-      <label className="block">
+      <label data-tour="apiBase" className="block">
         <span className="text-xs font-semibold text-[var(--color-on-surface-variant)] block mb-1.5">{t("common.apiBaseUrl")}</span>
         <input
           type="url"
@@ -149,7 +154,7 @@ export default function SettingsPanel() {
       {principal?.role === "owner" && <MarketplaceConnections key={principal.organization_id} principal={principal} />}
       {principal && ["admin", "owner"].includes(principal.role) && <BormoSkladBridgeCard />}
 
-      <button
+      <button data-tour="logout"
         type="button"
         onClick={() => {
           // end the session on the server too; sign out locally whatever it answers

@@ -164,12 +164,12 @@ export default function Economics() {
   if(error)return <p role="alert" className="p-4 text-red-700">{error.includes('403') ? 'Для просмотра юнит-экономики по артикулам и себестоимости требуется роль менеджера или администратора.' : `Не удалось загрузить экономику: ${error}`}</p>;
   return <div className="space-y-3 min-w-0">
     <div className="flex flex-wrap gap-2 items-center">
-      <button className={button} onClick={()=>setKeys(COMPACT_ECONOMICS_KEYS)}>Кратко · {COMPACT_ECONOMICS_KEYS.length} столбцов</button>
-      <button className={button} onClick={()=>setKeys(ALL_ECONOMICS_COLUMNS.map(c=>c.key))}>Полностью · {ALL_ECONOMICS_COLUMNS.length} столбцов</button>
-      <button className={button} onClick={()=>setPicker(!picker)} aria-expanded={picker}>Столбцы · {visibleCols.length}/{ALL_ECONOMICS_COLUMNS.length}</button>
-      <button className={button} onClick={()=>setFiltersOpen(!filtersOpen)} aria-pressed={filtersOpen}>Фильтры</button>
-      <button className={button} onClick={exportView} disabled={!data?.items?.length}>Скачать текущий вид в Excel</button>
-      <input aria-label="Поиск по артикулу" className="rounded-lg border px-3 py-2 text-sm" placeholder="Артикул или название" value={search} onChange={e=>setSearch(e.target.value)}/>
+      <button data-tour="compact" className={button} onClick={()=>setKeys(COMPACT_ECONOMICS_KEYS)}>Кратко · {COMPACT_ECONOMICS_KEYS.length} столбцов</button>
+      <button data-tour="full" className={button} onClick={()=>setKeys(ALL_ECONOMICS_COLUMNS.map(c=>c.key))}>Полностью · {ALL_ECONOMICS_COLUMNS.length} столбцов</button>
+      <button data-tour="columns" className={button} onClick={()=>setPicker(!picker)} aria-expanded={picker}>Столбцы · {visibleCols.length}/{ALL_ECONOMICS_COLUMNS.length}</button>
+      <button data-tour="filters" className={button} onClick={()=>setFiltersOpen(!filtersOpen)} aria-pressed={filtersOpen}>Фильтры</button>
+      <button data-tour="download" className={button} onClick={exportView} disabled={!data?.items?.length}>Скачать текущий вид в Excel</button>
+      <input data-tour="search" aria-label="Поиск по артикулу" className="rounded-lg border px-3 py-2 text-sm" placeholder="Артикул или название" value={search} onChange={e=>setSearch(e.target.value)}/>
     </div>
     {picker&&<div className="md3-card-elevated p-4 max-h-[45vh] overflow-auto grid grid-cols-1 md:grid-cols-3 xl:grid-cols-4 gap-4" aria-label="Выбор столбцов">
       {ECONOMICS_GROUPS.map(g=><fieldset key={g.id}><legend className="font-semibold text-sm mb-2">{g.label||g.columns[0].label}</legend>
@@ -193,9 +193,9 @@ export default function Economics() {
     {data.external_period_incomplete&&<p className="rounded-lg bg-amber-50 border border-amber-200 p-3 text-sm">Есть внешние расходы за целый месяц. Их сумма за выбранные дни не определена; прибыль без этих данных не рассчитывается.</p>}
     {hasOzon&&!data.cis_coverage_complete&&data.cis_missing_days?.length>0&&<p className="rounded-lg bg-amber-50 border border-amber-200 p-3 text-sm">Не загружены отчёты СНГ за {data.cis_missing_days.length} дн. выбранного периода. Итоги учитывают только имеющиеся данные. Сейчас обновлена последняя неделя; выберите её для полного расчёта.</p>}
     {Object.values(filters).some(Boolean)&&<button className={button} onClick={()=>setFilters({})}>Сбросить фильтры</button>}
-    <div className="overflow-auto rounded-xl border border-[var(--color-outline-variant)] max-w-full" style={{maxHeight:'68vh'}}>
+    <div className="table-scroll rounded-xl border border-[var(--color-outline-variant)] max-w-full" style={{maxHeight:'68vh'}}>
       <table className="text-xs border-separate border-spacing-0" style={{width:'max-content',minWidth:'100%'}}>
-        <thead className="sticky top-0 z-20">
+        <thead data-tour="groups" className="sticky top-0 z-20">
           <tr>{groups.map(g=><th key={g.id} colSpan={g.visible.length} className="bg-[#dae8f4] border-b border-r border-slate-300 px-2 py-2 text-center font-semibold" style={g.columns.length===1?sticky(g.columns[0]):{}}>
             {g.columns.length>1?<button className="flex items-center justify-center gap-2 mx-auto" aria-label={`${g.columns.slice(1).some(c=>keys.includes(c.key))?'Свернуть':'Раскрыть'} ${g.label}`} onClick={()=>toggleGroup(g)}>
               <span className="inline-flex items-center justify-center h-4 w-4 rounded border border-slate-500">{g.columns.slice(1).some(c=>keys.includes(c.key))?'−':'+'}</span>{g.label}</button>:g.label}

@@ -34,7 +34,7 @@ export function CommitRange({ value, onCommit, ...props }) {
 export function DryRunToggle({ rule, onChange, disabled }) {
   if (!rule) return null;
   return (
-    <label className="flex items-center gap-2 text-xs">
+    <label data-tour="dry" className="flex items-center gap-2 text-xs">
       <input
         type="checkbox"
         checked={rule.dry_run !== false}
@@ -58,7 +58,7 @@ export function ActionLog({ source }) {
   if (actions.length === 0) return null;
   return (
     <section className="md3-card-elevated p-4" aria-label="Журнал изменений">
-      <h3 className="text-sm font-semibold mb-2">Журнал изменений</h3>
+      <h3 data-tour="log" className="text-sm font-semibold mb-2">Журнал изменений</h3>
       <div className="overflow-x-auto">
         <table className="w-full text-xs">
           <thead>

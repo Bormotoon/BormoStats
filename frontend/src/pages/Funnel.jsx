@@ -28,7 +28,7 @@ export default function Funnel() {
   return (
     <div className="space-y-4">
       <div className="flex flex-wrap items-center justify-between gap-3">
-        <div role="group" aria-label="Площадка воронки" className="flex flex-wrap gap-2">
+        <div data-tour="market" role="group" aria-label="Площадка воронки" className="flex flex-wrap gap-2">
           {[
             ["wb", "Wildberries"],
             ["ozon", "Ozon"],
@@ -50,7 +50,7 @@ export default function Funnel() {
           ))}
         </div>
 
-        <div className="flex items-center gap-1 border border-[var(--color-outline-variant)] rounded-lg p-0.5 text-xs">
+        <div data-tour="tabs" className="flex items-center gap-1 border border-[var(--color-outline-variant)] rounded-lg p-0.5 text-xs">
           <button
             type="button"
             className={`px-3 py-1.5 rounded-md font-medium transition-colors ${
@@ -128,7 +128,7 @@ function WbFunnel({ query: propQuery }) {
 
   return (
     <div className="space-y-4">
-      <div className="grid grid-cols-2 md:grid-cols-6 gap-3">
+      <div data-tour="summary" className="grid grid-cols-2 md:grid-cols-6 gap-3">
         <MetricCard label={t("funnel.views")} value={numberFmt(sum(rows, "views"))} subvalue={period} />
         <MetricCard label={t("funnel.addsToCart")} value={numberFmt(sum(rows, "adds_to_cart"))} subvalue={period} />
         <MetricCard label={t("funnel.orders")} value={numberFmt(sum(rows, "orders"))} subvalue={period} accent="success" />
@@ -146,7 +146,7 @@ function WbFunnel({ query: propQuery }) {
       />
 
       <section className="md3-card-elevated p-4">
-        <h3 className="text-sm font-semibold text-[var(--color-on-surface)] mb-3">
+        <h3 data-tour="daily" className="text-sm font-semibold text-[var(--color-on-surface)] mb-3">
           {t("funnel.funnelDaily")} {period}
         </h3>
         <DataTable

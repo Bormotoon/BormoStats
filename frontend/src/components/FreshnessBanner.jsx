@@ -57,7 +57,7 @@ export default function FreshnessBanner({ lang }) {
   const when = updatedAt ? new Date(updatedAt).toLocaleString(ru ? "ru-RU" : "en-GB") : ru ? "нет данных" : "no data";
 
   return (
-    <div
+    <div data-tour="freshness"
       role="status"
       className={`flex flex-wrap items-center gap-x-4 gap-y-1 px-4 lg:px-6 py-1.5 text-xs border-b border-[var(--color-outline-variant)] ${
         stale || errors ? "bg-[var(--color-warning-container)] text-[var(--color-on-surface)]" : "text-[var(--color-on-surface-variant)]"

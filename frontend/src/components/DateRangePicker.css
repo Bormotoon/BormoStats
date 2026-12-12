@@ -12,9 +12,10 @@
 .date-range-hint button { position: absolute; top: 3px; right: 3px; width: 32px; height: 32px; display: grid; place-items: center; border-radius: 6px; }
 .date-range-months { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); }
 .date-range-month { min-width: 0; padding: 8px 8px 12px; }
-.date-range-month-heading { display: flex; align-items: center; justify-content: center; gap: 3px; min-height: 40px; background: transparent; }
-.date-range-month-heading select { min-width: 0; max-width: 115px; min-height: 32px; padding: 0 4px; border-radius: 6px; color: inherit; background: transparent; font-weight: 600; text-transform: capitalize; }
-.date-range-month-heading option { background: var(--color-surface); }
+.date-range-month-heading { display: flex; align-items: center; justify-content: center; gap: 6px; min-height: 40px; background: transparent; }
+.date-range-month-heading select { min-width: 0; max-width: 100%; font-weight: 600; text-transform: capitalize; }
+.date-range-month-heading select:first-of-type { width: 7.5rem; }
+.date-range-month-heading select:last-of-type { width: 4.75rem; }
 .date-range-arrow { display: grid; place-items: center; min-width: 28px; height: 32px; border-radius: 6px; }
 .date-range-weekdays, .date-range-days { display: grid; grid-template-columns: repeat(7, minmax(0, 1fr)); gap: 2px; }
 .date-range-weekdays { padding: 10px 0 8px; text-align: center; color: var(--color-on-surface-variant); font-weight: 600; }

@@ -53,7 +53,7 @@ export default function AccountSwitcher() {
   const selectedLabel = currentMarketplace ? marketplaceName(currentMarketplace) : ALL_LABEL;
 
   return (
-    <div className="relative" ref={ref}>
+    <div data-tour="account" className="relative" ref={ref}>
       <button
         onClick={() => setOpen(!open)}
         className="flex items-center gap-2 px-3 py-1.5 rounded-lg border border-[var(--color-outline-variant)] bg-[var(--color-surface-container-low)] hover:bg-[var(--color-surface-container)] text-sm text-[var(--color-on-surface)] transition-colors whitespace-nowrap"

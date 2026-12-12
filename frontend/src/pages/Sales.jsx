@@ -45,7 +45,7 @@ export default function Sales() {
   return (
     <div className="space-y-4">
       {rows.some((row) => row.marketplace === "ym") && <p className="text-sm text-[var(--color-on-surface-variant)]">{t("sales.ymPayoutNotice")}</p>}
-      <div className="grid grid-cols-2 md:grid-cols-4 gap-3">
+      <div data-tour="summary" className="grid grid-cols-2 md:grid-cols-4 gap-3">
         <MetricCard label={t("sales.revenue")} value={moneyFmt(sum(rows, "revenue"))} subvalue={`${t("sales.revenueHint")}, ${period}`} accent="success" />
         <MetricCard label={t("sales.qty")} value={`${numberFmt(sum(rows, "qty"))} шт`} subvalue={`${t("sales.qtyHint")} ${period}`} />
         <MetricCard label={t("sales.returns")} value={`${numberFmt(sum(rows, "returns_qty"))} шт`} subvalue={`${t("sales.returnsHint")} ${period}`} accent="warning" />
@@ -63,7 +63,7 @@ export default function Sales() {
       />
 
       <section className="md3-card-elevated p-4">
-        <h3 className="text-sm font-semibold text-[var(--color-on-surface)] mb-3">{t("sales.salesDaily")} {period}</h3>
+        <h3 data-tour="daily" className="text-sm font-semibold text-[var(--color-on-surface)] mb-3">{t("sales.salesDaily")} {period}</h3>
         <DataTable rows={rows} preferredColumns={SALES_COLUMNS} exportName={`Продажи ${periodLabel(dateFrom, dateTo)}`} />
       </section>
     </div>

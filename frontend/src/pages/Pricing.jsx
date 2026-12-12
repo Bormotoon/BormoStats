@@ -212,10 +212,10 @@ function TargetCell({ row, onSave, onFallback, fromFile }) {
           </span>
           {noDiscount && ruleCanAct(row) && fallback.note && <span className="block">{fallback.note}</span>}
           {(noDiscount || fallback.id) && row.mode === "buyer_price" && (
-            <label className="block pt-0.5">
+            <label data-tour="fallback" className="relative block pt-0.5">
               <span className="sr-only">Пока нет продаж для замера скидки {row.offer_id}</span>
               <select
-                className="max-w-full rounded border border-[var(--color-outline)] bg-[var(--color-surface)] px-1 py-0.5 text-[11px]"
+                className="select-inline"
                 value={fallback.id}
                 title="Что делать, пока скидку маркетплейса не на чем измерить"
                 onChange={(e) => onFallback(row, e.target.value)}
@@ -303,7 +303,7 @@ function FileImportButton({ onText, busy, children }) {
 function LoadedToggle({ count, on, onChange }) {
   if (!count) return null;
   return (
-    <label className="inline-flex items-center gap-2 text-sm cursor-pointer">
+    <label data-tour="loaded" className="inline-flex items-center gap-2 text-sm cursor-pointer">
       <input type="checkbox" checked={on} onChange={(e) => onChange(e.target.checked)} className="accent-[var(--color-primary)]" />
       Показать только загруженные ({count})
     </label>
@@ -384,13 +384,13 @@ function TargetsPanel({ marketplace, rows, onImported, actionsEnabled, onlyLoade
     <div className="md3-card-elevated p-4 space-y-3">
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div>
-          <h3 className="text-sm font-semibold">Желаемые цены {label}</h3>
+          <h3 data-tour="targets" className="text-sm font-semibold">Желаемые цены {label}</h3>
           <p className="text-xs text-[var(--color-on-surface-variant)]">
             Задано: {withTarget.length} · на площадке: {live} · в симуляции: {withTarget.length - live}
             {idle > 0 && ` · не действуют без продаж: ${idle}`}
           </p>
         </div>
-        <div className="flex flex-wrap items-center gap-2">
+        <div data-tour="template" className="flex flex-wrap items-center gap-2">
           <button type="button" className={buttonClass} onClick={downloadTemplate}>
             <FileXls size={16} aria-hidden="true" /> Шаблон Excel
           </button>
@@ -404,7 +404,7 @@ function TargetsPanel({ marketplace, rows, onImported, actionsEnabled, onlyLoade
       </p>
       <ImportResult result={result} what="Загружено цен" onlyLoaded={onlyLoaded} setOnlyLoaded={setOnlyLoaded} />
 
-      <div className="flex flex-wrap items-center gap-2 pt-1 border-t border-[var(--color-outline-variant)]">
+      <div data-tour="live" className="flex flex-wrap items-center gap-2 pt-1 border-t border-[var(--color-outline-variant)]">
         <button
           type="button"
           disabled={busy || !withTarget.length}
@@ -470,7 +470,7 @@ function WbDocumentsCheck() {
         ))}
       </ul>
       {check.cards.length > shown.length && (
-        <button type="button" onClick={() => setOpen(true)} className="text-xs font-medium text-[var(--color-primary)] hover:underline">
+        <button data-tour="documents" type="button" onClick={() => setOpen(true)} className="text-xs font-medium text-[var(--color-primary)] hover:underline">
           Показать все ({check.cards.length})
         </button>
       )}
@@ -483,7 +483,7 @@ function MarketplaceChoice({ rows, onChoose }) {
   return (
     <div className="space-y-3">
       <p className="text-sm text-[var(--color-on-surface-variant)]">Выберите площадку, на которой будете смотреть и менять цены.</p>
-      <div className="grid gap-4 sm:grid-cols-3">
+      <div data-tour="market" className="grid gap-4 sm:grid-cols-3">
         {MARKETPLACES.map((m) => {
           const cards = rows.filter((r) => r.marketplace === m.id);
           const targets = cards.filter((r) => r.rule_id && r.mode === "buyer_price" && r.target_price).length;
@@ -606,7 +606,7 @@ function Breakdown({ rows, setRows, onError, onReload, actionsEnabled, params, s
 
   return (
     // the stripe of the marketplace's colour stays in sight while the long list scrolls
-    <div className="space-y-3 border-l-4 pl-3" style={{ borderColor: mp.color }}>
+    <div className="pricing-stack space-y-3 border-l-4 pl-3" style={{ borderColor: mp.color }}>
       <div className="flex flex-wrap items-stretch gap-2">
         <div
           className="flex items-center gap-3 rounded-xl pl-4 pr-2 py-2 text-white shadow-sm"
@@ -614,7 +614,7 @@ function Breakdown({ rows, setRows, onError, onReload, actionsEnabled, params, s
         >
           <span className="text-xs font-medium uppercase tracking-wide opacity-90">Цены на</span>
           <span className="text-xl font-bold leading-none">{mp.name}</span>
-          <button
+          <button data-tour="change"
             type="button"
             onClick={() => setParam({ mp: null, offer: null, q: null })}
             className="ml-2 flex items-center gap-1 rounded-full bg-white/20 px-3 py-1 text-xs font-medium hover:bg-white/30 focus:outline-none focus-visible:ring-2 focus-visible:ring-white"
@@ -622,7 +622,7 @@ function Breakdown({ rows, setRows, onError, onReload, actionsEnabled, params, s
             <ArrowsLeftRight size={14} aria-hidden="true" /> Сменить площадку
           </button>
         </div>
-        <input
+        <input data-tour="search"
           type="search"
           placeholder="Артикул или название"
           value={query}
@@ -659,6 +659,8 @@ function Breakdown({ rows, setRows, onError, onReload, actionsEnabled, params, s
         </div>
       ) : (
         <DataTable
+          className="pricing-stack"
+          maxHeight="none"
           rows={visible}
           key={marketplace}
           stateKey={`pricing-breakdown-${marketplace}`}
@@ -773,13 +775,15 @@ function priceCell(buyer, seller) {
 
 function Compare({ rows }) {
   return (
-    <div className="space-y-3">
-      <p className="text-xs text-[var(--color-on-surface-variant)]">
+    <div className="pricing-stack space-y-3">
+      <p data-tour="compare" className="text-xs text-[var(--color-on-surface-variant)]">
         Цена для покупателя — после скидки маркетплейса, измеренной на продажах товара; на Ozon без продаж — прочерк, там на
         витрине обычно цена со скидкой продавца. Товары сопоставлены по артикулу продавца. В фильтрах цен можно писать
         «&gt; 500», «&lt; 300» или «200-400».
       </p>
       <DataTable
+        className="pricing-stack"
+        maxHeight="none"
         rows={rows}
         exportName="Сравнение цен"
         columns={[
@@ -839,9 +843,9 @@ function Costs({ onImported }) {
   };
 
   return (
-    <div className="space-y-4">
+    <div className="pricing-stack space-y-4">
       <div className="md3-card-elevated p-4 space-y-3">
-        <div className="flex flex-wrap items-center justify-between gap-2">
+        <div data-tour="costUpload" className="flex flex-wrap items-center justify-between gap-2">
           <h3 className="text-sm font-semibold">Загрузить себестоимость</h3>
           <div className="flex flex-wrap items-center gap-2">
             <button type="button" className={buttonClass} onClick={downloadTemplate}>
@@ -887,15 +891,15 @@ function Costs({ onImported }) {
         )}
       </div>
 
-      <section className="md3-card-elevated p-4">
+      <section className="pricing-stack md3-card-elevated p-4">
         <div className="flex flex-wrap items-center justify-between gap-2 mb-3">
-          <h3 className="text-sm font-semibold">Себестоимость по артикулам ({costs.length})</h3>
+          <h3 data-tour="costs" className="text-sm font-semibold">Себестоимость по артикулам ({costs.length})</h3>
           <LoadedToggle count={loaded.size} on={onlyLoaded} onChange={setOnlyLoaded} />
         </div>
         {costs.length === 0 ? (
           <p className="text-sm text-[var(--color-on-surface-variant)]">Пока пусто. Без себестоимости маржа не считается.</p>
         ) : (
-          <div className="overflow-auto max-h-[50vh]">
+          <div className="table-scroll rounded-xl">
             <table className="w-full text-sm">
               <thead>
                 <tr>
@@ -937,7 +941,7 @@ function Costs({ onImported }) {
                     </td>
                     <td className={`${tdClass} text-xs text-[var(--color-on-surface-variant)]`}>{formatAsOf(c.updated_at)}</td>
                     <td className={tdClass}>
-                      <button
+                      <button data-tour="removeCost"
                         onClick={() => handleDelete(c.offer_id)}
                         aria-label={`Удалить себестоимость ${c.offer_id}`}
                         className="p-1.5 rounded-lg hover:bg-red-50 text-red-500 transition-colors"
@@ -999,13 +1003,13 @@ export default function Pricing() {
   if (loading) return <Spinner />;
 
   return (
-    <div className="space-y-4">
+    <div className="pricing-stack h-full space-y-4">
       {error && (
         <div role="alert" className="md3-card-elevated p-3 border-l-4 border-red-500 text-sm text-red-700">
           {error}
         </div>
       )}
-      <div className="flex flex-wrap gap-2">
+      <div data-tour="tabs" className="flex flex-wrap gap-2">
         {TABS.map((t) => (
           <TabButton key={t.id} active={tab === t.id} onClick={() => setTab(t.id)}>
             {t.label}

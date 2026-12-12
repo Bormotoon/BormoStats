@@ -3,6 +3,7 @@ import { useLocation } from "react-router-dom";
 import { motion, AnimatePresence } from "motion/react";
 import { I18nProvider, useI18n } from "./utils/i18n.jsx";
 import Layout from "./components/Layout.jsx";
+import PageHelp, { useHelpPreference } from "./guide/PageHelp.jsx";
 import FiltersBar from "./components/FiltersBar.jsx";
 import Dashboard from "./pages/Dashboard.jsx";
 import Sales from "./pages/Sales.jsx";
@@ -62,6 +63,7 @@ function AppInner() {
   const currentPath = location.pathname.replace(/^\/+/, "").split("/")[0] || "dashboard";
   const [signedIn, setSignedIn] = useState(() => Boolean(getSettings().apiKey));
   const PageComponent = PAGES[currentPath];
+  const [showHelp, setShowHelp] = useHelpPreference();
   const { t } = useI18n();
 
   useEffect(() => {
@@ -74,14 +76,19 @@ function AppInner() {
     window.location.reload();
   }, []);
 
-  if (!signedIn) return <Login />;
+  const page = signedIn ? currentPath : "login";
+  const help = showHelp && (!signedIn || PageComponent) && (
+    <PageHelp key={page} page={page} onHide={() => setShowHelp(false)} />
+  );
+  if (!signedIn) return <><Login />{help}</>;
 
   return (
-    <Layout onReload={handleReload}>
+    <Layout onReload={handleReload} onRestoreHelp={showHelp ? null : () => setShowHelp(true)}>
       <FiltersBar pageId={currentPath} />
       <AnimatePresence mode="wait">
         <motion.div
           key={currentPath}
+          data-page={currentPath}
           initial={{ opacity: 0, y: 12 }}
           animate={{ opacity: 1, y: 0 }}
           exit={{ opacity: 0, y: -12 }}
@@ -97,6 +104,7 @@ function AppInner() {
           )}
         </motion.div>
       </AnimatePresence>
+      {help}
     </Layout>
   );
 }

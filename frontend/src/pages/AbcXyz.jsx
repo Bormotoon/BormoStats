@@ -81,7 +81,7 @@ export default function AbcXyz() {
 
   return (
     <div className="space-y-4">
-      <div className="grid grid-cols-6 gap-3">
+      <div data-tour="classes" className="grid grid-cols-6 gap-3">
         {Object.entries({ A: "A — 80%", B: "B — 15%", C: "C — 5%" }).map(([k, v]) => (
           <div key={k} className="md3-card-elevated p-3 text-center">
             <Badge label={v} color={ABC_LABELS[k].color} />

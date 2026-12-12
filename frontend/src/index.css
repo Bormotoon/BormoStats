@@ -1,4 +1,10 @@
 @import "tailwindcss";
+@import "./components/Select.css";
+
+/* Leave room between the list content and its vertical scrollbar. */
+@utility scrollbar-gap-* {
+  padding-inline-end: --value([length]);
+}
 
 @theme {
   --color-primary: #1D5E6B;
@@ -78,6 +84,37 @@
 }
 
 @layer components {
+  .table-scroll {
+    position: relative;
+    overflow: auto;
+    clip-path: inset(0 round var(--radius-xl));
+  }
+
+  .table-scroll::-webkit-scrollbar-track:horizontal {
+    margin-inline: var(--radius-xl);
+  }
+
+  .table-scroll::-webkit-scrollbar-track:vertical {
+    margin-block: var(--radius-xl);
+  }
+
+  .table-scroll::-webkit-scrollbar-corner {
+    background: transparent;
+  }
+
+  /* Keep the controls above a single scrolling price table. On short screens
+     let the page scroll instead, so the controls cannot crowd out the rows. */
+  @media (min-width: 64rem) and (min-height: 54rem) {
+    [data-page="pricing"] { height: 100%; }
+    .pricing-stack {
+      display: flex;
+      flex-direction: column;
+      flex: 1;
+      min-height: 0;
+    }
+    .pricing-stack > .table-scroll { min-height: 10rem; }
+  }
+
   .md3-card {
     background: var(--color-surface-container-low);
     border: 1px solid var(--color-outline-variant);

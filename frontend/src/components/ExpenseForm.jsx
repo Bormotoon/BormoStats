@@ -57,7 +57,7 @@ export default function ExpenseForm({ onSaved }) {
   }
 
   return (
-    <form onSubmit={submit} className="md3-card-elevated p-4 space-y-3" aria-label="Добавить внешний расход">
+    <form data-tour="expense" onSubmit={submit} className="md3-card-elevated p-4 space-y-3" aria-label="Добавить внешний расход">
       <div>
         <h3 className="text-sm font-semibold">Добавить внешний расход</h3>
         <p className="text-xs text-[var(--color-on-surface-variant)] mt-1">Общий расход организации за выбранный день: аренда, зарплата, услуги и другие затраты.</p>

@@ -45,10 +45,10 @@ export default function KPIs() {
 
   return (
     <div className="space-y-4">
-      <div className="flex justify-end">
+      <div data-tour="csv" className="flex justify-end">
         <ExportButton dataset="kpis" filters={filters} includeDates={false} />
       </div>
-      <div className="grid grid-cols-2 md:grid-cols-5 gap-3">
+      <div data-tour="summary" className="grid grid-cols-2 md:grid-cols-5 gap-3">
         <MetricCard label={t("kpis.revenue30d")} value={moneyFmt(sum(rows, "revenue_30d"))} accent="success" className="col-span-2" />
         <MetricCard label={t("kpis.qty30d")} value={numberFmt(sum(rows, "qty_30d"))} />
         <MetricCard label={t("kpis.returns30d")} value={numberFmt(sum(rows, "returns_30d"))} accent="warning" />
@@ -63,7 +63,7 @@ export default function KPIs() {
       </div>
 
       <section className="md3-card-elevated p-4">
-        <h3 className="text-sm font-semibold text-[var(--color-on-surface)] mb-3">{t("kpis.kpi30d")}</h3>
+        <h3 data-tour="kpis" className="text-sm font-semibold text-[var(--color-on-surface)] mb-3">{t("kpis.kpi30d")}</h3>
         <DataTable rows={rows} preferredColumns={["marketplace", "account_id", "revenue_30d", "qty_30d", "returns_30d", "cost_30d", "acos_30d"]} />
       </section>
     </div>

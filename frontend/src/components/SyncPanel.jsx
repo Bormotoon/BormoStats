@@ -124,7 +124,7 @@ export default function SyncPanel() {
           </p>
         </div>
         <div className="flex flex-wrap items-center gap-2">
-          <div className="inline-flex rounded-lg border border-[var(--color-outline-variant)] p-0.5 bg-slate-50">
+          <div data-tour="syncMarket" className="inline-flex rounded-lg border border-[var(--color-outline-variant)] p-0.5 bg-slate-50">
             {MARKETPLACE_TABS.map((tab) => (
               <button
                 key={tab.id}
@@ -174,7 +174,7 @@ export default function SyncPanel() {
       )}
 
       <div className="rounded-xl border border-[var(--color-outline-variant)] p-3 space-y-3">
-        <div className="flex flex-wrap items-end gap-3">
+        <div data-tour="syncPeriod" className="flex flex-wrap items-end gap-3">
           <label className="text-xs">
             <span className="block mb-1 font-medium">Дата с</span>
             <input type="date" value={dateFrom} onChange={(e) => setDateFrom(e.target.value)} className="rounded-lg border px-2 py-1.5 text-sm" />
@@ -190,7 +190,7 @@ export default function SyncPanel() {
               </button>
             ))}
           </div>
-          <button
+          <button data-tour="startSync"
             type="button"
             disabled={busy || selected.length === 0}
             onClick={handleRun}
@@ -201,7 +201,7 @@ export default function SyncPanel() {
           </button>
         </div>
 
-        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2 text-xs">
+        <div data-tour="datasets" className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2 text-xs">
           {(statusData?.datasets || []).map((ds) => (
             <label key={ds.dataset} className="flex items-center gap-2 p-2 rounded-lg border border-slate-200">
               <input
@@ -221,7 +221,7 @@ export default function SyncPanel() {
       {statusData?.datasets && (
         <div className="overflow-x-auto">
           <table className="w-full text-xs">
-            <thead>
+            <thead data-tour="syncStatus">
               <tr className="border-b border-[var(--color-outline-variant)] text-left text-[var(--color-on-surface-variant)]">
                 <th className="py-2 pr-3">Набор данных</th>
                 <th className="py-2 pr-3">Статус</th>
@@ -260,7 +260,7 @@ export default function SyncPanel() {
 
       {settingsList.length > 0 && (
         <div className="border-t pt-3 space-y-2">
-          <div className="flex items-center justify-between">
+          <div data-tour="schedule" className="flex items-center justify-between">
             <h4 className="text-sm font-semibold">Автоматический цикл синхронизации</h4>
             <button type="button" onClick={handleSaveSettings} className="rounded-lg border px-3 py-1.5 text-xs font-medium hover:bg-slate-50">
               Сохранить расписание

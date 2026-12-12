@@ -49,14 +49,14 @@ export default function SalesMonthly() {
 
   return (
     <div className="space-y-4">
-      <div className="grid grid-cols-2 md:grid-cols-5 gap-3">
+      <div data-tour="summary" className="grid grid-cols-2 md:grid-cols-5 gap-3">
         <div className="md3-card-elevated p-4"><div className="text-xs">Выкупы</div><div className="text-lg font-semibold">{numberFmt(totalQty)} шт.</div></div>
         <div className="md3-card-elevated p-4"><div className="text-xs">Возвраты</div><div className="text-lg font-semibold">{numberFmt(totalReturns)} шт.</div></div>
         <div className="md3-card-elevated p-4"><div className="text-xs">Итого (нетто)</div><div className="text-lg font-semibold">{numberFmt(totalNetQty)} шт.</div></div>
         <div className="md3-card-elevated p-4"><div className="text-xs">Выручка</div><div className="text-lg font-semibold">{moneyFmt(totalRev)}</div></div>
         <div className="md3-card-elevated p-4"><div className="text-xs">После комиссии</div><div className="text-lg font-semibold">{moneyFmt(totalPayout)}</div></div>
       </div>
-      <section className="md3-card-elevated p-4">
+      <section data-tour="monthly" className="md3-card-elevated p-4">
         <DataTable
           rows={items}
           columns={[

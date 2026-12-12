@@ -117,11 +117,11 @@ export default function Bidder() {
     <div className="space-y-4">
       {error && <div role="alert" className="md3-card-elevated p-3 border-l-4 border-red-500 text-sm text-red-700">{error}</div>}
       {accounts.length > 1 && (
-        <div className="flex gap-2">
+        <div data-tour="accounts" className="flex gap-2">
           <select
+            aria-label={t("common.account")}
             value={accountFilter}
             onChange={(e) => setAccountFilter(e.target.value)}
-            className="px-3 py-1.5 rounded-lg border border-[var(--color-outline-variant)] bg-[var(--color-surface)] text-sm"
           >
             <option value="">{t("filters.all")}</option>
             {accounts.map((a) => (
@@ -152,7 +152,7 @@ export default function Bidder() {
               layout
               className="md3-card-elevated p-4"
             >
-              <div className="flex items-start justify-between mb-3">
+              <div data-tour="campaign" className="flex items-start justify-between mb-3">
                 <div>
                   <h3 className="font-semibold text-sm text-[var(--color-on-surface)]">
                     {campaign.title}
@@ -171,7 +171,7 @@ export default function Bidder() {
               </div>
 
               <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-                <div>
+                <div data-tour="bid">
                   <label className="flex items-center justify-between text-xs font-semibold text-[var(--color-on-surface-variant)] mb-1">
                     <span>{campaign.marketplace === "ym" ? "Ставка буста, %" : "Target CPM"}</span>
                     <span className="font-mono">{campaign.marketplace === "ym" ? `${(rule?.target_cpm ?? 0).toFixed(2)} %` : moneyFmt(rule?.target_cpm ?? 0)}</span>
@@ -190,7 +190,7 @@ export default function Bidder() {
                   </div>
                 </div>
 
-                <div>
+                <div data-tour="max">
                   <label className="flex items-center justify-between text-xs font-semibold text-[var(--color-on-surface-variant)] mb-1">
                     <span>{campaign.marketplace === "ym" ? "Максимальная ставка, %" : "Max CPM"}</span>
                     <span className="font-mono">{campaign.marketplace === "ym" ? `${(rule?.max_cpm ?? 0).toFixed(2)} %` : moneyFmt(rule?.max_cpm ?? 0)}</span>
@@ -209,7 +209,7 @@ export default function Bidder() {
                   </div>
                 </div>
 
-                {campaign.marketplace !== "ym" && <div>
+                {campaign.marketplace !== "ym" && <div data-tour="position">
                   <label className="flex items-center justify-between text-xs font-semibold text-[var(--color-on-surface-variant)] mb-1">
                     <span>Target Position</span>
                     <span className="font-mono">{rule?.target_position ?? 0}</span>
@@ -230,12 +230,12 @@ export default function Bidder() {
 
                 {campaign.marketplace === "ym" && !rule && <label className="flex flex-col gap-1 text-xs font-semibold text-[var(--color-on-surface-variant)]">
                   SKU продавца
-                  <input type="text" maxLength={128} value={bodySku[campaignKey(campaign)] ?? ""} onChange={(e) => setBodySku((s) => ({ ...s, [campaignKey(campaign)]: e.target.value }))} className="px-2 py-1 rounded border border-[var(--color-outline)] bg-[var(--color-surface)] font-mono" />
+                  <input data-tour="article" type="text" maxLength={128} value={bodySku[campaignKey(campaign)] ?? ""} onChange={(e) => setBodySku((s) => ({ ...s, [campaignKey(campaign)]: e.target.value }))} className="px-2 py-1 rounded border border-[var(--color-outline)] bg-[var(--color-surface)] font-mono" />
                 </label>}
 
 
                 <div className="flex flex-col gap-2">
-                  {campaign.marketplace === "wb" && <label className="text-xs font-semibold text-[var(--color-on-surface-variant)]">
+                  {campaign.marketplace === "wb" && <label data-tour="article" className="text-xs font-semibold text-[var(--color-on-surface-variant)]">
                     Артикул WB (nm_id) для ставки
                     <input
                       type="text"
@@ -259,7 +259,7 @@ export default function Bidder() {
                 <div className="flex items-end justify-end gap-2">
                   {isSaving && <FloppyDisk size={16} className="animate-spin text-[var(--color-primary)]" />}
                   {rule && (
-                    <button
+                    <button data-tour="delete"
                       onClick={() => deleteRule(rule.rule_id)}
                       className="p-2 rounded-lg hover:bg-red-50 text-red-500 transition-colors"
                       title="Удалить правило"

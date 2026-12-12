@@ -1,0 +1,159 @@
+/* Keep native form submission, labels, keyboard navigation and typeahead. */
+select:not([multiple], [size]) {
+  --select-padding: .75rem;
+  --select-height: 2.375rem;
+  min-inline-size: 0;
+  max-inline-size: 100%;
+  min-block-size: var(--select-height);
+  padding: .375rem var(--select-padding);
+  border: 1px solid var(--color-outline);
+  border-radius: .625rem;
+  background-color: var(--color-surface);
+  color: var(--color-on-surface);
+  font-size: .875rem;
+  line-height: 1.4;
+  font-weight: 500;
+  cursor: pointer;
+  text-overflow: ellipsis;
+  transition: background-color .15s, border-color .15s, box-shadow .15s;
+}
+
+select:disabled {
+  cursor: not-allowed;
+  opacity: .55;
+}
+
+@media (hover: hover) {
+  select:enabled:hover {
+    background-color: var(--color-surface-container-low);
+    border-color: var(--color-primary);
+  }
+}
+
+select:enabled:focus-visible {
+  outline: 2px solid var(--color-primary);
+  outline-offset: 2px;
+}
+
+@supports (appearance: base-select) and selector(select::picker(select)) {
+  select:not([multiple], [size]),
+  select:not([multiple], [size])::picker(select) {
+    appearance: base-select;
+  }
+
+  select:not([multiple], [size]) {
+    align-items: center;
+    gap: .875rem;
+  }
+
+  select::picker-icon {
+    content: "";
+    flex: none;
+    width: .5rem;
+    height: .5rem;
+    margin-inline: auto .125rem;
+    border: solid var(--color-on-surface-variant);
+    border-width: 0 1.5px 1.5px 0;
+    transform: translateY(-2px) rotate(45deg);
+  }
+
+  select:open {
+    border-color: var(--color-primary);
+    box-shadow: 0 0 0 3px var(--color-primary-container);
+  }
+
+  select:open::picker-icon {
+    border-color: var(--color-primary);
+    transform: translateY(2px) rotate(225deg);
+  }
+
+  select::picker(select) {
+    min-inline-size: min(max(anchor-size(width), 10rem), 100vw - 1.5rem);
+    max-inline-size: calc(100vw - 1.5rem);
+    max-block-size: min(19rem, 50dvh);
+    overflow: auto;
+    scrollbar-width: thin;
+    scrollbar-color: var(--color-outline) transparent;
+    overscroll-behavior: contain;
+    margin-block: .375rem;
+    padding: .3125rem;
+    background: var(--color-surface);
+    color: var(--color-on-surface);
+    border: 1px solid var(--color-outline-variant);
+    border-radius: .875rem;
+    box-shadow: 0 8px 26px rgb(0 31 37 / 14%), 0 2px 6px rgb(0 31 37 / 6%);
+  }
+
+  select option {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 1rem;
+    padding: .5625rem .75rem;
+    font: 500 .875rem/1.45 var(--font-sans);
+    white-space: normal;
+    overflow-wrap: anywhere;
+    border-radius: .5625rem;
+    cursor: pointer;
+  }
+
+  select option::checkmark {
+    order: 1;
+    color: var(--color-primary);
+    font-weight: 800;
+  }
+
+  @media (hover: hover) {
+    select option:enabled:hover { background: var(--color-surface-container); }
+  }
+
+  select option:checked {
+    background: var(--color-primary-container);
+    color: var(--color-on-primary-container);
+    font-weight: 700;
+  }
+
+  select option:focus-visible {
+    outline: 2px solid var(--color-primary);
+    outline-offset: -2px;
+  }
+
+  select option:disabled { opacity: .55; cursor: not-allowed; }
+
+  @media (prefers-reduced-motion: no-preference) {
+    select::picker-icon { transition: transform .24s ease; }
+    select::picker(select) { transition: opacity .16s ease-out; }
+    @starting-style {
+      select:open::picker(select) { opacity: 0; }
+    }
+  }
+}
+
+select.select-compact, .date-range-month-heading select {
+  --select-padding: .5rem;
+  --select-height: 2rem;
+  padding-block: .25rem;
+  border-radius: .5rem;
+  gap: .5rem;
+  font-size: .8125rem;
+}
+
+select.select-inline {
+  --select-padding: .375rem;
+  --select-height: 1.625rem;
+  padding-block: .125rem;
+  border-radius: .375rem;
+  gap: .5rem;
+  font-size: .75rem;
+  min-inline-size: max-content;
+  white-space: nowrap;
+}
+
+@media (pointer: coarse) {
+  select:not([multiple], [size]) { min-block-size: 2.5rem; font-size: 1rem; }
+}
+
+@media (forced-colors: active) {
+  select option:checked { background: Highlight; color: HighlightText; }
+  select option::checkmark { color: currentColor; }
+}

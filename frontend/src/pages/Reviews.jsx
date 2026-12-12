@@ -37,7 +37,7 @@ const buttonClass =
   "inline-flex items-center gap-1 px-3 py-1.5 rounded-full border border-[var(--color-outline-variant)] text-sm font-medium hover:bg-[var(--color-surface-container)] disabled:opacity-50 focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--color-primary)]";
 const primaryClass =
   "inline-flex items-center gap-1 px-4 py-1.5 rounded-full bg-[var(--color-primary)] text-white text-sm font-medium disabled:opacity-50 focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--color-primary)]";
-const selectClass =
+const searchClass =
   "px-2.5 py-1.5 rounded-lg bg-[var(--color-surface)] border border-[var(--color-outline-variant)] text-sm text-[var(--color-on-surface)] focus:outline-none focus:border-[var(--color-primary)]";
 
 function TabButton({ active, onClick, children }) {
@@ -145,7 +145,7 @@ function ReviewCard({ review, onReplied }) {
           {review.reply_status === "failed" && (
             <p className="text-xs text-red-700 flex items-start gap-1"><Warning size={14} className="shrink-0" aria-hidden="true" /> Прошлый ответ не отправлен: {review.reply_error}</p>
           )}
-          <div className="flex flex-wrap gap-2">
+          <div data-tour="reply" className="flex flex-wrap gap-2">
             <button type="button" className={buttonClass} disabled={!!busy} onClick={() => draft("ai")}>
               <MagicWand size={16} aria-hidden="true" /> {busy === "ai" ? "Генерирую…" : "Сгенерировать ИИ"}
             </button>
@@ -158,7 +158,7 @@ function ReviewCard({ review, onReplied }) {
           </div>
           {open && (
             <div className="space-y-2">
-              <textarea
+              <textarea data-tour="message"
                 value={text}
                 onChange={(e) => setText(e.target.value)}
                 maxLength={3000}
@@ -223,10 +223,10 @@ function ReviewList({ summary, onChanged }) {
 
   return (
     <div className="space-y-4">
-      <div className="flex flex-wrap items-end gap-3 p-3 rounded-xl border border-[var(--color-outline-variant)] bg-[var(--color-surface-container-low)]">
+      <div data-tour="filters" className="flex flex-wrap items-end gap-3 p-3 rounded-xl border border-[var(--color-outline-variant)] bg-[var(--color-surface-container-low)]">
         <label className="flex flex-col gap-1 text-xs font-semibold text-[var(--color-on-surface-variant)]">
           Статус
-          <select value={filters.status} onChange={set("status")} className={selectClass}>
+          <select value={filters.status} onChange={set("status")}>
             <option value="unanswered">Без ответа</option>
             <option value="answered">С ответом</option>
             <option value="all">Все</option>
@@ -234,7 +234,7 @@ function ReviewList({ summary, onChanged }) {
         </label>
         <label className="flex flex-col gap-1 text-xs font-semibold text-[var(--color-on-surface-variant)]">
           Текст
-          <select value={filters.has_text} onChange={set("has_text")} className={selectClass}>
+          <select value={filters.has_text} onChange={set("has_text")}>
             <option value="true">С текстом ({numberFmt(summary?.unanswered_with_text || 0)} без ответа)</option>
             <option value="false">Только оценка ({numberFmt(summary?.unanswered_without_text || 0)} без ответа)</option>
             <option value="">Все</option>
@@ -242,14 +242,14 @@ function ReviewList({ summary, onChanged }) {
         </label>
         <label className="flex flex-col gap-1 text-xs font-semibold text-[var(--color-on-surface-variant)]">
           Оценка
-          <select value={filters.rating} onChange={set("rating")} className={selectClass}>
+          <select value={filters.rating} onChange={set("rating")}>
             <option value="">Все</option>
             {RATINGS.map((r) => <option key={r} value={r}>{"★".repeat(r)}</option>)}
           </select>
         </label>
         <label className="flex flex-col gap-1 text-xs font-semibold text-[var(--color-on-surface-variant)] flex-1 min-w-[180px]">
           Поиск
-          <input type="search" value={filters.q} onChange={set("q")} placeholder="Артикул, товар или слово из отзыва" className={selectClass} />
+          <input type="search" value={filters.q} onChange={set("q")} placeholder="Артикул, товар или слово из отзыва" className={searchClass} />
         </label>
       </div>
 
@@ -268,7 +268,7 @@ function ReviewList({ summary, onChanged }) {
       {state.loading && <Spinner />}
       {!state.loading && state.items.length < state.total && (
         <div className="flex justify-center">
-          <button type="button" className={buttonClass} onClick={() => load(offset + PAGE)}>Показать ещё</button>
+          <button data-tour="more" type="button" className={buttonClass} onClick={() => load(offset + PAGE)}>Показать ещё</button>
         </div>
       )}
     </div>
@@ -354,7 +354,7 @@ function AutoReplies({ summary }) {
               текста комментария.
             </p>
           </div>
-          <label className="inline-flex items-center gap-2 text-sm font-semibold cursor-pointer">
+          <label data-tour="enabled" className="inline-flex items-center gap-2 text-sm font-semibold cursor-pointer">
             <input
               type="checkbox"
               className="h-5 w-5 accent-[var(--color-primary)]"
@@ -368,7 +368,7 @@ function AutoReplies({ summary }) {
 
         <div className="grid grid-cols-1 md:grid-cols-2 gap-3 pt-2 border-t border-[var(--color-outline-variant)]/50">
           <div className="rounded-lg border border-[var(--color-outline-variant)] p-3 space-y-1.5">
-            <label className="inline-flex items-center gap-2 text-sm font-semibold cursor-pointer">
+            <label data-tour="localModel" className="inline-flex items-center gap-2 text-sm font-semibold cursor-pointer">
               <input
                 type="checkbox"
                 className="h-4 w-4 accent-[var(--color-primary)]"
@@ -386,7 +386,7 @@ function AutoReplies({ summary }) {
           </div>
 
           <div className="rounded-lg border border-[var(--color-outline-variant)] p-3 space-y-1.5">
-            <label className="inline-flex items-center gap-2 text-sm font-semibold cursor-pointer">
+            <label data-tour="withText" className="inline-flex items-center gap-2 text-sm font-semibold cursor-pointer">
               <input
                 type="checkbox"
                 className="h-4 w-4 accent-[var(--color-primary)]"
@@ -402,7 +402,7 @@ function AutoReplies({ summary }) {
           </div>
         </div>
 
-        <div className="overflow-x-auto">
+        <div data-tour="scale" className="overflow-x-auto">
           <table className="w-full max-w-2xl text-sm">
             <thead>
               <tr className="text-[var(--color-on-surface-variant)] border-b border-[var(--color-outline-variant)]">
@@ -421,7 +421,7 @@ function AutoReplies({ summary }) {
                       value={settings.modes?.[String(r)] || "off"}
                       disabled={busy}
                       onChange={(e) => save({ ...settings, modes: { ...settings.modes, [String(r)]: e.target.value } })}
-                      className={selectClass}
+                      className="select-compact"
                     >
                       {Object.entries(MODE_LABELS).map(([value, label]) => <option key={value} value={value}>{label}</option>)}
                     </select>
@@ -434,7 +434,7 @@ function AutoReplies({ summary }) {
                       onChange={(e) =>
                         save({ ...settings, text_modes: { ...settings.text_modes, [String(r)]: e.target.value } })
                       }
-                      className={`${selectClass} disabled:opacity-50`}
+                      className="select-compact"
                     >
                       {Object.entries(MODE_LABELS).map(([value, label]) => <option key={value} value={value}>{label}</option>)}
                     </select>
@@ -548,7 +548,7 @@ function Templates() {
 
   return (
     <div className="space-y-4">
-      <div className="flex flex-wrap items-center gap-2">
+      <div data-tour="templates" className="flex flex-wrap items-center gap-2">
         <TabButton active={kind === "no_text"} onClick={() => setKind("no_text")}>Для отзывов без текста</TabButton>
         <TabButton active={kind === "text"} onClick={() => setKind("text")}>Для отзывов с текстом</TabButton>
       </div>
@@ -562,7 +562,7 @@ function Templates() {
         {RATINGS.map((rating) => {
           const list = templates.filter((t) => t.kind === kind && t.rating === rating);
           return (
-            <section key={rating} className="md3-card-elevated p-4">
+            <section data-tour="star" key={rating} className="md3-card-elevated p-4">
               <h3 className="flex items-center gap-2 text-sm font-semibold mb-1"><Stars rating={rating} /> <span className="text-[var(--color-on-surface-variant)] font-normal">{list.length} шт.</span></h3>
               <ul className="divide-y divide-[var(--color-outline-variant)] mb-3">
                 {list.map((t) => (
@@ -588,7 +588,7 @@ function Templates() {
 
 function SyncStatus({ summary, onSync, syncing }) {
   return (
-    <div className="flex flex-wrap items-center gap-3 text-xs text-[var(--color-on-surface-variant)]">
+    <div data-tour="sync" className="flex flex-wrap items-center gap-3 text-xs text-[var(--color-on-surface-variant)]">
       {(summary?.sync || []).map((s) => (
         <span key={`${s.marketplace}:${s.account_id}`} className={`inline-flex items-center gap-1 ${s.status === "ok" ? "" : "text-amber-800 dark:text-amber-300"}`} title={s.message}>
           {s.status !== "ok" && <Warning size={12} aria-hidden="true" />}
@@ -624,7 +624,7 @@ export default function Reviews() {
 
   return (
     <div className="space-y-4">
-      <div className="grid grid-cols-2 md:grid-cols-3 gap-3">
+      <div data-tour="summary" className="grid grid-cols-2 md:grid-cols-3 gap-3">
         <div className="md3-card-elevated p-4">
           <p className="text-[11px] font-semibold uppercase tracking-wide text-[var(--color-on-surface-variant)]">Без ответа, с текстом</p>
           <p className="mt-2 text-2xl font-bold flex items-center gap-2"><ChatCircleText size={22} aria-hidden="true" /> {numberFmt(summary?.unanswered_with_text || 0)}</p>
@@ -642,7 +642,7 @@ export default function Reviews() {
         </div>
       </div>
       <SyncStatus summary={summary} onSync={sync} syncing={syncing} />
-      <div className="flex flex-wrap gap-2">
+      <div data-tour="tabs" className="flex flex-wrap gap-2">
         {TABS.map((t) => <TabButton key={t.id} active={tab === t.id} onClick={() => setTab(t.id)}>{t.label}</TabButton>)}
       </div>
       {tab === "reviews" && <ReviewList summary={summary} onChanged={loadSummary} />}

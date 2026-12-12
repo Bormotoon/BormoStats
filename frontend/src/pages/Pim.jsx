@@ -89,7 +89,7 @@ export default function Pim() {
 
   return (
     <div className="space-y-4">
-      <div className="flex gap-2 border-b border-[var(--color-outline-variant)] pb-2">
+      <div data-tour="tabs" className="flex gap-2 border-b border-[var(--color-outline-variant)] pb-2">
         {["products", "brands", "categories"].map((tKey) => (
           <button
             key={tKey}
@@ -107,7 +107,7 @@ export default function Pim() {
 
       {tab === "products" && (
         <>
-          <div className="flex gap-2">
+          <div data-tour="search" className="flex gap-2">
             <input
               type="text"
               placeholder={t("pim.search")}
@@ -125,10 +125,10 @@ export default function Pim() {
                 const key = productKey(product);
                 const isEditing = editingId === key;
                 return (
-                  <div key={key} className="md3-card-elevated p-4">
+                  <div data-tour="product" key={key} className="md3-card-elevated p-4">
                     {isEditing ? (
                       <div className="space-y-3">
-                        <div className="flex items-center gap-2 text-xs text-[var(--color-on-surface-variant)]">
+                        <div data-tour="editor" className="flex items-center gap-2 text-xs text-[var(--color-on-surface-variant)]">
                           <span className="font-mono">{product.marketplace}/{product.account_id}/{product.product_id}</span>
                         </div>
                         <input
@@ -143,7 +143,7 @@ export default function Pim() {
                           onChange={(e) => handleDraftChange("description", e.target.value)}
                           placeholder="Description"
                         />
-                        <div className="flex gap-2">
+                        <div className="flex flex-wrap gap-2">
                           <input
                             className="flex-1 px-2 py-1 rounded border border-[var(--color-outline)] bg-[var(--color-surface)] text-sm"
                             value={draft.seo_keywords || ""}
@@ -151,7 +151,8 @@ export default function Pim() {
                             placeholder="SEO Keywords"
                           />
                           <select
-                            className="px-2 py-1 rounded border border-[var(--color-outline)] bg-[var(--color-surface)] text-sm"
+                            aria-label={t("pim.brands")}
+                            className="select-compact"
                             value={draft.brand_id || ""}
                             onChange={(e) => handleDraftChange("brand_id", e.target.value)}
                           >
@@ -161,7 +162,8 @@ export default function Pim() {
                             ))}
                           </select>
                           <select
-                            className="px-2 py-1 rounded border border-[var(--color-outline)] bg-[var(--color-surface)] text-sm"
+                            aria-label={t("pim.categories")}
+                            className="select-compact"
                             value={draft.category_id || ""}
                             onChange={(e) => handleDraftChange("category_id", e.target.value)}
                           >
@@ -171,7 +173,7 @@ export default function Pim() {
                             ))}
                           </select>
                         </div>
-                        <div className="flex gap-2">
+                        <div data-tour="save" className="flex gap-2">
                           <button
                             onClick={() => handleGenerateDescription(product)}
                             className="flex items-center gap-1 px-3 py-1 rounded-full bg-[var(--color-surface-container)] text-sm font-medium hover:bg-[var(--color-surface-container-hover)]"
@@ -255,7 +257,7 @@ function BrandSection({ brands, setBrands }) {
   };
 
   return (
-    <div className="space-y-2">
+    <div data-tour="brands" className="space-y-2">
       <div className="flex justify-between items-center">
         <span className="text-sm font-semibold text-[var(--color-on-surface)]">{t("pim.brands")}</span>
         <button
@@ -321,7 +323,7 @@ function CategorySection({ categories, setCategories }) {
   };
 
   return (
-    <div className="space-y-2">
+    <div data-tour="categories" className="space-y-2">
       <div className="flex justify-between items-center">
         <span className="text-sm font-semibold text-[var(--color-on-surface)]">{t("pim.categories")}</span>
         <button
@@ -340,11 +342,12 @@ function CategorySection({ categories, setCategories }) {
             placeholder="Category name"
           />
           <select
-            className="w-full px-2 py-1 rounded border border-[var(--color-outline)] bg-[var(--color-surface)] text-sm"
+            className="w-full select-compact"
+            aria-label={t("pim.parentCategory")}
             value={parentId}
             onChange={(e) => setParentId(e.target.value)}
           >
-            <option value="">{t("pim.categories")} (root)...</option>
+            <option value="">{t("pim.noParentCategory")}</option>
             {categories.map((c) => (
               <option key={c.category_id} value={c.category_id}>{c.name}</option>
             ))}

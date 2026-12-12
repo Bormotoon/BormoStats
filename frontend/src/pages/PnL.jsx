@@ -126,7 +126,7 @@ export default function PnL() {
             <p className="font-semibold">
               Статус финансовых данных: {financeStatus === "rate_limited" ? (marketplace === "ym" ? "Ожидание лимита API (HTTP 420)" : marketplace ? "Ожидание лимита API (HTTP 429)" : "Ожидание лимита API") : financeStatus === "partial" ? "Загружены частично" : "Не загружены за период"}
             </p>
-            <button
+            <button data-tour="syncFinance"
               type="button"
               onClick={triggerFinanceSync}
               className="rounded-lg border border-amber-400 bg-white px-3 py-1.5 text-xs font-medium hover:bg-amber-100"
@@ -142,7 +142,7 @@ export default function PnL() {
         </div>
       )}
       {canCreate ? <ExpenseForm onSaved={() => fetchData()} /> : <p className="text-sm text-[var(--color-on-surface-variant)]">Внешние расходы может добавлять администратор организации.</p>}
-      <div className="grid grid-cols-2 md:grid-cols-4 gap-3">
+      <div data-tour="summary" className="grid grid-cols-2 md:grid-cols-4 gap-3">
         <PnlCard label="Выручка по продажам" value={moneyFmt(totalRevenue)} accent="success" sub={financeComplete ? "По финансовому отчёту" : "По выкупам (stg_sales)"} />
         <PnlCard label="Маржинальная прибыль" value={financeComplete ? moneyFmt(totalGross) : "Неполные данные"} accent={financeComplete ? "success" : "warning"} sub={financeComplete ? `${percentFmt(avgMargin / 100)} от выручки за вычетом возвратов` : "Ожидается финансовый отчёт"} />
         <PnlCard label="Операционная прибыль" value={financeComplete ? moneyFmt(totalOperating) : "Неполные данные"} accent={!financeComplete ? "warning" : totalOperating >= 0 ? "success" : "error"} />
@@ -151,7 +151,7 @@ export default function PnL() {
       </div>
       {bridge && (
         <div className="md3-card-elevated p-4 text-sm space-y-2">
-          <h3 className="font-semibold">Мост сверки (Продажи → Возвраты → Комиссия и удержания → Начислено к выплате)</h3>
+          <h3 data-tour="bridge" className="font-semibold">Мост сверки (Продажи → Возвраты → Комиссия и удержания → Начислено к выплате)</h3>
           <div className="grid grid-cols-2 md:grid-cols-4 gap-3 font-mono text-xs">
             <div><span className="block text-[var(--color-on-surface-variant)]">Продажи (брутто)</span><span>{moneyFmt(bridge.sales_gross_rub)}</span></div>
             <div><span className="block text-[var(--color-on-surface-variant)]">Возвраты</span><span>−{moneyFmt(bridge.returns_rub)}</span></div>
@@ -184,8 +184,8 @@ export default function PnL() {
 
       <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
         <div className="md3-card-elevated p-4">
-          <h3 className="text-sm font-semibold mb-3">P&L по месяцам · полные месяцы</h3>
-          <div className="space-y-1 max-h-[400px] overflow-y-auto">
+          <h3 id="pnl-monthly" data-tour="monthly" className="text-sm font-semibold mb-3">P&L по месяцам · полные месяцы</h3>
+          <div role="region" aria-labelledby="pnl-monthly" tabIndex={0} className="space-y-1 max-h-[400px] overflow-y-auto scrollbar-gap-[6px]">
             {pnl.map((row, i) => (
               <div key={i} className="flex flex-col gap-1 py-2 border-b border-[var(--color-outline-variant)] last:border-0 text-sm">
                 <div>
@@ -213,7 +213,7 @@ export default function PnL() {
         </div>
 
         <div className="md3-card-elevated p-4">
-          <h3 className="text-sm font-semibold mb-3">Структура расходов за период</h3>
+          <h3 data-tour="structure" className="text-sm font-semibold mb-3">Структура расходов за период</h3>
           <div className="space-y-3">
             <div className="flex justify-between text-sm">
               <span className="text-[var(--color-on-surface-variant)]">Реклама</span>
@@ -243,11 +243,11 @@ export default function PnL() {
         </div>
 
         <div className="md3-card-elevated p-4">
-          <h3 className="text-sm font-semibold mb-3">Внешние (косвенные) расходы</h3>
+          <h3 id="pnl-expenses" data-tour="expenses" className="text-sm font-semibold mb-3">Внешние (косвенные) расходы</h3>
           {expenses.length === 0 && (
             <p className="text-sm text-[var(--color-on-surface-variant)]">Нет данных</p>
           )}
-          <div className="space-y-1 max-h-[400px] overflow-y-auto">
+          <div role="region" aria-labelledby="pnl-expenses" tabIndex={0} className="space-y-1 max-h-[400px] overflow-y-auto scrollbar-gap-[6px]">
             {expenses.map((exp) => (
               <div key={exp.expense_id} className="flex justify-between items-center py-1.5 border-b border-[var(--color-outline-variant)] last:border-0 text-sm">
                 <div>

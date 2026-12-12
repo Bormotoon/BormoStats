@@ -44,7 +44,7 @@ export default function System() {
 
   return (
     <div className="space-y-4">
-      <div className="grid grid-cols-2 md:grid-cols-3 gap-3">
+      <div data-tour="health" className="grid grid-cols-2 md:grid-cols-3 gap-3">
         <MetricCard
           label={t("system.health")}
           value={<StatusChip ok={health?.ok} okText={t("common.healthy")} failText={t("common.unhealthy")} />}
@@ -66,7 +66,7 @@ export default function System() {
       </div>
 
       <section className="md3-card-elevated p-4">
-        <h3 className="text-sm font-semibold text-[var(--color-on-surface)] mb-2">Dependencies</h3>
+        <h3 data-tour="services" className="text-sm font-semibold text-[var(--color-on-surface)] mb-2">Dependencies</h3>
         <table className="w-full text-sm">
           <thead>
             <tr className="text-left text-xs text-[var(--color-on-surface-variant)]">

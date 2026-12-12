@@ -90,7 +90,7 @@ export default function Finance() {
             <p className="font-semibold">
               Статус финансовых данных: {financeStatus === "rate_limited" ? (marketplace === "ym" ? "Ожидание лимита API (HTTP 420)" : marketplace ? "Ожидание лимита API (HTTP 429)" : "Ожидание лимита API") : financeStatus === "partial" ? "Загружены частично" : "Не загружены за период"}
             </p>
-            <button
+            <button data-tour="syncFinance"
               type="button"
               onClick={triggerFinanceSync}
               className="rounded-lg border border-amber-400 bg-white px-3 py-1.5 text-xs font-medium hover:bg-amber-100"
@@ -105,7 +105,7 @@ export default function Finance() {
       )}
       {bridge && (
         <div className="md3-card-elevated p-4 text-sm space-y-2">
-          <h3 className="font-semibold">Мост сверки (Продажи → Возвраты → Комиссия и удержания → Начислено к выплате)</h3>
+          <h3 data-tour="bridge" className="font-semibold">Мост сверки (Продажи → Возвраты → Комиссия и удержания → Начислено к выплате)</h3>
           <div className="grid grid-cols-2 md:grid-cols-4 gap-3 font-mono text-xs">
             <div><span className="block text-[var(--color-on-surface-variant)]">Продажи (брутто)</span><span>{moneyFmt(bridge.sales_gross_rub)}</span></div>
             <div><span className="block text-[var(--color-on-surface-variant)]">Возвраты</span><span>−{moneyFmt(bridge.returns_rub)}</span></div>
@@ -114,7 +114,7 @@ export default function Finance() {
           </div>
         </div>
       )}
-      <div className="grid grid-cols-2 md:grid-cols-4 gap-3">
+      <div data-tour="balance" className="grid grid-cols-2 md:grid-cols-4 gap-3">
         {balance.map((b) => (
           <MetricCard
             key={`${b.marketplace}|${b.account_id}`}
@@ -131,10 +131,10 @@ export default function Finance() {
       <section className="md3-card-elevated p-4 overflow-x-auto">
         <div className="flex flex-wrap items-start justify-between gap-2 mb-3">
           <div>
-            <h3 className="text-sm font-semibold text-[var(--color-on-surface)] mb-1">{t("finance.breakdown")} {period}</h3>
+            <h3 data-tour="breakdown" className="text-sm font-semibold text-[var(--color-on-surface)] mb-1">{t("finance.breakdown")} {period}</h3>
             <p className="text-xs text-[var(--color-on-surface-variant)]">{t("finance.breakdownHint")}</p>
           </div>
-          <button
+          <button data-tour="breakdownExport"
             type="button"
             onClick={exportBreakdown}
             className="flex items-center gap-1 px-3 py-1.5 rounded-full border border-[var(--color-outline-variant)] text-sm font-medium hover:bg-[var(--color-surface-container)] focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--color-primary)]"
@@ -179,7 +179,7 @@ export default function Finance() {
       <AreaChartCard title={`${t("finance.netByDay")} ${period}`} data={groupSeries(daily, "day", "net_accrued")} dataKey="value" name={t("finance.netAccrued")} color="var(--color-success)" currency />
 
       <section className="md3-card-elevated p-4">
-        <h3 className="text-sm font-semibold text-[var(--color-on-surface)] mb-3">{t("finance.daily")} {period}</h3>
+        <h3 data-tour="daily" className="text-sm font-semibold text-[var(--color-on-surface)] mb-3">{t("finance.daily")} {period}</h3>
         <DataTable
           rows={daily}
           exportName={`Финансы по дням ${periodLabel(dateFrom, dateTo)}`}

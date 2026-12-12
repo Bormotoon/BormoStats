@@ -124,7 +124,7 @@ export default function OzonFunnel({ query, accountId, period }) {
       <section className="md3-card-elevated p-4 space-y-3">
         <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[var(--color-outline-variant)] pb-3">
           <div>
-            <h2 className="text-base font-semibold text-[var(--color-on-surface)]">
+            <h2 data-tour="cohorts" className="text-base font-semibold text-[var(--color-on-surface)]">
               Воронка и когорты SKU · {mpTitle}
             </h2>
             <p className="text-xs text-[var(--color-on-surface-variant)] mt-0.5">
@@ -132,7 +132,7 @@ export default function OzonFunnel({ query, accountId, period }) {
             </p>
           </div>
           <div className="flex flex-wrap items-center gap-2">
-            <label className={`${button} ${!accountId || busy ? "opacity-50" : "cursor-pointer"}`}>
+            <label data-tour="upload" className={`${button} ${!accountId || busy ? "opacity-50" : "cursor-pointer"}`}>
               Загрузить отчёт {mpTitle}
               <input
                 type="file"
@@ -142,7 +142,7 @@ export default function OzonFunnel({ query, accountId, period }) {
                 onChange={upload}
               />
             </label>
-            <button
+            <button data-tour="download"
               className={button}
               disabled={busy || !!error || (!filtered.length && !related.length)}
               onClick={() =>
@@ -154,7 +154,7 @@ export default function OzonFunnel({ query, accountId, period }) {
           </div>
         </div>
 
-        <div className="flex flex-wrap items-center gap-3">
+        <div data-tour="search" className="flex flex-wrap items-center gap-3">
           <input
             className="rounded-lg border border-[var(--color-outline-variant)] bg-transparent px-3 py-2 text-sm w-full md:w-80"
             placeholder="SKU, артикул или название"
@@ -184,7 +184,7 @@ export default function OzonFunnel({ query, accountId, period }) {
         )}
 
         <details className="text-xs text-[var(--color-on-surface-variant)]">
-          <summary className="cursor-pointer">Источники и недостающие данные</summary>
+          <summary data-tour="sources" className="cursor-pointer">Источники и недостающие данные</summary>
           <p className="mt-2">
             Начало истории остатков: {finance.stock_start || "нет снимков"}. Неизвестный тип кампании не включается в частичную разбивку Авто/CPC. Общие расходы без SKU не распределяются.
           </p>
@@ -201,7 +201,7 @@ export default function OzonFunnel({ query, accountId, period }) {
       {!busy && !error && (filtered.length > 0 || related.length > 0) && (
         <section className="md3-card-elevated p-4 overflow-auto">
           <table className="text-sm w-full tabular-nums">
-            <thead>
+            <thead data-tour="related">
               <tr>
                 {columns.map((c) => (
                   <th

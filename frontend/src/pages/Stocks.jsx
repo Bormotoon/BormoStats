@@ -100,7 +100,7 @@ export default function Stocks() {
           {draftNotice}
         </div>
       )}
-      <div className="grid grid-cols-2 md:grid-cols-4 gap-3">
+      <div data-tour="summary" className="grid grid-cols-2 md:grid-cols-4 gap-3">
         <MetricCard
           label={t("stocks.totalStock")}
           value={`${numberFmt(sum(rows, "stock_end"))} шт`}
@@ -127,7 +127,7 @@ export default function Stocks() {
       />
 
       <section className="md3-card-elevated p-4">
-        <h3 className="text-sm font-semibold text-[var(--color-on-surface)] mb-3">{t("stocks.byWarehouse")}</h3>
+        <h3 data-tour="warehouse" className="text-sm font-semibold text-[var(--color-on-surface)] mb-3">{t("stocks.byWarehouse")}</h3>
         <DataTable
           rows={warehouses}
           minWidth={480}
@@ -143,7 +143,7 @@ export default function Stocks() {
       </section>
 
       <section className="md3-card-elevated p-4">
-        <div className="flex flex-wrap items-baseline justify-between gap-2 mb-3">
+        <div data-tour="stock" className="flex flex-wrap items-baseline justify-between gap-2 mb-3">
           <h3 className="text-sm font-semibold text-[var(--color-on-surface)]">{t("stocks.currentStocks")}</h3>
           <p className="text-xs text-[var(--color-on-surface-variant)] flex items-center gap-2">
             <span className="inline-block w-3 h-3 rounded-sm bg-[var(--color-error-container)] border border-[var(--color-error)]/40" aria-hidden="true" />
@@ -172,7 +172,7 @@ export default function Stocks() {
               exportable: false,
               render: (row) =>
                 Number(row.reorder_qty || 0) > 0 && row.offer_id ? (
-                  <button
+                  <button data-tour="draft"
                     type="button"
                     disabled={draftBusy}
                     onClick={() => handleCreateErpDraft(row)}

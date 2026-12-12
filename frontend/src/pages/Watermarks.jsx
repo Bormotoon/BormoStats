@@ -30,13 +30,13 @@ export default function Watermarks() {
 
   return (
     <div className="space-y-4">
-      <div className="grid grid-cols-2 md:grid-cols-3 gap-3">
+      <div data-tour="summary" className="grid grid-cols-2 md:grid-cols-3 gap-3">
         <MetricCard label={t("watermarks.rows")} value={numberFmt(rows.length)} />
         <MetricCard label={t("watermarks.distinctSources")} value={numberFmt(new Set(rows.map((r) => r.source)).size)} />
         <MetricCard label={t("watermarks.distinctAccounts")} value={numberFmt(new Set(rows.map((r) => r.account_id)).size)} />
       </div>
       <section className="md3-card-elevated p-4">
-        <h3 className="text-sm font-semibold text-[var(--color-on-surface)] mb-3">{t("watermarks.title")}</h3>
+        <h3 data-tour="sources" className="text-sm font-semibold text-[var(--color-on-surface)] mb-3">{t("watermarks.title")}</h3>
         <DataTable rows={rows} preferredColumns={["source", "account_id", "watermark_ts", "updated_at"]} />
       </section>
     </div>

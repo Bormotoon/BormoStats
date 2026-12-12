@@ -1,6 +1,6 @@
 import { useState, useEffect } from "react";
 import { Link, useLocation, useSearchParams } from "react-router-dom";
-import { motion, AnimatePresence } from "motion/react";
+import { motion, AnimatePresence, useReducedMotion } from "motion/react";
 import { useI18n } from "../utils/i18n.jsx";
 import AccountSwitcher from "./AccountSwitcher.jsx";
 import SettingsPanel from "./SettingsPanel.jsx";
@@ -46,9 +46,10 @@ const PLATFORM_ONLY = new Set(["watermarks", "taskRuns", "adminActions"]);
 
 const GLOBAL_FILTER_KEYS = ["dateFrom", "dateTo", "marketplace", "accountId"];
 
-export default function Layout({ children, onReload }) {
+export default function Layout({ children, onReload, onRestoreHelp }) {
   const [sidebarOpen, setSidebarOpen] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const reduceMotion = useReducedMotion();
   const location = useLocation();
   const [searchParams] = useSearchParams();
   const currentPath = location.pathname.replace(/^\/+/, "").split("/")[0] || "dashboard";
@@ -127,7 +128,7 @@ export default function Layout({ children, onReload }) {
           </div>
         </div>
 
-        <nav className="flex-1 overflow-y-auto px-2 py-3 space-y-0.5">
+        <nav className="min-h-20 flex-1 overflow-y-auto overscroll-contain px-2 py-3 space-y-0.5">
           {NAV_ITEMS.filter((item) => platformAdmin || !PLATFORM_ONLY.has(item.id)).map((item) => {
             const Icon = item.icon;
             const isActive = currentPath === item.id;
@@ -151,6 +152,7 @@ export default function Layout({ children, onReload }) {
 
         <div className="px-2 pb-3 space-y-0.5">
           <button
+            data-tour="settings"
             onClick={() => setSettingsOpen(!settingsOpen)}
             aria-expanded={settingsOpen}
             className={`flex items-center gap-3 w-full px-3 py-2 rounded-xl text-sm font-medium transition-all duration-150 ${
@@ -173,14 +175,17 @@ export default function Layout({ children, onReload }) {
 
         <AnimatePresence>
           {settingsOpen && (
-            <motion.div
-              initial={{ height: 0, opacity: 0 }}
-              animate={{ height: "auto", opacity: 1 }}
-              exit={{ height: 0, opacity: 0 }}
-              className="overflow-hidden border-t border-[var(--color-outline-variant)]"
+            <motion.section
+              aria-label={t("common.settings")}
+              tabIndex={0}
+              initial={{ height: reduceMotion ? "60%" : "0%", opacity: 0 }}
+              animate={{ height: "60%", opacity: 1 }}
+              transition={{ duration: reduceMotion ? 0.15 : 0.6, ease: [0.35, 0, 0.25, 1] }}
+              exit={{ height: reduceMotion ? "60%" : "0%", opacity: 0, transition: { duration: reduceMotion ? 0.1 : 0.4, ease: "easeInOut" } }}
+              className="min-h-0 max-h-fit overflow-y-auto overscroll-contain border-t border-[var(--color-outline-variant)] focus-visible:-outline-offset-2"
             >
-              <SettingsPanel />
-            </motion.div>
+              <SettingsPanel onRestoreHelp={onRestoreHelp} />
+            </motion.section>
           )}
         </AnimatePresence>
       </aside>
@@ -190,12 +195,13 @@ export default function Layout({ children, onReload }) {
           <div className="flex items-center gap-3 min-w-0">
             <button
               onClick={() => setSidebarOpen(true)}
+              aria-label={lang === "ru" ? "Открыть меню" : "Open menu"}
               className="lg:hidden p-2 rounded-lg hover:bg-[var(--color-surface-container)] text-[var(--color-on-surface-variant)]"
             >
               <List size={20} />
             </button>
             <div className="min-w-0">
-              <h1 className="text-lg font-bold tracking-tight text-[var(--color-on-surface)] truncate">
+              <h1 data-tour="title" className="text-lg font-bold tracking-tight text-[var(--color-on-surface)] truncate">
                 {t(`pageTitles.${currentPath}`)}
               </h1>
               <p className="text-xs text-[var(--color-on-surface-variant)] truncate mt-0.5">
@@ -204,9 +210,10 @@ export default function Layout({ children, onReload }) {
             </div>
           </div>
 
-          <div className="flex items-center gap-2 shrink-0">
+          <div data-tour="toolbar" className="flex items-center gap-2 shrink-0">
             {skladUrl && (
               <a
+                data-tour="warehouseLink"
                 href={skladUrl}
                 target="_blank"
                 rel="noopener noreferrer"
@@ -244,7 +251,7 @@ export default function Layout({ children, onReload }) {
 
         <FreshnessBanner lang={lang} />
 
-        <div className="flex-1 overflow-y-auto p-4 lg:p-6">
+        <div className={`relative min-h-0 flex-1 overflow-auto p-4 lg:p-6 ${onRestoreHelp ? "" : "pb-20 lg:pb-20"}`}>
           {children}
         </div>
       </main>

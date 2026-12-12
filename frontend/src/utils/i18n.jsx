@@ -165,6 +165,7 @@ const ru = {
     entities: "записей", versions: "версий", since: "с", shown: "Показаны",
     empty: "На этот момент данных нет",
     repos: {
+      sales: "Продажи", stocks: "Остатки",
       product: "Карточки товаров и цены", raw_wb_sales: "Продажи и возвраты WB", raw_wb_orders: "Заказы WB",
       raw_wb_stocks: "Остатки WB", raw_wb_funnel_daily: "Воронка WB по дням", raw_wb_sales_report: "Отчёт реализации WB",
       raw_ozon_postings: "Отправления Ozon", raw_ozon_posting_items: "Товары в отправлениях Ozon",
@@ -295,6 +296,7 @@ const ru = {
   pim: {
     title: "Управление товарами",
     products: "Товары", brands: "Бренды", categories: "Категории",
+    parentCategory: "Родительская категория", noParentCategory: "Без родительской категории",
     search: "Поиск по названию или ID",
     noProducts: "Нет товаров в PIM",
     noBrands: "Нет брендов",
@@ -472,6 +474,7 @@ const en = {
     entities: "records", versions: "versions", since: "since", shown: "Showing",
     empty: "No data at that moment",
     repos: {
+      sales: "Sales", stocks: "Stocks",
       product: "Product cards and prices", raw_wb_sales: "WB sales and returns", raw_wb_orders: "WB orders",
       raw_wb_stocks: "WB stocks", raw_wb_funnel_daily: "WB funnel by day", raw_wb_sales_report: "WB realization report",
       raw_ozon_postings: "Ozon postings", raw_ozon_posting_items: "Ozon posting items",
@@ -602,6 +605,7 @@ const en = {
   pim: {
     title: "Product Information Management",
     products: "Products", brands: "Brands", categories: "Categories",
+    parentCategory: "Parent category", noParentCategory: "No parent category",
     search: "Search by name or ID",
     noProducts: "No products in PIM",
     noBrands: "No brands",
