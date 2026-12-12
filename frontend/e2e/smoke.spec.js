@@ -401,3 +401,45 @@ test("dismissing the menu and hiding tours across pages are separate choices", a
   await page.getByRole("button", { name: "Вернуть кнопку обучения" }).click();
   await expect(trigger).toBeVisible();
 });
+
+test("question mark opens the tour menu outside inputs and completed tours persist with reset", async ({ page }) => {
+  await page.emulateMedia({ reducedMotion: "reduce" });
+  await mockApi(page);
+  await signInWithKey(page);
+  await page.goto("#/sales");
+
+  // Typing "?" inside a table filter input must not open the tour menu.
+  const filterInput = page.locator("main input").first();
+  if (await filterInput.count()) {
+    await filterInput.focus();
+    await page.keyboard.type("?");
+    await expect(page.getByRole("group", { name: "Продажи" })).toHaveCount(0);
+    await filterInput.blur();
+  }
+
+  await page.keyboard.press("?");
+  const menu = page.getByRole("group", { name: "Продажи" });
+  await expect(menu).toBeVisible();
+  await expect(menu).toContainText("Пройдено: 0 из 23");
+  await menu.getByRole("button", { name: "Пройти обучение по странице" }).click();
+
+  for (let i = 0; i < 20; i++) {
+    const next = page.getByRole("dialog").locator(".step-next");
+    const last = (await next.innerText()) === "Готово";
+    await next.click();
+    if (last) break;
+  }
+
+  await page.getByRole("button", { name: "Пройти обучение", exact: true }).click();
+  await expect(menu).toContainText("Пройдено: 1 из 23");
+  await expect(menu).toContainText("Пройдено");
+  await expect(menu.getByRole("button", { name: "Пройти ещё раз" })).toBeVisible();
+
+  await page.reload();
+  await page.getByRole("button", { name: "Пройти обучение", exact: true }).click();
+  await expect(menu).toContainText("Пройдено: 1 из 23");
+
+  await menu.getByRole("button", { name: "Сбросить" }).click();
+  await expect(menu).toContainText("Пройдено: 0 из 23");
+  await expect(menu.getByRole("button", { name: "Пройти обучение по странице" })).toBeVisible();
+});

@@ -253,8 +253,13 @@ const toolbar = ["toolbar", "Обновление и язык", "Круглая 
 const settings = ["settings", "Где найти настройки", "В боковом меню можно проверить учётную запись, настроить подключения и выйти из системы. Здесь же можно вернуть скрытую кнопку обучения.", "Settings", "Open the sidebar settings to check your account, manage available connections, sign out or restore the tour button."];
 const warehouse = ["warehouseLink", "Перейдите на склад", "Кнопка открывает подключённый BormoSklad в новой вкладке.", "Open the warehouse", "Open your connected BormoSklad in a new tab."];
 
+export const ALL_TOUR_PAGES = Object.keys(pages);
+export const TOUR_PAGES = ALL_TOUR_PAGES.filter((key) => key !== "login");
+
 export function pageSteps(page) {
-  const [intro, ...specific] = pages[page];
+  const entries = pages[page];
+  if (!entries) return [];
+  const [intro, ...specific] = entries;
   if (page === "login") return [intro, ...specific];
   const global = ["dashboard", "sales", "economics", "finance", "stocks", "funnel", "ads", "reviews", "kpis", "pnl", "taxes", "abcXyz", "salesMonthly", "pim", "integrations"];
   const controls = global.includes(page) ? [account, period] : [];

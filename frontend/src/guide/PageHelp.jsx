@@ -1,7 +1,8 @@
 import { lazy, Suspense, useEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
-import { CaretDown, GraduationCap, Play } from "@phosphor-icons/react";
+import { ArrowCounterClockwise, CaretDown, CheckCircle, GraduationCap, Play } from "@phosphor-icons/react";
 import { useI18n } from "../utils/i18n.jsx";
+import { getCompletedTours, markTourCompleted, resetCompletedTours, TOUR_PAGES } from "./progress.js";
 import "./help.css";
 
 const PageTour = lazy(() => import("./PageTour.jsx"));
@@ -60,20 +61,49 @@ function ClosePrompt({ ru, onCancel, onConfirm }) {
   );
 }
 
+function isEditableTarget(target) {
+  if (!(target instanceof Element)) return false;
+  return Boolean(target.closest('input, textarea, select, [contenteditable=""], [contenteditable="true"], [role="textbox"]'));
+}
+
 export default function PageHelp({ page, onHide }) {
   const { t, lang } = useI18n();
   const ru = lang === "ru";
   const [mode, setMode] = useState("button");
+  const [completed, setCompleted] = useState(() => getCompletedTours(TOUR_PAGES));
   const button = useRef(null);
   const panel = useRef(null);
   const start = useRef(null);
   const expanded = mode !== "button";
   const title = page === "login" ? (ru ? "Вход" : "Sign in") : t("pageTitles." + page);
+  const trackProgress = page !== "login";
+  const pageDone = trackProgress && completed.includes(page);
 
   function collapse() {
     setMode("button");
     requestAnimationFrame(() => button.current?.focus({ preventScroll: true }));
   }
+
+  function handleComplete() {
+    if (!trackProgress) return;
+    setCompleted(markTourCompleted(page, TOUR_PAGES));
+  }
+
+  function handleResetProgress() {
+    setCompleted(resetCompletedTours());
+  }
+
+  useEffect(() => {
+    if (mode !== "button") return;
+    const onShortcut = (e) => {
+      if (e.key !== "?" || e.ctrlKey || e.metaKey || e.altKey) return;
+      if (isEditableTarget(e.target) || document.querySelector("dialog[open]")) return;
+      e.preventDefault();
+      setMode("menu");
+    };
+    document.addEventListener("keydown", onShortcut);
+    return () => document.removeEventListener("keydown", onShortcut);
+  }, [mode]);
 
   useEffect(() => {
     if (mode !== "menu") return;
@@ -95,7 +125,7 @@ export default function PageHelp({ page, onHide }) {
   if (mode === "tour") {
     return createPortal(
       <Suspense fallback={<button className="help-loading" onClick={collapse}>{ru ? "Загрузка…" : "Loading…"}</button>}>
-        <PageTour page={page} title={title} lang={lang} onStop={collapse} />
+        <PageTour page={page} title={title} lang={lang} onStop={collapse} onComplete={handleComplete} />
       </Suspense>,
       document.body,
     );
@@ -114,18 +144,54 @@ export default function PageHelp({ page, onHide }) {
             <div className="help-heading">
               <GraduationCap size={26} weight="duotone" aria-hidden />
               <div>
-                <span>{ru ? "Обучение" : "Page tour"}</span>
+                <div className="help-kicker">
+                  <span>{ru ? "Обучение" : "Page tour"}</span>
+                  {pageDone && (
+                    <span className="help-done-badge">
+                      <CheckCircle size={13} weight="fill" aria-hidden />
+                      {ru ? "Пройдено" : "Done"}
+                    </span>
+                  )}
+                </div>
                 <h2>{title}</h2>
               </div>
               <button onClick={collapse} className="help-collapse" aria-label={ru ? "Свернуть" : "Collapse"}>
                 <CaretDown size={16} aria-hidden />
               </button>
             </div>
+            {trackProgress && (
+              <div className="help-progress">
+                <div className="help-progress-row">
+                  <span>
+                    {ru
+                      ? `Пройдено: ${completed.length} из ${TOUR_PAGES.length}`
+                      : `Completed: ${completed.length} of ${TOUR_PAGES.length}`}
+                  </span>
+                  {completed.length > 0 && (
+                    <button type="button" className="help-reset" onClick={handleResetProgress}>
+                      {ru ? "Сбросить" : "Reset"}
+                    </button>
+                  )}
+                </div>
+                <div className="help-progress-track" aria-hidden>
+                  <div style={{ transform: `scaleX(${completed.length / TOUR_PAGES.length})` }} />
+                </div>
+              </div>
+            )}
             <button ref={start} className="help-primary" onClick={() => setMode("tour")}>
-              <Play size={16} weight="fill" aria-hidden />
-              {ru ? "Пройти обучение по странице" : "Start this page tour"}
+              {pageDone ? (
+                <ArrowCounterClockwise size={16} weight="bold" aria-hidden />
+              ) : (
+                <Play size={16} weight="fill" aria-hidden />
+              )}
+              {pageDone
+                ? (ru ? "Пройти ещё раз" : "Replay this page tour")
+                : (ru ? "Пройти обучение по странице" : "Start this page tour")}
             </button>
             <button className="help-secondary" onClick={() => setMode("confirm")}>{ru ? "Закрыть" : "Close"}</button>
+            <p className="help-shortcuts" aria-hidden>
+              <kbd>?</kbd> {ru ? "меню" : "menu"} · <kbd>←</kbd> <kbd>→</kbd> {ru ? "шаги" : "steps"} · <kbd>Esc</kbd> {ru ? "выход" : "exit"}
+            </p>
           </div>
         )}
       </div>

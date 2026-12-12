@@ -4,7 +4,8 @@ Use the launcher in the bottom right corner of the current page. The tour descri
 
 - **Close** opens a confirmation dialog. Closing without selecting the checkbox collapses the menu.
 - Hiding the button stores `bormostats_hide_page_tours` in this browser. Sign in and open **Settings** in the sidebar to restore it.
-- Use the arrow keys to navigate or Escape to exit.
+- Completed page tours are stored locally in `bormostats_completed_tours` (no PII) and can be reset from the tour menu.
+- Press `?` outside text inputs to open the tour menu, arrow keys to navigate steps, or `Escape` to exit.
 
 ## Adding a step
 

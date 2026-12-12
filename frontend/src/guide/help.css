@@ -86,6 +86,69 @@
   flex-shrink: 0;
 }
 .help-heading span { color: var(--color-on-surface-variant); font-size: 12px; }
+.help-kicker { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.help-done-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  padding: 1px 7px;
+  border-radius: 999px;
+  background: var(--color-success-container);
+  color: var(--color-success);
+  font-size: 11px;
+  font-weight: 700;
+}
+.help-progress {
+  display: grid;
+  gap: 6px;
+  margin-bottom: 4px;
+}
+.help-progress-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 12px;
+  color: var(--color-on-surface-variant);
+}
+.page-help .help-reset {
+  padding: 2px 6px;
+  font-size: 11px;
+  font-weight: 650;
+  border-radius: 6px;
+  color: var(--color-primary);
+}
+.page-help .help-reset:hover { background: var(--color-surface-container-low); }
+.help-progress-track {
+  height: 4px;
+  border-radius: 999px;
+  background: var(--color-surface-container);
+  overflow: hidden;
+}
+.help-progress-track > div {
+  height: 100%;
+  background: var(--color-primary);
+  border-radius: inherit;
+  transform-origin: left center;
+  transition: transform .35s var(--help-ease);
+}
+.help-shortcuts {
+  margin: 2px 0 0;
+  text-align: center;
+  font-size: 11px;
+  color: var(--color-on-surface-variant);
+}
+.help-shortcuts kbd {
+  display: inline-block;
+  padding: 0 4px;
+  border-radius: 4px;
+  border: 1px solid var(--color-outline-variant);
+  background: var(--color-surface-container-low);
+  font-family: var(--font-mono);
+  font-size: 10px;
+  line-height: 1.5;
+  color: var(--color-on-surface);
+}
 .help-heading h2 { font-size: 16px; font-weight: 800; line-height: 1.25; }
 .help-heading > div { min-width: 0; }
 .help-menu h2 { overflow-wrap: anywhere; }

@@ -58,7 +58,8 @@ function StepProgress({ lang, index, total }) {
     const direction = Math.sign(index - previous.current);
     previous.current = index;
     if (reducedMotion()) return;
-    const card = marker.current.closest(".guide-popover");
+    const card = marker.current?.closest(".guide-popover");
+    if (!card) return;
     const entry = card.animate([
       { opacity: 0, transform: `translate(${direction * 14}px, 9px)` },
       { opacity: 1, transform: "none" },
@@ -68,18 +69,22 @@ function StepProgress({ lang, index, total }) {
 
   // The tour lives outside #root. Keep keyboard focus on its controls.
   useEffect(() => {
-    const card = marker.current.closest(".guide-popover");
+    const card = marker.current?.closest(".guide-popover");
+    if (!card) return;
     card.setAttribute("role", "dialog");
     card.setAttribute("aria-modal", "true");
     card.setAttribute("aria-labelledby", "tour-title");
     card.setAttribute("aria-describedby", "tour-description");
-    card.querySelector(".guide-popover-title").id = "tour-title";
-    card.querySelector(".guide-popover-content").id = "tour-description";
-    card.querySelector(".guide-popover-close-btn").setAttribute("aria-label", lang === "ru" ? "Завершить обучение" : "End tour");
-    card.querySelector(".step-next").focus({ preventScroll: true });
+    const titleEl = card.querySelector(".guide-popover-title");
+    if (titleEl) titleEl.id = "tour-title";
+    const contentEl = card.querySelector(".guide-popover-content");
+    if (contentEl) contentEl.id = "tour-description";
+    card.querySelector(".guide-popover-close-btn")?.setAttribute("aria-label", lang === "ru" ? "Завершить обучение" : "End tour");
+    card.querySelector(".step-next")?.focus({ preventScroll: true });
     function cycle(e) {
       if (e.key !== "Tab") return;
       const buttons = card.querySelectorAll("button");
+      if (!buttons.length) return;
       const first = buttons[0];
       const last = buttons[buttons.length - 1];
       if (document.activeElement === (e.shiftKey ? first : last)) {
@@ -97,20 +102,22 @@ function StepProgress({ lang, index, total }) {
   );
 }
 
-export default function PageTour({ page, title, lang, onStop }) {
+export default function PageTour({ page, title, lang, onStop, onComplete }) {
   const [tour, setTour] = useState(null);
+  const onStopRef = useRef(onStop);
+  onStopRef.current = onStop;
   useEffect(() => {
     // Also allow Escape while the next target is still being measured.
     const escape = (event) => {
-      if (event.key === "Escape") onStop();
+      if (event.key === "Escape") onStopRef.current();
     };
     document.addEventListener("keydown", escape);
     return () => document.removeEventListener("keydown", escape);
-  }, [onStop]);
+  }, []);
 
   useEffect(() => {
     const root = document.getElementById("root");
-    root.inert = true;
+    if (root) root.inert = true;
     const deadline = Date.now() + 3500;
     let timer;
     function prepare() {
@@ -121,19 +128,28 @@ export default function PageTour({ page, title, lang, onStop }) {
         timer = setTimeout(prepare, 100);
         return;
       }
-      setTour(makeTour(page, title, lang));
+      const built = makeTour(page, title, lang);
+      if (!built.steps.length) {
+        onStopRef.current();
+        return;
+      }
+      setTour(built);
     }
     prepare();
     return () => {
       clearTimeout(timer);
-      root.inert = false;
+      if (root) root.inert = false;
     };
   }, [page, title, lang]);
 
   if (!tour) return <button className="help-loading" onClick={onStop}>{lang === "ru" ? "Загрузка…" : "Loading…"}</button>;
+  const lastStepId = tour.steps[tour.steps.length - 1]?.id;
   return (
     <Guide
       isActive tour={tour} steps={tour.steps} onStop={onStop}
+      onNext={(stepId) => {
+        if (stepId && stepId === lastStepId) onComplete?.();
+      }}
       stageRadius={12} stagePadding={5} disableActiveInteraction animate={false}
       popoverClass="page-tour" progressText={lang === "ru" ? "{{current}} из {{total}}" : "{{current}} of {{total}}"}
       overlayClass="page-tour-overlay" onDeselected={moveSpotlight}
