@@ -140,9 +140,7 @@ class _FakeAdvertV3:
         self.pages = pages
         self.calls: list[dict[str, Any]] = []
 
-    def get(
-        self, path: str, headers: dict[str, str], params: dict[str, Any] | None = None
-    ) -> Any:
+    def get(self, path: str, headers: dict[str, str], params: dict[str, Any] | None = None) -> Any:
         assert path == endpoints.ADVERT_LIST_PATH
         assert headers == {"Authorization": "p"}
         params = params or {}
