@@ -6,6 +6,7 @@ import csv
 import io
 import json
 import time
+import xml.etree.ElementTree as ET
 import zipfile
 from contextlib import suppress
 from datetime import date, datetime, timedelta
@@ -30,6 +31,71 @@ def _items(payload: Any, *keys: str) -> list[dict[str, Any]]:
             return []
         current = current.get(key)
     return [row for row in current if isinstance(row, dict)] if isinstance(current, list) else []
+
+
+def read_xlsx_sheets(content: bytes) -> dict[str, list[dict[str, Any]]]:
+    """Parse an XLSX workbook into {sheet_name: [row_dict, ...]}, skipping YM metadata headers."""
+    ns = {
+        "m": "http://schemas.openxmlformats.org/spreadsheetml/2006/main",
+        "r": "http://schemas.openxmlformats.org/officeDocument/2006/relationships",
+    }
+    main_t = "{http://schemas.openxmlformats.org/spreadsheetml/2006/main}t"
+    rel_id_attr = "{http://schemas.openxmlformats.org/officeDocument/2006/relationships}id"
+    out: dict[str, list[dict[str, Any]]] = {}
+    with zipfile.ZipFile(io.BytesIO(content)) as z:
+        sst: list[str] = []
+        if "xl/sharedStrings.xml" in z.namelist():
+            for si in ET.fromstring(z.read("xl/sharedStrings.xml")).findall("m:si", ns):
+                sst.append("".join(t.text or "" for t in si.iter(main_t)))
+        wb = ET.fromstring(z.read("xl/workbook.xml"))
+        rels = ET.fromstring(z.read("xl/_rels/workbook.xml.rels"))
+        rmap = {r.attrib["Id"]: r.attrib["Target"] for r in rels}
+        for sh in wb.findall(".//m:sheet", ns):
+            name = sh.attrib["name"]
+            rid = sh.attrib[rel_id_attr]
+            root = ET.fromstring(z.read("xl/" + rmap[rid].lstrip("/")))
+            raw_rows: list[dict[str, str]] = []
+            for row in root.findall(".//m:sheetData/m:row", ns):
+                vals: dict[str, str] = {}
+                for c in row.findall("m:c", ns):
+                    col = "".join(ch for ch in c.attrib["r"] if ch.isalpha())
+                    t = c.attrib.get("t")
+                    v = c.find("m:v", ns)
+                    if v is not None and v.text is not None:
+                        vals[col] = sst[int(v.text)] if t == "s" else v.text
+                    else:
+                        is_el = c.find("m:is", ns)
+                        if is_el is not None:
+                            vals[col] = "".join(x.text or "" for x in is_el.iter(main_t))
+                if vals:
+                    raw_rows.append(vals)
+            # Find the table header row (first row with >= 5 columns & 'ID' or 'Тип' or 'Номер')
+            h_idx = next(
+                (
+                    i
+                    for i, r in enumerate(raw_rows)
+                    if len(r) >= 5
+                    and any(
+                        tok in str(v)
+                        for v in r.values()
+                        for tok in ("ID бизнес-аккаунта", "Тип транзакции", "Номер заказа", "SKU")
+                    )
+                ),
+                None,
+            )
+            if h_idx is None:
+                out[name] = []
+                continue
+            headers = dict(raw_rows[h_idx])
+            start = h_idx + 1
+            if start < len(raw_rows) and "A" not in raw_rows[start]:
+                for col_k, col_v in raw_rows[start].items():
+                    headers.setdefault(col_k, col_v)
+                start += 1
+            out[name] = [
+                {headers[k]: v for k, v in r.items() if k in headers} for r in raw_rows[start:]
+            ]
+    return out
 
 
 class YmClient:
@@ -299,6 +365,7 @@ class YmClient:
         *,
         timeout_seconds: float = 900,
         output_format: str = "CSV",
+        sheet_name: str | None = None,
     ) -> list[dict[str, Any]]:
         orig_max_attempts = getattr(self.http, "max_attempts", 5)
         if hasattr(self.http, "max_attempts"):
@@ -343,12 +410,77 @@ class YmClient:
                             " or file"
                         )
                     return rows
-                return self._download_report(url, output_format, report_type=report_type)
+                return self._download_report(
+                    url, output_format, report_type=report_type, sheet_name=sheet_name
+                )
+            time.sleep(self.report_poll_seconds)
+        raise TimeoutError(f"Yandex Market report {report_id} did not finish before timeout")
+
+    def generate_and_fetch_multisheet_report(
+        self,
+        report_type: str,
+        body: dict[str, Any],
+        *,
+        timeout_seconds: float = 900,
+    ) -> dict[str, list[dict[str, Any]]]:
+        """Request a multi-sheet FILE (XLSX) report such as united-marketplace-services."""
+        orig_max_attempts = getattr(self.http, "max_attempts", 5)
+        if hasattr(self.http, "max_attempts"):
+            self.http.max_attempts = min(orig_max_attempts, 2)
+        try:
+            payload = self._post(
+                endpoints.REPORT_GENERATE_PATH.format(report_type=report_type),
+                body,
+                params={"format": "FILE"},
+            )
+        finally:
+            if hasattr(self.http, "max_attempts"):
+                self.http.max_attempts = orig_max_attempts
+        if not isinstance(payload, dict) or payload.get("status") == "ERROR":
+            raise ValueError(f"Yandex Market {report_type} report creation response is malformed")
+        result = payload.get("result", payload)
+        if not isinstance(result, dict):
+            raise ValueError(f"Yandex Market {report_type} report creation result is malformed")
+        report_id = str(result.get("reportId") or result.get("id") or "")
+        if not report_id:
+            raise RuntimeError(f"Yandex Market {report_type} report response has no report id")
+        deadline = time.monotonic() + timeout_seconds
+        while time.monotonic() < deadline:
+            info = self.http.get(
+                endpoints.REPORT_INFO_PATH.format(report_id=report_id), headers=self._headers()
+            )
+            if not isinstance(info, dict) or info.get("status") == "ERROR":
+                raise ValueError(f"Yandex Market report {report_id} status response is malformed")
+            report = info.get("result", info)
+            if not isinstance(report, dict):
+                raise ValueError(f"Yandex Market report {report_id} status is malformed")
+            status = str(report.get("status") or "").upper()
+            if status in {"FAILED", "ERROR"}:
+                raise RuntimeError(f"Yandex Market report {report_id} failed: {report}")
+            if status == "DONE":
+                url = str(report.get("file") or report.get("url") or "")
+                if not url:
+                    return {}
+                validate_outbound_url(url, resolve=False)
+                resp = httpx.get(url, timeout=120)
+                resp.raise_for_status()
+                raw_bytes = resp.content
+                if zipfile.is_zipfile(io.BytesIO(raw_bytes)):
+                    with zipfile.ZipFile(io.BytesIO(raw_bytes)) as z:
+                        if "xl/workbook.xml" in z.namelist():
+                            return read_xlsx_sheets(raw_bytes)
+                        xlsx_names = [n for n in z.namelist() if n.lower().endswith(".xlsx")]
+                        merged: dict[str, list[dict[str, Any]]] = {}
+                        for xn in xlsx_names:
+                            for sname, srows in read_xlsx_sheets(z.read(xn)).items():
+                                merged.setdefault(sname, []).extend(srows)
+                        return merged
+                return {}
             time.sleep(self.report_poll_seconds)
         raise TimeoutError(f"Yandex Market report {report_id} did not finish before timeout")
 
     def _download_report(
-        self, url: str, output_format: str, *, report_type: str = ""
+        self, url: str, output_format: str, *, report_type: str = "", sheet_name: str | None = None
     ) -> list[dict[str, Any]]:
         validate_outbound_url(url, resolve=False)
         response: httpx.Response | None = None
@@ -374,8 +506,9 @@ class YmClient:
         files: list[bytes] = [content]
         if zipfile.is_zipfile(io.BytesIO(content)):
             with zipfile.ZipFile(io.BytesIO(content)) as archive:
-                sheet = {
+                sheet = sheet_name or {
                     "united-netting": "transaction_date",
+                    "united-netting-bonuses": "netting_bonuses",
                     "shows-sales": "sales_funnel_report",
                     "shows-boost": "business_shows_boost_consolidated_campaigns",
                 }.get(report_type)

@@ -46,6 +46,8 @@ TRUNCATE_TABLES = (
     "raw_ym_funnel",
     "raw_ym_ads",
     "raw_ym_finance",
+    "raw_ym_netting_bonuses",
+    "raw_ym_marketplace_services",
     "raw_ym_campaigns",
     "sys_watermarks",
     "sys_task_runs",

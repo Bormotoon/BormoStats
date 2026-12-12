@@ -24,7 +24,7 @@ from common.article_economics import (
     metric_row,
     number,
 )
-from common.finance import classify_ym_finance
+from common.finance import classify_ym_finance, classify_ym_netting_contour
 from common.ozon_buyouts import parse_buyouts
 from common.pnl_tax import is_tax_applicable
 
@@ -34,6 +34,46 @@ _REF_IMG_PATH = Path(__file__).resolve().parents[3] / "common" / "economics_refe
 REFERENCE_IMAGES: dict[str, str] = (
     json.loads(_REF_IMG_PATH.read_text(encoding="utf-8")) if _REF_IMG_PATH.is_file() else {}
 )
+
+
+def _extract_ym_comm_subtypes(
+    comm_arr_raw: str | list[Any] | None,
+) -> dict[str, tuple[Decimal, bool]]:
+    """Extract per-type (amount, is_estimated) from YM order_stats commissions JSON.
+
+    Preserves 0 and negative values when `actual` is not None (never uses `> 0`).
+    """
+    if not comm_arr_raw:
+        return {}
+    if isinstance(comm_arr_raw, str):
+        try:
+            parsed = json.loads(comm_arr_raw)
+        except Exception:
+            return {}
+    else:
+        parsed = comm_arr_raw
+    if not isinstance(parsed, list):
+        return {}
+    out: dict[str, tuple[Decimal, bool]] = {}
+    for entry in parsed:
+        if not isinstance(entry, dict):
+            continue
+        ctype = str(entry.get("type") or "").strip().upper()
+        if not ctype:
+            continue
+        actual = entry.get("actual")
+        predicted = entry.get("predicted")
+        if actual is not None:
+            val = number(actual)
+            is_est = False
+        elif predicted is not None:
+            val = number(predicted)
+            is_est = True
+        else:
+            continue
+        prev_val, prev_est = out.get(ctype, (ZERO, False))
+        out[ctype] = (prev_val + val, prev_est or is_est)
+    return out
 
 
 class ArticleEconomicsService:
@@ -870,15 +910,25 @@ class ArticleEconomicsService:
         ym_unattributed_ops: dict[str, dict[str, Decimal]] = defaultdict(
             lambda: defaultdict(lambda: ZERO)
         )
+        ym_sku_bonus_accrued: dict[tuple[str, str], Decimal] = defaultdict(lambda: ZERO)
+        ym_sku_bonus_netted: dict[tuple[str, str], Decimal] = defaultdict(lambda: ZERO)
+        ym_sku_estimated: dict[tuple[str, str], bool] = defaultdict(bool)
+        ym_sku_status_reason: dict[tuple[str, str], str] = {}
+        ym_sku_has_netting_coverage: dict[tuple[str, str], bool] = defaultdict(bool)
+        ym_sku_has_after_netting_fin: dict[tuple[str, str], bool] = defaultdict(bool)
+        ym_sku_unconfirmed_netting: dict[tuple[str, str], bool] = defaultdict(bool)
 
         if ym_accounts:
             ym_params = {**params, "ym_accounts": ym_accounts}
 
-            # Build offer_id -> product_id lookup for YM finance attribution
+            # Build canonical offer_id <-> sku_key lookup for YM (merges duplicate pids like AS801)
             ym_offer_to_sku: dict[tuple[str, str], str] = {}
+            ym_pid_to_sku: dict[tuple[str, str], str] = {}
             for (c_mp, c_aid, c_pid), card in cards.items():
                 if c_mp == "ym" and card.get("offer_id"):
-                    ym_offer_to_sku[(c_aid, str(card["offer_id"]).strip())] = str(c_pid)
+                    off = str(card["offer_id"]).strip()
+                    ym_offer_to_sku[(c_aid, off)] = str(c_pid)
+                    ym_pid_to_sku[(c_aid, str(c_pid))] = str(c_pid)
             try:
                 map_rows = self.ch.query(
                     "SELECT account_id, offer_id, market_sku FROM raw_ym_offer_mappings FINAL"
@@ -887,133 +937,44 @@ class ArticleEconomicsService:
                 ).result_rows
                 for m_aid, m_offer, m_sku in map_rows:
                     if m_offer and m_sku and int(m_sku or 0) > 0:
-                        ym_offer_to_sku.setdefault((str(m_aid), str(m_offer).strip()), str(m_sku))
+                        aid_s, off_s, pid_s = str(m_aid), str(m_offer).strip(), str(m_sku)
+                        ym_offer_to_sku.setdefault((aid_s, off_s), pid_s)
+                        ym_pid_to_sku.setdefault((aid_s, pid_s), ym_offer_to_sku[(aid_s, off_s)])
             except Exception:
                 LOGGER.debug(
                     "article_economics_ym_offer_mappings_unavailable", accounts=ym_accounts
                 )
 
-            # Build order_id -> [(sku, seller_rev)] lookup for order-level YM finance attribution
-            ym_order_items: dict[tuple[str, str], list[tuple[str, Decimal]]] = defaultdict(list)
-            try:
-                oi_rows = self.ch.query(
-                    "SELECT account_id, order_id, product_id,"
-                    " sum(price_gross * qty) AS rev"
-                    " FROM stg_sales FINAL"
-                    " WHERE marketplace = 'ym' AND account_id IN {ym_accounts:Array(String)}"
-                    " AND is_return = 0 AND order_id IS NOT NULL"
-                    " GROUP BY account_id, order_id, product_id",
-                    parameters=ym_params,
-                ).result_rows
-                for oi_aid, oi_oid, oi_pid, oi_rev in oi_rows:
-                    ym_order_items[(str(oi_aid), str(oi_oid))].append(
-                        (str(oi_pid), Decimal(str(oi_rev or 0)))
+            def _canon_ym_sku(aid_v: str, offer_v: str | None, pid_v: str | None) -> str:
+                off_s = str(offer_v or "").strip()
+                pid_s = str(pid_v or "").strip()
+                if off_s:
+                    canon = ym_offer_to_sku.get((aid_v, off_s))
+                    if canon:
+                        if pid_s:
+                            ym_pid_to_sku.setdefault((aid_v, pid_s), canon)
+                        return canon
+                    canon = pid_s or off_s
+                    ym_offer_to_sku[(aid_v, off_s)] = canon
+                    if pid_s:
+                        ym_pid_to_sku[(aid_v, pid_s)] = canon
+                    cards.setdefault(
+                        ("ym", aid_v, canon),
+                        {
+                            "marketplace": "ym",
+                            "account_id": aid_v,
+                            "product_id": canon,
+                            "offer_id": off_s,
+                            "title": off_s,
+                            "image_url": None,
+                        },
                     )
-            except Exception:
-                LOGGER.debug("article_economics_ym_order_items_unavailable", accounts=ym_accounts)
+                    return canon
+                if pid_s:
+                    return ym_pid_to_sku.get((aid_v, pid_s), pid_s)
+                return "unallocated"
 
-            # Load raw_ym_finance operations directly for covered days
-            ym_finance_days: dict[str, set[date]] = defaultdict(set)
-            ym_finance_fee_days: dict[str, set[date]] = defaultdict(set)
-            ym_finance_fee_skus: dict[tuple[str, date], set[str]] = defaultdict(set)
-            ym_fin_sku_marketing: dict[str, Decimal] = defaultdict(lambda: ZERO)
-            ym_fin_unalloc_marketing: dict[str, Decimal] = defaultdict(lambda: ZERO)
-            ym_finance_rows_by_acc: dict[str, int] = defaultdict(int)
-            ym_fin_ops_sql = (
-                "SELECT account_id, transaction_id, event_date, order_id, offer_id,"
-                " transaction_type, service_type, amount, payout"
-                " FROM raw_ym_finance FINAL"
-                " WHERE account_id IN {ym_accounts:Array(String)}"
-                " AND event_date BETWEEN {start:Date} AND {stop:Date}"
-            )
-            ym_fin_cat_map = {
-                "commission": "commission",
-                "acquiring": "acquiring",
-                "logistics": "logistics",
-                "reverse_logistics": "reverse_logistics",
-                "storage": "storage",
-                "acceptance": "other_services",
-                "penalties": "other_services",
-            }
-            try:
-                for r in self.ch.query(ym_fin_ops_sql, parameters=ym_params).named_results():
-                    aid_val = str(r["account_id"])
-                    ev_d = r["event_date"]
-                    if isinstance(ev_d, str):
-                        ev_d = date.fromisoformat(ev_d[:10])
-                    ym_finance_days[aid_val].add(ev_d)
-                    ym_finance_rows_by_acc[aid_val] += 1
-                    tx_type = str(r.get("transaction_type") or "")
-                    svc_type = str(r.get("service_type") or "")
-                    cat = classify_ym_finance(tx_type, svc_type)
-                    if cat == "payouts":
-                        continue
-                    amt = Decimal(str(r.get("amount") or 0))
-                    engines[("ym", aid_val)].operations += 1
-                    if cat in {"sales", "returns"}:
-                        # Sales/returns revenue & qty come from stg_sales
-                        continue
-                    exp_field = ym_fin_cat_map.get(cat)
-                    if exp_field is None:
-                        lower_txt = f"{svc_type} {tx_type}".lower()
-                        if any(
-                            tok in lower_txt
-                            for tok in ("boost", "буст", "продвиж", "маркетинг", "отзыв", "реклам")
-                        ):
-                            exp_field = "marketing"
-                        elif "компенс" in lower_txt or "compensation" in lower_txt:
-                            exp_field = "compensation"
-                        else:
-                            exp_field = "other_accruals"
-                    offer_str = str(r.get("offer_id") or "").strip()
-                    signed_expense = -amt
-                    is_fee_cat = cat in {"commission", "acquiring", "logistics"}
-                    if is_fee_cat:
-                        ym_finance_fee_days[aid_val].add(ev_d)
-                    if offer_str:
-                        sku_key = ym_offer_to_sku.get((aid_val, offer_str), offer_str)
-                        engines[("ym", aid_val)].rows[sku_key][exp_field] += signed_expense
-                        engines[("ym", aid_val)].raw_total += amt
-                        if is_fee_cat:
-                            ym_finance_fee_skus[(aid_val, ev_d)].add(sku_key)
-                        if exp_field == "marketing":
-                            ym_fin_sku_marketing[aid_val] += signed_expense
-                    elif r.get("order_id") is not None and (
-                        order_skus := ym_order_items.get((aid_val, str(r["order_id"])))
-                    ):
-                        if len(order_skus) == 1:
-                            sku_key = order_skus[0][0]
-                            engines[("ym", aid_val)].rows[sku_key][exp_field] += signed_expense
-                            if is_fee_cat:
-                                ym_finance_fee_skus[(aid_val, ev_d)].add(sku_key)
-                        else:
-                            weights = [w for _, w in order_skus]
-                            for (sku_k, _), part in zip(
-                                order_skus, allocate(signed_expense, weights), strict=True
-                            ):
-                                engines[("ym", aid_val)].rows[sku_k][exp_field] += part
-                                if is_fee_cat:
-                                    ym_finance_fee_skus[(aid_val, ev_d)].add(sku_k)
-                        engines[("ym", aid_val)].raw_total += amt
-                        if exp_field == "marketing":
-                            ym_fin_sku_marketing[aid_val] += signed_expense
-                    else:
-                        engines[("ym", aid_val)].rows["unallocated"][exp_field] += signed_expense
-                        engines[("ym", aid_val)].raw_total += amt
-                        if exp_field == "marketing":
-                            ym_fin_unalloc_marketing[aid_val] += signed_expense
-                        op_label = f"{svc_type or tx_type or 'Прочее'} ({ev_d.isoformat()})"
-                        ym_unattributed_ops[aid_val][op_label] += signed_expense
-            except Exception:
-                LOGGER.exception(
-                    "article_economics_ym_finance_ops_failed",
-                    organization_id=self.org,
-                    accounts=ym_accounts,
-                )
-                msg = "Не удалось загрузить финансовые операции Яндекс Маркета (raw_ym_finance)."
-                warnings.append(msg)
-                errors.append(msg)
-
+            # 1. Load order-level YM sales without collapsing order_id before coverage checks
             ym_sales_sql = """WITH ym_os_rows AS (
               SELECT
                 s.account_id AS account_id,
@@ -1073,14 +1034,16 @@ class ArticleEconomicsService:
                   JSONExtractArrayRaw(s.payload, 'order', 'commissions'),
                   JSONExtractArrayRaw(s.payload, 'commissions')
                 ) AS comm_arr,
-                coalesce(
+                if(
+                  s.fee IS NOT NULL,
                   s.fee,
-                  nullIf(
+                  if(
+                    arrayExists(c -> JSONExtractString(c, 'type') = 'FEE', comm_arr),
                     arraySum(
                       c -> if(
                         JSONExtractString(c, 'type') = 'FEE',
                         if(
-                          JSONExtract(c, 'actual', 'Nullable(Float64)') > 0,
+                          JSONExtract(c, 'actual', 'Nullable(Float64)') IS NOT NULL,
                           JSONExtractFloat(c, 'actual'),
                           JSONExtractFloat(c, 'predicted')
                         ),
@@ -1088,17 +1051,22 @@ class ArticleEconomicsService:
                       ),
                       comm_arr
                     ) * rev_share,
-                    0
+                    CAST(NULL AS Nullable(Float64))
                   )
                 ) AS eff_fee,
-                coalesce(
+                if(
+                  s.acquiring IS NOT NULL,
                   s.acquiring,
-                  nullIf(
+                  if(
+                    arrayExists(
+                      c -> JSONExtractString(c, 'type') IN ('AGENCY', 'PAYMENT_TRANSFER'),
+                      comm_arr
+                    ),
                     arraySum(
                       c -> if(
                         JSONExtractString(c, 'type') IN ('AGENCY', 'PAYMENT_TRANSFER'),
                         if(
-                          JSONExtract(c, 'actual', 'Nullable(Float64)') > 0,
+                          JSONExtract(c, 'actual', 'Nullable(Float64)') IS NOT NULL,
                           JSONExtractFloat(c, 'actual'),
                           JSONExtractFloat(c, 'predicted')
                         ),
@@ -1106,12 +1074,24 @@ class ArticleEconomicsService:
                       ),
                       comm_arr
                     ) * rev_share,
-                    0
+                    CAST(NULL AS Nullable(Float64))
                   )
                 ) AS eff_acquiring,
-                coalesce(
+                if(
+                  s.logistics IS NOT NULL,
                   s.logistics,
-                  nullIf(
+                  if(
+                    arrayExists(
+                      c -> JSONExtractString(c, 'type') IN (
+                        'DELIVERY_TO_CUSTOMER',
+                        'EXPRESS_DELIVERY_TO_CUSTOMER',
+                        'SORTING',
+                        'INTAKE_SORTING',
+                        'CROSSREGIONAL_DELIVERY',
+                        'AGENCY_COMMISSION_3PL'
+                      ),
+                      comm_arr
+                    ),
                     arraySum(
                       c -> if(
                         JSONExtractString(c, 'type') IN (
@@ -1123,7 +1103,7 @@ class ArticleEconomicsService:
                           'AGENCY_COMMISSION_3PL'
                         ),
                         if(
-                          JSONExtract(c, 'actual', 'Nullable(Float64)') > 0,
+                          JSONExtract(c, 'actual', 'Nullable(Float64)') IS NOT NULL,
                           JSONExtractFloat(c, 'actual'),
                           JSONExtractFloat(c, 'predicted')
                         ),
@@ -1131,9 +1111,10 @@ class ArticleEconomicsService:
                       ),
                       comm_arr
                     ) * rev_share,
-                    0
+                    CAST(NULL AS Nullable(Float64))
                   )
-                ) AS eff_logistics
+                ) AS eff_logistics,
+                s.payload AS os_payload
               FROM raw_ym_order_stats AS s FINAL
               LEFT JOIN raw_ym_orders AS o FINAL
                 ON o.account_id = s.account_id
@@ -1144,64 +1125,13 @@ class ArticleEconomicsService:
             SELECT
               s.day AS day,
               s.account_id AS account_id,
-              s.product_id AS product_id,
-              sumIf(s.qty, s.is_return = 0) AS sales_qty,
-              sumIf(s.price_gross * s.qty, s.is_return = 0) AS sales_rub,
-              sumIf(
-                coalesce(
-                  nullIf(s.buyer_price, 0),
-                  nullIf(os.buyer_price, 0),
-                  nullIf(JSONExtractFloat(s.meta_json, 'item', 'buyerPrice'), 0),
-                  nullIf(JSONExtractFloat(s.meta_json, 'raw', 'item', 'buyerPrice'), 0),
-                  nullIf(
-                    arraySum(
-                      pr -> if(
-                        upperUTF8(JSONExtractString(pr, 'type')) = 'BUYER',
-                        if(
-                          JSONExtract(pr, 'costPerItem', 'Nullable(Float64)') IS NOT NULL,
-                          JSONExtractFloat(pr, 'costPerItem'),
-                          JSONExtractFloat(pr, 'total') / greatest(abs(s.qty), 1)
-                        ),
-                        0
-                      ),
-                      if(
-                        JSONLength(s.meta_json, 'item', 'prices') > 0,
-                        JSONExtractArrayRaw(s.meta_json, 'item', 'prices'),
-                        JSONExtractArrayRaw(s.meta_json, 'raw', 'item', 'prices')
-                      )
-                    ),
-                    0
-                  ),
-                  nullIf(o.buyer_price, 0)
-                ) * s.qty,
-                s.is_return = 0 AND coalesce(
-                  nullIf(s.buyer_price, 0),
-                  nullIf(os.buyer_price, 0),
-                  nullIf(JSONExtractFloat(s.meta_json, 'item', 'buyerPrice'), 0),
-                  nullIf(JSONExtractFloat(s.meta_json, 'raw', 'item', 'buyerPrice'), 0),
-                  nullIf(
-                    arraySum(
-                      pr -> if(
-                        upperUTF8(JSONExtractString(pr, 'type')) = 'BUYER',
-                        if(
-                          JSONExtract(pr, 'costPerItem', 'Nullable(Float64)') IS NOT NULL,
-                          JSONExtractFloat(pr, 'costPerItem'),
-                          JSONExtractFloat(pr, 'total') / greatest(abs(s.qty), 1)
-                        ),
-                        0
-                      ),
-                      if(
-                        JSONLength(s.meta_json, 'item', 'prices') > 0,
-                        JSONExtractArrayRaw(s.meta_json, 'item', 'prices'),
-                        JSONExtractArrayRaw(s.meta_json, 'raw', 'item', 'prices')
-                      )
-                    ),
-                    0
-                  ),
-                  nullIf(o.buyer_price, 0)
-                ) IS NOT NULL
-              ) AS buyer_sales_rub,
-              countIf(s.is_return = 0 AND coalesce(
+              ifNull(s.order_id, '') AS order_id,
+              ifNull(s.offer_id, '') AS offer_id,
+              toString(s.product_id) AS product_id,
+              s.is_return AS is_return,
+              s.qty AS qty,
+              s.price_gross AS price_gross,
+              coalesce(
                 nullIf(s.buyer_price, 0),
                 nullIf(os.buyer_price, 0),
                 nullIf(JSONExtractFloat(s.meta_json, 'item', 'buyerPrice'), 0),
@@ -1226,113 +1156,16 @@ class ArticleEconomicsService:
                   0
                 ),
                 nullIf(o.buyer_price, 0)
-              ) IS NULL) AS missing_buyer_sales,
-              sumIf(abs(s.qty), s.is_return = 1) AS returns_qty,
-              sumIf(s.price_gross * abs(s.qty), s.is_return = 1) AS returns_rub,
-              sumIf(
-                coalesce(
-                  nullIf(s.buyer_price, 0),
-                  nullIf(JSONExtractFloat(s.meta_json, 'item', 'buyerPrice'), 0),
-                  nullIf(JSONExtractFloat(s.meta_json, 'raw', 'item', 'buyerPrice'), 0),
-                  nullIf(
-                    arraySum(
-                      pr -> if(
-                        upperUTF8(JSONExtractString(pr, 'type')) = 'BUYER',
-                        if(
-                          JSONExtract(pr, 'costPerItem', 'Nullable(Float64)') IS NOT NULL,
-                          JSONExtractFloat(pr, 'costPerItem'),
-                          JSONExtractFloat(pr, 'total') / greatest(abs(s.qty), 1)
-                        ),
-                        0
-                      ),
-                      if(
-                        JSONLength(s.meta_json, 'item', 'prices') > 0,
-                        JSONExtractArrayRaw(s.meta_json, 'item', 'prices'),
-                        JSONExtractArrayRaw(s.meta_json, 'raw', 'item', 'prices')
-                      )
-                    ),
-                    0
-                  ),
-                  nullIf(o.buyer_price, 0)
-                ) * abs(s.qty),
-                s.is_return = 1 AND coalesce(
-                  nullIf(s.buyer_price, 0),
-                  nullIf(JSONExtractFloat(s.meta_json, 'item', 'buyerPrice'), 0),
-                  nullIf(JSONExtractFloat(s.meta_json, 'raw', 'item', 'buyerPrice'), 0),
-                  nullIf(
-                    arraySum(
-                      pr -> if(
-                        upperUTF8(JSONExtractString(pr, 'type')) = 'BUYER',
-                        if(
-                          JSONExtract(pr, 'costPerItem', 'Nullable(Float64)') IS NOT NULL,
-                          JSONExtractFloat(pr, 'costPerItem'),
-                          JSONExtractFloat(pr, 'total') / greatest(abs(s.qty), 1)
-                        ),
-                        0
-                      ),
-                      if(
-                        JSONLength(s.meta_json, 'item', 'prices') > 0,
-                        JSONExtractArrayRaw(s.meta_json, 'item', 'prices'),
-                        JSONExtractArrayRaw(s.meta_json, 'raw', 'item', 'prices')
-                      )
-                    ),
-                    0
-                  ),
-                  nullIf(o.buyer_price, 0)
-                ) IS NOT NULL
-              ) AS buyer_returns_rub,
-              countIf(s.is_return = 1 AND coalesce(
-                nullIf(s.buyer_price, 0),
-                nullIf(JSONExtractFloat(s.meta_json, 'item', 'buyerPrice'), 0),
-                nullIf(JSONExtractFloat(s.meta_json, 'raw', 'item', 'buyerPrice'), 0),
-                nullIf(
-                  arraySum(
-                    pr -> if(
-                      upperUTF8(JSONExtractString(pr, 'type')) = 'BUYER',
-                      if(
-                        JSONExtract(pr, 'costPerItem', 'Nullable(Float64)') IS NOT NULL,
-                        JSONExtractFloat(pr, 'costPerItem'),
-                        JSONExtractFloat(pr, 'total') / greatest(abs(s.qty), 1)
-                      ),
-                      0
-                    ),
-                    if(
-                      JSONLength(s.meta_json, 'item', 'prices') > 0,
-                      JSONExtractArrayRaw(s.meta_json, 'item', 'prices'),
-                      JSONExtractArrayRaw(s.meta_json, 'raw', 'item', 'prices')
-                    )
-                  ),
-                  0
-                ),
-                nullIf(o.buyer_price, 0)
-              ) IS NULL) AS missing_buyer_returns,
-              sumIf(
-                if(
-                  os.fee IS NOT NULL AND os.fee > 0,
-                  os.fee * (s.qty / if(os.os_qty > 0, os.os_qty, s.qty)),
-                  s.price_gross * s.qty * coalesce(p.commission_pct, 0) / 100.0
-                ),
-                s.is_return = 0
-              ) AS est_commission,
-              sumIf(
-                if(
-                  os.acquiring IS NOT NULL AND os.acquiring > 0,
-                  os.acquiring * (s.qty / if(os.os_qty > 0, os.os_qty, s.qty)),
-                  coalesce(p.acquiring_rub, 0) * s.qty
-                ),
-                s.is_return = 0
-              ) AS est_acquiring,
-              sumIf(
-                if(
-                  os.logistics IS NOT NULL AND os.logistics > 0,
-                  os.logistics * (s.qty / if(os.os_qty > 0, os.os_qty, s.qty)),
-                  coalesce(p.logistics_rub, 0) * s.qty
-                ),
-                s.is_return = 0
-              ) AS est_logistics,
-              any(p.commission_pct) AS commission_pct,
-              any(p.acquiring_rub) AS acquiring_rub,
-              any(p.logistics_rub) AS logistics_rub
+              ) AS eff_buyer_price,
+              os.os_qty AS os_qty,
+              os.rev_share AS os_rev_share,
+              os.fee AS os_fee,
+              os.acquiring AS os_acquiring,
+              os.logistics AS os_logistics,
+              os.comm_arr AS os_comm_arr,
+              p.commission_pct AS commission_pct,
+              p.acquiring_rub AS acquiring_rub,
+              p.logistics_rub AS logistics_rub
             FROM stg_sales AS s FINAL
             LEFT JOIN (
               SELECT
@@ -1340,10 +1173,12 @@ class ArticleEconomicsService:
                 order_id,
                 offer_id,
                 any(os_qty) AS os_qty,
+                any(rev_share) AS rev_share,
                 any(eff_buyer_price) AS buyer_price,
                 any(eff_fee) AS fee,
                 any(eff_acquiring) AS acquiring,
-                any(eff_logistics) AS logistics
+                any(eff_logistics) AS logistics,
+                any(comm_arr) AS comm_arr
               FROM ym_os_rows
               GROUP BY account_id, order_id, offer_id
             ) AS os
@@ -1379,77 +1214,30 @@ class ArticleEconomicsService:
               AND s.product_id = p.product_id
             WHERE s.marketplace = 'ym'
               AND s.account_id IN {ym_accounts:Array(String)}
-              AND s.day BETWEEN {start:Date} AND {stop:Date}
-            GROUP BY s.day, s.account_id, s.product_id"""
+              AND s.day BETWEEN {start:Date} AND {stop:Date}"""
+
+            ym_sale_rows: list[dict[str, Any]] = []
+            ym_sale_orders: set[tuple[str, str]] = set()
+            ym_order_items: dict[tuple[str, str], list[tuple[str, Decimal]]] = defaultdict(list)
+            ym_period_order_ids: set[str] = set()
             try:
                 for r in self.ch.query(ym_sales_sql, parameters=ym_params).named_results():
                     ym_orders_loaded = True
                     aid_val = str(r["account_id"])
-                    day_val = r["day"]
-                    if isinstance(day_val, str):
-                        day_val = date.fromisoformat(day_val[:10])
-                    has_real_fin = (
-                        str(r["product_id"]) in ym_finance_fee_skus.get((aid_val, day_val), set())
-                        or day_val in ym_finance_fee_days[aid_val]
-                    )
-                    comm_p = (
-                        Decimal(str(r.get("commission_pct") or 0)) if not has_real_fin else ZERO
-                    )
-                    acq_unit = (
-                        Decimal(str(r.get("acquiring_rub") or 0)) if not has_real_fin else ZERO
-                    )
-                    log_unit = (
-                        Decimal(str(r.get("logistics_rub") or 0)) if not has_real_fin else ZERO
-                    )
-                    if "sales_qty" in r or "returns_qty" in r:
-                        sales_q = Decimal(str(r.get("sales_qty") or 0))
-                        sales_rev = Decimal(str(r.get("sales_rub") or 0))
-                        ym_buyer_sales: Decimal | None = (
-                            Decimal(str(r.get("buyer_sales_rub") or 0))
-                            if int(r.get("missing_buyer_sales") or 0) == 0
-                            else None
-                        )
-                        returns_q = Decimal(str(r.get("returns_qty") or 0))
-                        returns_rev = Decimal(str(r.get("returns_rub") or 0))
-                        ym_buyer_returns: Decimal | None = (
-                            Decimal(str(r.get("buyer_returns_rub") or 0))
-                            if int(r.get("missing_buyer_returns") or 0) == 0
-                            else None
-                        )
-                    else:
-                        raw_q = Decimal(str(r.get("qty") or 0))
-                        raw_rev = Decimal(str(r.get("sales_rub") or 0))
-                        sales_q = raw_q if raw_q >= ZERO else ZERO
-                        sales_rev = raw_rev if raw_q >= ZERO else ZERO
-                        ym_buyer_sales = None
-                        returns_q = abs(raw_q) if raw_q < ZERO else ZERO
-                        returns_rev = abs(raw_rev) if raw_q < ZERO else ZERO
-                        ym_buyer_returns = None
-                    sale_comm = ZERO if has_real_fin else Decimal(str(r.get("est_commission") or 0))
-                    sale_acq = ZERO if has_real_fin else Decimal(str(r.get("est_acquiring") or 0))
-                    sale_log = ZERO if has_real_fin else Decimal(str(r.get("est_logistics") or 0))
-                    if sales_q > ZERO or sales_rev != ZERO:
-                        engines[("ym", aid_val)].add_standardized_sale(
-                            sku=str(r["product_id"]),
-                            qty=sales_q,
-                            revenue=sales_rev,
-                            buyer_revenue=ym_buyer_sales,
-                            commission=sale_comm,
-                            acquiring=sale_acq,
-                            logistics=sale_log,
-                        )
-                    if returns_q > ZERO or returns_rev != ZERO:
-                        engines[("ym", aid_val)].add_standardized_sale(
-                            sku=str(r["product_id"]),
-                            qty=-returns_q,
-                            revenue=-returns_rev,
-                            buyer_revenue=-ym_buyer_returns
-                            if ym_buyer_returns is not None
-                            else None,
-                            commission=-(returns_rev * comm_p / Decimal(100)),
-                            acquiring=ZERO,
-                            logistics=ZERO,
-                        )
+                    oid_val = str(r.get("order_id") or "").strip()
+                    off_val = str(r.get("offer_id") or "").strip()
+                    pid_val = str(r.get("product_id") or "").strip()
+                    sku_key = _canon_ym_sku(aid_val, off_val, pid_val)
+                    r["_sku_key"] = sku_key
+                    ym_sale_rows.append(r)
+                    if oid_val and oid_val != "0":
+                        ym_sale_orders.add((aid_val, oid_val))
+                        ym_period_order_ids.add(oid_val)
+                        if int(r.get("is_return") or 0) == 0:
+                            rev_w = Decimal(str(r.get("price_gross") or 0)) * Decimal(
+                                str(r.get("qty") or 0)
+                            )
+                            ym_order_items[(aid_val, oid_val)].append((sku_key, rev_w))
             except Exception:
                 LOGGER.exception(
                     "article_economics_ym_sales_failed",
@@ -1459,6 +1247,609 @@ class ArticleEconomicsService:
                 msg = "Не удалось загрузить продажи Яндекс Маркета из ClickHouse."
                 warnings.append(msg)
                 errors.append(msg)
+
+            # Fallback order_items map for legacy tests without order_id in ym_sales_sql
+            if not ym_order_items:
+                try:
+                    oi_rows = self.ch.query(
+                        "SELECT account_id, order_id, offer_id, product_id,"
+                        " sum(price_gross * qty) AS rev"
+                        " FROM stg_sales FINAL"
+                        " WHERE marketplace = 'ym' AND account_id IN {ym_accounts:Array(String)}"
+                        " AND is_return = 0 AND order_id IS NOT NULL"
+                        " GROUP BY account_id, order_id, offer_id, product_id",
+                        parameters=ym_params,
+                    ).result_rows
+                    for oi_aid, oi_oid, oi_off, oi_pid, oi_rev in oi_rows:
+                        sku_k = _canon_ym_sku(str(oi_aid), str(oi_off or ""), str(oi_pid or ""))
+                        ym_order_items[(str(oi_aid), str(oi_oid))].append(
+                            (sku_k, Decimal(str(oi_rev or 0)))
+                        )
+                except Exception:
+                    LOGGER.debug(
+                        "article_economics_ym_order_items_unavailable", accounts=ym_accounts
+                    )
+
+            ym_params["period_order_ids"] = (
+                sorted(ym_period_order_ids) if ym_period_order_ids else [""]
+            )
+
+            # Per-(account, order, sku) independent coverage tracker by sub-type
+            # Sub-types: commission, acquiring_acceptance, acquiring_transfer,
+            #            logistics_delivery, logistics_middle_mile, reverse_logistics, storage
+            ym_covered_subtypes: dict[tuple[str, str, str], set[str]] = defaultdict(set)
+            ym_svc_covered_orders: set[tuple[str, str]] = set()
+
+            ym_services_loaded = False
+            ym_boost_impressions_from_services: set[str] = set()
+
+            def _bind_order_skus(
+                aid_v: str, oid_v: str | None, off_v: str | None, amount_v: Decimal
+            ) -> list[tuple[str, Decimal]]:
+                off_s = str(off_v or "").strip()
+                if off_s:
+                    return [(_canon_ym_sku(aid_v, off_s, None), amount_v)]
+                if oid_v and (order_skus := ym_order_items.get((aid_v, oid_v))):
+                    if len(order_skus) == 1:
+                        return [(order_skus[0][0], amount_v)]
+                    weights = [w for _, w in order_skus]
+                    return [
+                        (sku_k, part)
+                        for (sku_k, _), part in zip(
+                            order_skus, allocate(amount_v, weights), strict=True
+                        )
+                    ]
+                return []
+
+            # 2. Load united-marketplace-services (pre-netting service details, if available)
+            ym_fin_sku_marketing: dict[str, Decimal] = defaultdict(lambda: ZERO)
+            ym_fin_unalloc_marketing: dict[str, Decimal] = defaultdict(lambda: ZERO)
+            ym_svc_sql = (
+                "SELECT account_id, service_sheet, service_category, event_date, order_id,"
+                " offer_id, campaign_id, cost_after_netting, netted_bonuses, promo_bonuses,"
+                " cost_before_netting, record_type"
+                " FROM raw_ym_marketplace_services FINAL"
+                " WHERE account_id IN {ym_accounts:Array(String)}"
+                " AND (event_date BETWEEN {start:Date} AND {stop:Date}"
+                "      OR toString(ifNull(order_id, 0)) IN {period_order_ids:Array(String)})"
+            )
+            try:
+                for r in self.ch.query(ym_svc_sql, parameters=ym_params).named_results():
+                    ym_services_loaded = True
+                    aid_val = str(r["account_id"])
+                    sheet = str(r["service_sheet"])
+                    svc_cat = str(r["service_category"])
+                    oid_raw = r.get("order_id")
+                    oid_str = str(oid_raw).strip() if oid_raw not in (None, "", 0, "0") else ""
+                    off_str = str(r.get("offer_id") or "").strip()
+                    cost_after = Decimal(str(r.get("cost_after_netting") or 0))
+                    netted = Decimal(str(r.get("netted_bonuses") or 0))
+                    cost_before = Decimal(str(r.get("cost_before_netting") or 0))
+
+                    if oid_str:
+                        if (aid_val, oid_str) not in ym_sale_orders:
+                            continue
+                        if sheet == "placement":
+                            exp_f = "commission"
+                            sub_t = "commission"
+                            tot_cost = cost_after + netted
+                        elif sheet == "delivery_customer":
+                            exp_f = "logistics"
+                            sub_t = "logistics_delivery"
+                            tot_cost = cost_after
+                        elif sheet == "middle_mile":
+                            exp_f = (
+                                "reverse_logistics"
+                                if svc_cat == "reverse_logistics"
+                                else "logistics"
+                            )
+                            sub_t = (
+                                "reverse_logistics"
+                                if svc_cat == "reverse_logistics"
+                                else "logistics_middle_mile"
+                            )
+                            tot_cost = cost_after + netted
+                        elif sheet == "order_processing":
+                            exp_f = "logistics"
+                            sub_t = "logistics_middle_mile"
+                            tot_cost = cost_after
+                        elif sheet == "payment_acceptance":
+                            exp_f = "acquiring"
+                            sub_t = "acquiring_acceptance"
+                            tot_cost = cost_after
+                        elif sheet == "payment_transfer":
+                            exp_f = "acquiring"
+                            sub_t = "acquiring_transfer"
+                            tot_cost = cost_after
+                        elif sheet == "returns_storage":
+                            exp_f = "reverse_logistics"
+                            sub_t = "reverse_logistics"
+                            tot_cost = cost_after
+                        elif sheet == "reviews":
+                            exp_f = "marketing"
+                            sub_t = "marketing"
+                            tot_cost = cost_after
+                        elif sheet == "boost_sales":
+                            exp_f = "marketing"
+                            sub_t = "marketing"
+                            # Never add separate promo_bonuses (col R) to cost/netted
+                            tot_cost = cost_after + netted
+                        else:
+                            exp_f = (
+                                svc_cat
+                                if svc_cat in EXPENSES or svc_cat == "commission"
+                                else "other_services"
+                            )
+                            sub_t = exp_f
+                            tot_cost = cost_after + netted
+
+                        targets = _bind_order_skus(aid_val, oid_str, off_str, tot_cost)
+                        net_targets = (
+                            _bind_order_skus(aid_val, oid_str, off_str, netted)
+                            if netted != ZERO
+                            else []
+                        )
+                        for sku_k, part in targets:
+                            engines[("ym", aid_val)].rows[sku_k][exp_f] += part
+                            engines[("ym", aid_val)].raw_total -= part
+                            ym_covered_subtypes[(aid_val, oid_str, sku_k)].add(sub_t)
+                            ym_sku_has_netting_coverage[(aid_val, sku_k)] = True
+                            if exp_f == "marketing":
+                                ym_fin_sku_marketing[aid_val] += part
+                        for sku_k, net_part in net_targets:
+                            ym_sku_bonus_netted[(aid_val, sku_k)] += net_part
+                        ym_svc_covered_orders.add((aid_val, oid_str))
+                    else:
+                        ev_d = r["event_date"]
+                        if isinstance(ev_d, str):
+                            ev_d = date.fromisoformat(ev_d[:10])
+                        if not (date_from <= ev_d <= date_to):
+                            continue
+                        tot_cost = (
+                            cost_before if sheet == "boost_impressions" else (cost_after + netted)
+                        )
+                        if off_str:
+                            sku_k = _canon_ym_sku(aid_val, off_str, None)
+                            engines[("ym", aid_val)].rows[sku_k]["marketing"] += tot_cost
+                            engines[("ym", aid_val)].raw_total -= tot_cost
+                            ym_fin_sku_marketing[aid_val] += tot_cost
+                        else:
+                            engines[("ym", aid_val)].rows["unallocated"]["marketing"] += tot_cost
+                            engines[("ym", aid_val)].raw_total -= tot_cost
+                            ym_fin_unalloc_marketing[aid_val] += tot_cost
+                            if sheet == "boost_impressions":
+                                ym_boost_impressions_from_services.add(aid_val)
+            except Exception:
+                LOGGER.debug("article_economics_ym_services_unavailable", accounts=ym_accounts)
+
+            # 3. Load raw_ym_netting_bonuses (bonus accruals, netting fallback & restorations)
+            ym_bonus_sql = (
+                "SELECT account_id, event_date, order_id, offer_id, transaction_type,"
+                " transaction_source, payment_status, bonus_status, service_name, amount"
+                " FROM raw_ym_netting_bonuses FINAL"
+                " WHERE account_id IN {ym_accounts:Array(String)}"
+                " AND (event_date BETWEEN {start:Date} AND {stop:Date}"
+                "      OR toString(ifNull(order_id, 0)) IN {period_order_ids:Array(String)})"
+            )
+            try:
+                for r in self.ch.query(ym_bonus_sql, parameters=ym_params).named_results():
+                    aid_val = str(r["account_id"])
+                    oid_raw = r.get("order_id")
+                    oid_str = str(oid_raw).strip() if oid_raw not in (None, "", 0, "0") else ""
+                    if not oid_str or (ym_sale_orders and (aid_val, oid_str) not in ym_sale_orders):
+                        continue
+                    off_str = str(r.get("offer_id") or "").strip()
+                    amt = Decimal(str(r.get("amount") or 0))
+                    tx_type = str(r.get("transaction_type") or "").strip()
+                    tx_src = str(r.get("transaction_source") or "").strip().lower()
+                    b_status = str(r.get("bonus_status") or "").strip()
+                    b_svc = str(r.get("service_name") or "").strip().lower()
+                    has_svc_for_order = (aid_val, oid_str) in ym_svc_covered_orders
+
+                    if b_status == "confirmed_accrual" and any(
+                        tok in tx_src
+                        for tok in (
+                            "баллы за скидку маркета",
+                            "баллы за скидку яндекс плюс",
+                            "возврат баллов за скидку маркета",
+                        )
+                    ):
+                        for sku_k, part in _bind_order_skus(aid_val, oid_str, off_str, amt):
+                            ym_sku_bonus_accrued[(aid_val, sku_k)] += part
+                    elif tx_type == "Возврат списания" and "совместных акциях" in tx_src:
+                        restore_amt = abs(amt)
+                        for sku_k, part in _bind_order_skus(aid_val, oid_str, off_str, restore_amt):
+                            engines[("ym", aid_val)].rows[sku_k]["commission"] -= part
+                            engines[("ym", aid_val)].raw_total += part
+                            ym_sku_bonus_netted[(aid_val, sku_k)] -= part
+                            ym_sku_has_netting_coverage[(aid_val, sku_k)] = True
+                    elif (
+                        b_status == "confirmed_netting"
+                        and "совместных акциях" in tx_src
+                        and not has_svc_for_order
+                    ):
+                        net_cost = abs(amt)
+                        if any(t in b_svc for t in ("невыкуп", "возврат")):
+                            net_exp = "reverse_logistics"
+                        elif any(t in b_svc for t in ("средняя миля", "достав")):
+                            net_exp = "logistics"
+                        elif any(t in b_svc for t in ("буст", "продвиж", "маркетинг")):
+                            net_exp = "marketing"
+                        else:
+                            net_exp = "commission"
+                        for sku_k, part in _bind_order_skus(aid_val, oid_str, off_str, net_cost):
+                            engines[("ym", aid_val)].rows[sku_k][net_exp] += part
+                            engines[("ym", aid_val)].raw_total -= part
+                            ym_sku_bonus_netted[(aid_val, sku_k)] += part
+                            ym_sku_has_netting_coverage[(aid_val, sku_k)] = True
+            except Exception:
+                LOGGER.debug("article_economics_ym_bonuses_unavailable", accounts=ym_accounts)
+
+            # 4. Load raw_ym_finance (money contour; skip Premia & covered order services)
+            ym_finance_days: dict[str, set[date]] = defaultdict(set)
+            ym_finance_rows_by_acc: dict[str, int] = defaultdict(int)
+            ym_fin_ops_sql = (
+                "SELECT account_id, transaction_id, event_date, order_id, offer_id,"
+                " transaction_type, service_type, transaction_source, payment_status,"
+                " service_name, amount, payout"
+                " FROM raw_ym_finance FINAL"
+                " WHERE account_id IN {ym_accounts:Array(String)}"
+                " AND (event_date BETWEEN {start:Date} AND {stop:Date}"
+                "      OR toString(ifNull(order_id, 0)) IN {period_order_ids:Array(String)})"
+            )
+            ym_fin_cat_map = {
+                "commission": "commission",
+                "acquiring": "acquiring",
+                "logistics": "logistics",
+                "reverse_logistics": "reverse_logistics",
+                "storage": "storage",
+                "acceptance": "other_services",
+                "penalties": "other_services",
+            }
+            try:
+                for r in self.ch.query(ym_fin_ops_sql, parameters=ym_params).named_results():
+                    aid_val = str(r["account_id"])
+                    ev_d = r["event_date"]
+                    if isinstance(ev_d, str):
+                        ev_d = date.fromisoformat(ev_d[:10])
+                    if date_from <= ev_d <= date_to:
+                        ym_finance_days[aid_val].add(ev_d)
+                        ym_finance_rows_by_acc[aid_val] += 1
+
+                    tx_type = str(r.get("transaction_type") or "")
+                    svc_type = str(r.get("service_type") or "")
+                    svc_name = str(r.get("service_name") or "")
+                    svc_full = f"{svc_type} {svc_name}".strip()
+                    tx_src = str(r.get("transaction_source") or "")
+                    pay_st = str(r.get("payment_status") or "")
+
+                    # Never mix bonus contour or monthly Премия into SKU profit / other_accruals
+                    if classify_ym_netting_contour(tx_src, pay_st)[0] != "money":
+                        continue
+                    if tx_src.strip().lower() == "премия" or svc_type.strip().lower() == "премия":
+                        continue
+
+                    cat = classify_ym_finance(tx_type, svc_full)
+                    if cat == "payouts":
+                        continue
+                    amt = Decimal(str(r.get("amount") or 0))
+                    engines[("ym", aid_val)].operations += 1
+                    if cat in {"sales", "returns"}:
+                        continue
+
+                    exp_field = ym_fin_cat_map.get(cat)
+                    if exp_field is None:
+                        lower_txt = f"{svc_full} {tx_type}".lower()
+                        if any(
+                            tok in lower_txt
+                            for tok in ("boost", "буст", "продвиж", "маркетинг", "отзыв", "реклам")
+                        ):
+                            exp_field = "marketing"
+                        elif "компенс" in lower_txt or "compensation" in lower_txt:
+                            exp_field = "compensation"
+                        else:
+                            exp_field = "other_accruals"
+
+                    oid_raw = r.get("order_id")
+                    oid_str = str(oid_raw).strip() if oid_raw not in (None, "", 0, "0") else ""
+                    offer_str = str(r.get("offer_id") or "").strip()
+                    signed_expense = -amt
+
+                    if oid_str:
+                        if ym_sale_orders and (aid_val, oid_str) not in ym_sale_orders:
+                            continue
+
+                        lower_svc = svc_full.lower()
+                        if exp_field == "acquiring":
+                            sub_t = (
+                                "acquiring_acceptance"
+                                if "приём" in lower_svc
+                                or "прием" in lower_svc
+                                or "agency" in lower_svc
+                                else "acquiring_transfer"
+                            )
+                        elif exp_field == "logistics":
+                            sub_t = (
+                                "logistics_middle_mile"
+                                if any(
+                                    t in lower_svc
+                                    for t in ("средняя миля", "сортир", "сц", "пвз", "sorting")
+                                )
+                                else "logistics_delivery"
+                            )
+                        else:
+                            sub_t = exp_field
+
+                        targets = _bind_order_skus(aid_val, oid_str, offer_str, signed_expense)
+                        if targets:
+                            added_any = False
+                            for sku_k, part in targets:
+                                cov_set = ym_covered_subtypes[(aid_val, oid_str, sku_k)]
+                                if ym_services_loaded and sub_t in cov_set:
+                                    continue
+                                engines[("ym", aid_val)].rows[sku_k][exp_field] += part
+                                cov_set.add(sub_t)
+                                added_any = True
+                                if (aid_val, oid_str) not in ym_svc_covered_orders:
+                                    ym_sku_has_after_netting_fin[(aid_val, sku_k)] = True
+                                if exp_field == "marketing":
+                                    ym_fin_sku_marketing[aid_val] += part
+                            if added_any:
+                                engines[("ym", aid_val)].raw_total += amt
+                        else:
+                            engines[("ym", aid_val)].rows["unallocated"][exp_field] += (
+                                signed_expense
+                            )
+                            engines[("ym", aid_val)].raw_total += amt
+                    else:
+                        if not (date_from <= ev_d <= date_to):
+                            continue
+                        if (
+                            exp_field == "marketing"
+                            and aid_val in ym_boost_impressions_from_services
+                            and "показ" in svc_type.lower()
+                        ):
+                            continue
+                        if offer_str:
+                            sku_key = _canon_ym_sku(aid_val, offer_str, None)
+                            engines[("ym", aid_val)].rows[sku_key][exp_field] += signed_expense
+                            engines[("ym", aid_val)].raw_total += amt
+                            if exp_field == "marketing":
+                                ym_fin_sku_marketing[aid_val] += signed_expense
+                        else:
+                            engines[("ym", aid_val)].rows["unallocated"][exp_field] += (
+                                signed_expense
+                            )
+                            engines[("ym", aid_val)].raw_total += amt
+                            if exp_field == "marketing":
+                                ym_fin_unalloc_marketing[aid_val] += signed_expense
+                            op_label = f"{svc_type or tx_type or 'Прочее'} ({ev_d.isoformat()})"
+                            ym_unattributed_ops[aid_val][op_label] += signed_expense
+            except Exception:
+                LOGGER.exception(
+                    "article_economics_ym_finance_ops_failed",
+                    organization_id=self.org,
+                    accounts=ym_accounts,
+                )
+                msg = "Не удалось загрузить финансовые операции Яндекс Маркета (raw_ym_finance)."
+                warnings.append(msg)
+                errors.append(msg)
+
+            # 5. Apply order-item sales & fill ONLY uncovered sub-types from order_stats / tariffs
+            for r in ym_sale_rows:
+                aid_val = str(r["account_id"])
+                oid_val = str(r.get("order_id") or "").strip()
+                sku_key = str(r["_sku_key"])
+                if "sales_qty" in r or "returns_qty" in r:
+                    sales_q = Decimal(str(r.get("sales_qty") or 0))
+                    sales_rev = Decimal(str(r.get("sales_rub") or 0))
+                    returns_q = Decimal(str(r.get("returns_qty") or 0))
+                    returns_rev = Decimal(str(r.get("returns_rub") or 0))
+                    ym_buyer_s: Decimal | None = (
+                        Decimal(str(r["buyer_sales_rub"]))
+                        if r.get("buyer_sales_rub") is not None
+                        and int(r.get("missing_buyer_sales") or 0) == 0
+                        else None
+                    )
+                    ym_buyer_r: Decimal | None = (
+                        Decimal(str(r["buyer_returns_rub"]))
+                        if r.get("buyer_returns_rub") is not None
+                        and int(r.get("missing_buyer_returns") or 0) == 0
+                        else None
+                    )
+                    covered = ym_covered_subtypes.get((aid_val, oid_val, sku_key), set())
+                    s_comm = (
+                        ZERO
+                        if "commission" in covered
+                        else Decimal(str(r.get("est_commission") or 0))
+                    )
+                    s_acq = (
+                        ZERO
+                        if ("acquiring_acceptance" in covered and "acquiring_transfer" in covered)
+                        or "acquiring" in covered
+                        else Decimal(str(r.get("est_acquiring") or 0))
+                    )
+                    s_log = (
+                        ZERO
+                        if ("logistics_delivery" in covered and "logistics_middle_mile" in covered)
+                        or "logistics" in covered
+                        else Decimal(str(r.get("est_logistics") or 0))
+                    )
+                    if sales_q > ZERO or sales_rev != ZERO:
+                        engines[("ym", aid_val)].add_standardized_sale(
+                            sku=sku_key,
+                            qty=sales_q,
+                            revenue=sales_rev,
+                            buyer_revenue=ym_buyer_s,
+                            commission=s_comm,
+                            acquiring=s_acq,
+                            logistics=s_log,
+                        )
+                    if returns_q > ZERO or returns_rev != ZERO:
+                        engines[("ym", aid_val)].add_standardized_sale(
+                            sku=sku_key,
+                            qty=-returns_q,
+                            revenue=-returns_rev,
+                            buyer_revenue=-ym_buyer_r if ym_buyer_r is not None else None,
+                            commission=ZERO,
+                            acquiring=ZERO,
+                            logistics=ZERO,
+                        )
+                    continue
+
+                is_ret = int(r.get("is_return") or 0) == 1
+                qty_val = abs(Decimal(str(r.get("qty") or 0)))
+                price_g = Decimal(str(r.get("price_gross") or 0))
+                rev_val = price_g * qty_val
+                eff_bp = r.get("eff_buyer_price")
+                buyer_rev_val: Decimal | None = (
+                    Decimal(str(eff_bp)) * qty_val if eff_bp is not None else None
+                )
+
+                if is_ret:
+                    if qty_val > ZERO or rev_val != ZERO:
+                        engines[("ym", aid_val)].add_standardized_sale(
+                            sku=sku_key,
+                            qty=-qty_val,
+                            revenue=-rev_val,
+                            buyer_revenue=-buyer_rev_val if buyer_rev_val is not None else None,
+                            commission=ZERO,
+                            acquiring=ZERO,
+                            logistics=ZERO,
+                        )
+                    continue
+
+                covered = ym_covered_subtypes.get((aid_val, oid_val, sku_key), set())
+                os_qty_raw = Decimal(str(r.get("os_qty") or 0))
+                qty_ratio = (qty_val / os_qty_raw) if os_qty_raw > ZERO else Decimal(1)
+                rev_share_raw = Decimal(str(r.get("os_rev_share") or 1))
+                subtypes = _extract_ym_comm_subtypes(r.get("os_comm_arr"))
+
+                # Commission (FEE)
+                sale_comm = ZERO
+                if "commission" not in covered:
+                    if r.get("os_fee") is not None:
+                        sale_comm = Decimal(str(r["os_fee"])) * qty_ratio
+                        if "FEE" in subtypes and subtypes["FEE"][1]:
+                            ym_sku_estimated[(aid_val, sku_key)] = True
+                    elif "FEE" in subtypes:
+                        amt_f, is_est_f = subtypes["FEE"]
+                        sale_comm = amt_f * rev_share_raw * qty_ratio
+                        if is_est_f:
+                            ym_sku_estimated[(aid_val, sku_key)] = True
+                    elif (
+                        r.get("commission_pct") is not None
+                        and Decimal(str(r["commission_pct"])) > ZERO
+                    ):
+                        sale_comm = rev_val * Decimal(str(r["commission_pct"])) / Decimal(100)
+                        ym_sku_estimated[(aid_val, sku_key)] = True
+
+                # Acquiring (AGENCY + PAYMENT_TRANSFER) — independent sub-types!
+                sale_acq = ZERO
+                acq_acc_cov = "acquiring_acceptance" in covered or "acquiring" in covered
+                acq_trn_cov = "acquiring_transfer" in covered or "acquiring" in covered
+                if not (acq_acc_cov and acq_trn_cov):
+                    if acq_acc_cov or acq_trn_cov:
+                        # Partial acquiring (e.g. 0.12 acceptance): never double-add tariff!
+                        if not acq_trn_cov and "PAYMENT_TRANSFER" in subtypes:
+                            amt_t, is_est_t = subtypes["PAYMENT_TRANSFER"]
+                            sale_acq += amt_t * rev_share_raw * qty_ratio
+                            if is_est_t:
+                                ym_sku_estimated[(aid_val, sku_key)] = True
+                        elif not acq_acc_cov and "AGENCY" in subtypes:
+                            amt_a, is_est_a = subtypes["AGENCY"]
+                            sale_acq += amt_a * rev_share_raw * qty_ratio
+                            if is_est_a:
+                                ym_sku_estimated[(aid_val, sku_key)] = True
+                        ym_sku_estimated[(aid_val, sku_key)] = True
+                        ym_sku_status_reason.setdefault(
+                            (aid_val, sku_key), "Незавершённые начисления по заказу"
+                        )
+                    elif r.get("os_acquiring") is not None:
+                        sale_acq = Decimal(str(r["os_acquiring"])) * qty_ratio
+                        if any(
+                            subtypes[k][1] for k in ("AGENCY", "PAYMENT_TRANSFER") if k in subtypes
+                        ):
+                            ym_sku_estimated[(aid_val, sku_key)] = True
+                    elif (
+                        r.get("acquiring_rub") is not None
+                        and Decimal(str(r["acquiring_rub"])) > ZERO
+                    ):
+                        sale_acq = Decimal(str(r["acquiring_rub"])) * qty_val
+                        ym_sku_estimated[(aid_val, sku_key)] = True
+
+                # Logistics (DELIVERY_TO_CUSTOMER + SORTING/MIDDLE_MILE) — independent sub-types!
+                sale_log = ZERO
+                log_del_cov = "logistics_delivery" in covered or "logistics" in covered
+                log_mid_cov = "logistics_middle_mile" in covered or "logistics" in covered
+                if not (log_del_cov and log_mid_cov):
+                    if log_del_cov or log_mid_cov:
+                        # Partial logistics: estimate uncovered sub-types, never full tariff!
+                        if not log_del_cov:
+                            for k in ("DELIVERY_TO_CUSTOMER", "EXPRESS_DELIVERY_TO_CUSTOMER"):
+                                if k in subtypes:
+                                    sale_log += subtypes[k][0] * rev_share_raw * qty_ratio
+                        if not log_mid_cov:
+                            for k in (
+                                "SORTING",
+                                "INTAKE_SORTING",
+                                "CROSSREGIONAL_DELIVERY",
+                                "AGENCY_COMMISSION_3PL",
+                            ):
+                                if k in subtypes:
+                                    sale_log += subtypes[k][0] * rev_share_raw * qty_ratio
+                        ym_sku_estimated[(aid_val, sku_key)] = True
+                        ym_sku_status_reason.setdefault(
+                            (aid_val, sku_key), "Незавершённые начисления по заказу"
+                        )
+                    elif r.get("os_logistics") is not None:
+                        sale_log = Decimal(str(r["os_logistics"])) * qty_ratio
+                        if any(
+                            subtypes[k][1]
+                            for k in (
+                                "DELIVERY_TO_CUSTOMER",
+                                "EXPRESS_DELIVERY_TO_CUSTOMER",
+                                "SORTING",
+                                "INTAKE_SORTING",
+                                "CROSSREGIONAL_DELIVERY",
+                                "AGENCY_COMMISSION_3PL",
+                            )
+                            if k in subtypes
+                        ):
+                            ym_sku_estimated[(aid_val, sku_key)] = True
+                    elif (
+                        r.get("logistics_rub") is not None
+                        and Decimal(str(r["logistics_rub"])) > ZERO
+                    ):
+                        sale_log = Decimal(str(r["logistics_rub"])) * qty_val
+                        ym_sku_estimated[(aid_val, sku_key)] = True
+
+                if covered and not (
+                    "commission" in covered
+                    and acq_acc_cov
+                    and acq_trn_cov
+                    and log_del_cov
+                    and log_mid_cov
+                ):
+                    ym_sku_estimated[(aid_val, sku_key)] = True
+                    ym_sku_status_reason.setdefault(
+                        (aid_val, sku_key), "Незавершённые начисления по заказу"
+                    )
+                elif ym_sku_estimated.get((aid_val, sku_key)):
+                    ym_sku_status_reason.setdefault(
+                        (aid_val, sku_key), "Оценка по тарифам / stats/orders"
+                    )
+
+                if qty_val > ZERO or rev_val != ZERO:
+                    engines[("ym", aid_val)].add_standardized_sale(
+                        sku=sku_key,
+                        qty=qty_val,
+                        revenue=rev_val,
+                        buyer_revenue=buyer_rev_val,
+                        commission=sale_comm,
+                        acquiring=sale_acq,
+                        logistics=sale_log,
+                    )
 
             # Check YM financial completeness & reconcile ONLY when report is genuinely loaded
             reconciled_ym: set[str] = set()
@@ -1602,14 +1993,14 @@ class ArticleEconomicsService:
                     fin_unalloc_mkt = ym_fin_unalloc_marketing[aid_val]
                     linked = ym_ads_linked_by_acc[aid_val]
                     if aid_val in reconciled_ym:
-                        covered = fin_sku_mkt + max(fin_unalloc_mkt, linked)
-                        excess = max(ZERO, tot_ads - covered)
+                        ads_covered = fin_sku_mkt + max(fin_unalloc_mkt, linked)
+                        excess = max(ZERO, tot_ads - ads_covered)
                         if excess:
                             engines[("ym", aid_val)].rows["unallocated"]["marketing"] += excess
                             engines[("ym", aid_val)].raw_total -= excess
                     else:
-                        covered = fin_sku_mkt + max(fin_unalloc_mkt, linked)
-                        unalloc_ads = max(ZERO, tot_ads - covered)
+                        ads_covered = fin_sku_mkt + max(fin_unalloc_mkt, linked)
+                        unalloc_ads = max(ZERO, tot_ads - ads_covered)
                         if unalloc_ads:
                             engines[("ym", aid_val)].rows["unallocated"]["marketing"] += unalloc_ads
                             engines[("ym", aid_val)].raw_total -= unalloc_ads
@@ -1790,6 +2181,63 @@ class ArticleEconomicsService:
                 r["tax"] = taxes.get((mp, aid, sku), ZERO) if any_tax_enabled else ZERO
                 r["tax_main"] = r["tax"]
                 r = metric_row(r)
+                has_points_discount = (
+                    mp == "ym"
+                    and sku != "unallocated"
+                    and r["sales_qty"] > ZERO
+                    and (
+                        ym_sku_bonus_accrued.get((aid, sku), ZERO) > ZERO
+                        or (
+                            r["buyer_revenue"] is not None
+                            and r["revenue"] - r["buyer_revenue"] > Decimal("1")
+                        )
+                    )
+                )
+                unconfirmed_netting = (
+                    has_points_discount
+                    and not ym_sku_has_netting_coverage.get((aid, sku), False)
+                    and (
+                        ym_sku_has_after_netting_fin.get((aid, sku), False)
+                        or (
+                            mp_finance_status.get("ym") == "missing"
+                            and ym_sku_bonus_accrued.get((aid, sku), ZERO) > ZERO
+                        )
+                    )
+                )
+                if unconfirmed_netting:
+                    ym_sku_unconfirmed_netting[(aid, sku)] = True
+                    for k in (
+                        "operating",
+                        "operating_unit",
+                        "operating_pct",
+                        "profit",
+                        "profit_unit",
+                        "profit_pct",
+                        "roi",
+                    ):
+                        r[k] = None
+                row_is_est = (
+                    (
+                        unconfirmed_netting
+                        or ym_sku_estimated.get((aid, sku), False)
+                        or mp_finance_status.get(mp) != "complete"
+                    )
+                    if sku != "unallocated"
+                    else False
+                )
+                row_reason: str | None = (
+                    "Не подтверждён зачёт баллов по услугам"
+                    if unconfirmed_netting
+                    else ym_sku_status_reason.get((aid, sku))
+                    if mp == "ym" and sku != "unallocated"
+                    else None
+                )
+                if not row_reason and row_is_est:
+                    row_reason = (
+                        "Отчёт united-netting не загружен"
+                        if mp == "ym" and mp_finance_status.get("ym") == "missing"
+                        else mp_finance_error_msg.get(mp) or "Оценка по тарифам / stats/orders"
+                    )
                 r.update(
                     sku=sku,
                     offer_id=offer,
@@ -1798,9 +2246,14 @@ class ArticleEconomicsService:
                     period=period,
                     marketplace=mp,
                     account_id=aid,
-                    is_estimated=(
-                        mp_finance_status.get(mp) != "complete" if sku != "unallocated" else False
-                    ),
+                    is_estimated=row_is_est,
+                    data_status_reason=row_reason,
+                    bonus_accrued_rub=ym_sku_bonus_accrued.get((aid, sku), ZERO)
+                    if mp == "ym"
+                    else None,
+                    bonus_netted_rub=ym_sku_bonus_netted.get((aid, sku), ZERO)
+                    if mp == "ym"
+                    else None,
                 )
                 if mp == "ozon" and not cis_complete:
                     for key in ("revenue_cis", "buyer_cis", "commission_cis", "sales_cis"):
@@ -1833,6 +2286,11 @@ class ArticleEconomicsService:
                 r[letter] = r.get(letter, "—" if r[key] is None else "C")
 
         for r in items:
+            if r.get("profit") is None:
+                r["profit_abc"] = "—"
+                r["abc_profit"] = None
+            else:
+                r["abc_profit"] = r["profit_abc"]
             r["abc"] = r["revenue_abc"] + r["operating_abc"] + r["profit_abc"]
 
         items.sort(key=lambda r: -r["revenue"])
@@ -1869,6 +2327,23 @@ class ArticleEconomicsService:
             }
         )
         total_mp = marketplaces[0] if len(marketplaces) == 1 else "mixed"
+        any_row_estimated = any(bool(r.get("is_estimated")) for r in items)
+        any_row_profit_none = any(r.get("profit") is None for r in items)
+        if any_row_profit_none:
+            for k in (
+                "operating",
+                "operating_unit",
+                "operating_pct",
+                "profit",
+                "profit_unit",
+                "profit_pct",
+                "roi",
+            ):
+                total[k] = None
+        top_reason = next(
+            (str(r["data_status_reason"]) for r in items if r.get("data_status_reason")),
+            None,
+        )
         total.update(
             offer_id="Итого",
             period="Итого",
@@ -1876,6 +2351,28 @@ class ArticleEconomicsService:
             sku="total",
             image_url=None,
             marketplace=total_mp,
+            is_estimated=any_row_estimated,
+            data_status_reason=top_reason,
+            bonus_accrued_rub=(
+                sum(
+                    (
+                        r["bonus_accrued_rub"]
+                        for r in items
+                        if r.get("bonus_accrued_rub") is not None
+                    ),
+                    ZERO,
+                )
+                if any(r.get("marketplace") == "ym" for r in items)
+                else None
+            ),
+            bonus_netted_rub=(
+                sum(
+                    (r["bonus_netted_rub"] for r in items if r.get("bonus_netted_rub") is not None),
+                    ZERO,
+                )
+                if any(r.get("marketplace") == "ym" for r in items)
+                else None
+            ),
         )
 
         def serial(row: dict[str, Any]) -> dict[str, Any]:
@@ -1935,7 +2432,8 @@ class ArticleEconomicsService:
 
         return {
             "status": overall_status,
-            "is_estimated": combined_finance_status != "complete",
+            "is_estimated": combined_finance_status != "complete" or any_row_estimated,
+            "data_status_reason": top_reason or combined_finance_error_msg,
             "errors": errors,
             "marketplaces": marketplaces,
             "finance_status": combined_finance_status,

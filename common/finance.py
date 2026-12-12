@@ -52,8 +52,8 @@ YM_FINANCE_RULES: tuple[tuple[str, str], ...] = (
         "reverse_logistics",
         r"reverse|return.*(delivery|logistic|processing)|возвратная логист|невыкуп",
     ),
-    ("commission", r"commission|(^| )fee( |$)|размещен|комисс"),
-    ("acquiring", r"acquir|agency|payment_transfer|прием.*платеж|приём.*платеж"),
+    ("commission", r"commission|(^| )fee( |$)|размещен|комисс|скидка за лояльность"),
+    ("acquiring", r"acquir|agency|payment_transfer|прием.*платеж|приём.*платеж|перевод.*платеж"),
     ("logistics", r"delivery|logistic|sorting|достав|складская обработка"),
     ("storage", r"storage|хранен"),
     ("acceptance", r"accept|приемк|приёмк"),
@@ -65,6 +65,41 @@ YM_FINANCE_RULES: tuple[tuple[str, str], ...] = (
     ("returns", r"return|возврат"),
     ("sales", r"sale|продаж|платеж покупателя|платёж покупателя"),
 )
+
+
+def classify_ym_netting_contour(
+    transaction_source: str | None, payment_status: str | None
+) -> tuple[str, str]:
+    """Separate united-netting rows into money vs bonus vs cancelled_money contours.
+
+    Returns (contour, bonus_status):
+      - contour: "money" | "bonus" | "cancelled_money"
+      - bonus_status: "confirmed_accrual" | "confirmed_netting" | "pending" | "cancelled" | ""
+    """
+    src = str(transaction_source or "").strip().lower()
+    st = str(payment_status or "").strip().lower()
+
+    is_bonus = st.startswith("справочно:") or src in {
+        "баллы за скидку маркета",
+        "баллы за скидку яндекс плюс",
+        "возврат баллов за скидку маркета",
+        "скидка за участие в совместных акциях",
+        "возврат скидки за участие в совместных акциях",
+    }
+    if is_bonus:
+        if "не будет пополнен" in st:
+            return "bonus", "cancelled"
+        if "будет пополнен" in st:
+            return "bonus", "pending"
+        if "пополнен баланс" in st:
+            return "bonus", "confirmed_accrual"
+        if "списан с баланса" in st:
+            return "bonus", "confirmed_netting"
+        return "bonus", "other"
+
+    if "из-за отмены заказа" in st:
+        return "cancelled_money", ""
+    return "money", ""
 
 
 def classify_ym_finance(transaction_type: str | None, service_type: str | None) -> str:

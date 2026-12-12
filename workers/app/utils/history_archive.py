@@ -101,6 +101,10 @@ STAT_SPECS: dict[str, StatSpec] = {
     "raw_ym_funnel": StatSpec("ym", ("day", "product_id"), "day"),
     "raw_ym_ads": StatSpec("ym", ("day", "campaign_id", "product_id"), "day"),
     "raw_ym_finance": StatSpec("ym", ("transaction_id",), "event_date"),
+    "raw_ym_netting_bonuses": StatSpec("ym", ("event_date", "transaction_id"), "event_date"),
+    "raw_ym_marketplace_services": StatSpec(
+        "ym", ("service_sheet", "service_row_id"), "event_date"
+    ),
     "raw_wb_sales_report": StatSpec("wb", ("rrd_id",), "day"),
     "raw_marketplace_balance": StatSpec(
         "",

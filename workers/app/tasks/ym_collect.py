@@ -33,7 +33,9 @@ from collectors.ym.parsers import (
     parse_shows_sales,
     parse_stocks,
     parse_tariff_quotes,
+    parse_united_marketplace_services,
     parse_united_netting,
+    parse_united_netting_bonuses,
 )
 from common.marketplace_credentials import ensure_ym_account_registered
 
@@ -561,8 +563,48 @@ FINANCE_COLUMNS = [
     "offer_id",
     "transaction_type",
     "service_type",
+    "transaction_source",
+    "payment_status",
+    "bonus_account_year_month",
+    "service_name",
     "amount",
     "payout",
+    "payload",
+    "ingested_at",
+]
+NETTING_BONUSES_COLUMNS = [
+    "run_id",
+    "account_id",
+    "transaction_id",
+    "event_date",
+    "order_id",
+    "offer_id",
+    "transaction_type",
+    "transaction_source",
+    "payment_status",
+    "bonus_status",
+    "bonus_account_year_month",
+    "service_name",
+    "amount",
+    "payload",
+    "ingested_at",
+]
+MARKETPLACE_SERVICES_COLUMNS = [
+    "run_id",
+    "account_id",
+    "service_row_id",
+    "service_sheet",
+    "service_category",
+    "event_date",
+    "order_id",
+    "offer_id",
+    "campaign_id",
+    "cost_after_netting",
+    "netted_bonuses",
+    "promo_bonuses",
+    "loyalty_discount",
+    "cost_before_netting",
+    "record_type",
     "payload",
     "ingested_at",
 ]
@@ -1080,6 +1122,18 @@ def _collect_report(
     ) -> list[dict[str, Any]]:
         parsed = parser(records, run_id=run_id, account_id=account_id)
         if table == "raw_ym_finance":
+            if report_type == "united-netting":
+                bonus_rows = parse_united_netting_bonuses(
+                    records, run_id=run_id, account_id=account_id
+                )
+                if bonus_rows:
+                    with contextlib.suppress(Exception):
+                        insert_rows(
+                            get_ch_client(),
+                            "raw_ym_netting_bonuses",
+                            NETTING_BONUSES_COLUMNS,
+                            bonus_rows,
+                        )
             return [
                 {
                     "run_id": run_id,
@@ -1090,6 +1144,10 @@ def _collect_report(
                     "offer_id": row.get("offer_id", ""),
                     "transaction_type": str(row.get("transaction_type") or "accrual"),
                     "service_type": str(row.get("service_type") or ""),
+                    "transaction_source": str(row.get("transaction_source") or ""),
+                    "payment_status": str(row.get("payment_status") or ""),
+                    "bonus_account_year_month": str(row.get("bonus_account_year_month") or ""),
+                    "service_name": str(row.get("service_name") or ""),
                     "amount": row.get("amount", 0.0),
                     "payout": row.get("payout", 0.0),
                     "payload": row["payload"],
@@ -1253,10 +1311,84 @@ def ym_backfill_pipeline(dataset: str, days: int = 14) -> dict[str, Any]:
     }
 
 
+@shared_task(name="tasks.ym_collect.ym_netting_bonuses_month")
+@credentials.marketplace_task("ym")
+def ym_netting_bonuses_month(year: int | None = None, month: int | None = None) -> dict[str, Any]:
+    """Monthly fallback request for united-netting `netting_bonuses` sheet (monthOfYear)."""
+    now = datetime.now(UTC)
+    target_year = year or now.year
+    target_month = month or now.month
+
+    def fetch(client: YmClient, _wm: datetime | None) -> list[dict[str, Any]]:
+        body: dict[str, Any] = {
+            "businessId": int(_business_id()),
+            "monthOfYear": {"year": target_year, "month": target_month},
+        }
+        return [
+            normalize_report_row(r)
+            for r in client.generate_and_fetch_report(
+                "united-netting", body, sheet_name="netting_bonuses"
+            )
+        ]
+
+    return _collect(
+        "ym_netting_bonuses_month",
+        "ym_finance",
+        "raw_ym_netting_bonuses",
+        NETTING_BONUSES_COLUMNS,
+        fetch,
+        lambda recs, run_id, account_id: parse_united_netting_bonuses(
+            recs, run_id=run_id, account_id=account_id
+        ),
+    )
+
+
+@shared_task(name="tasks.ym_collect.ym_marketplace_services_collect")
+@credentials.marketplace_task("ym")
+def ym_marketplace_services_collect(
+    days: int = 30, date_from: str | None = None, date_to: str | None = None
+) -> dict[str, Any]:
+    """Collect multi-sheet united-marketplace-services XLSX into raw_ym_marketplace_services."""
+    safe_days = max(1, min(days, 365))
+    now = datetime.now(UTC)
+    end_d = _parse_optional_date(date_to) or now.date()
+    start_d = _parse_optional_date(date_from) or (end_d - timedelta(days=safe_days))
+
+    def fetch(client: YmClient, _wm: datetime | None) -> list[dict[str, Any]]:
+        body: dict[str, Any] = {
+            "businessId": int(_business_id()),
+            "dateFrom": start_d.isoformat(),
+            "dateTo": end_d.isoformat(),
+        }
+        if not hasattr(client, "generate_and_fetch_multisheet_report"):
+            return []
+        sheets = client.generate_and_fetch_multisheet_report("united-marketplace-services", body)
+        return [{"_sheets": sheets}] if sheets else []
+
+    def parse(
+        records: list[dict[str, Any]], *, run_id: str, account_id: str
+    ) -> list[dict[str, Any]]:
+        out: list[dict[str, Any]] = []
+        for rec in records:
+            sheets = rec.get("_sheets")
+            if isinstance(sheets, dict):
+                out.extend(parse_united_marketplace_services(sheets, run_id, account_id))
+        return out
+
+    return _collect(
+        "ym_marketplace_services_collect",
+        "ym_finance",
+        "raw_ym_marketplace_services",
+        MARKETPLACE_SERVICES_COLUMNS,
+        fetch,
+        parse,
+    )
+
+
 @shared_task(name="tasks.ym_collect.ym_finance_recent")
 @credentials.marketplace_task("ym")
 def ym_finance_recent() -> dict[str, Any]:
-    return _collect_report(
+    res = _collect_report(
         "ym_finance_recent",
         "united-netting",
         3,
@@ -1264,6 +1396,10 @@ def ym_finance_recent() -> dict[str, Any]:
         FINANCE_COLUMNS,
         parse_united_netting,
     )
+    if res.get("status") in {"success", "partial"}:
+        with contextlib.suppress(Exception):
+            res["services_sync"] = ym_marketplace_services_collect(days=7)
+    return res
 
 
 @shared_task(name="tasks.ym_collect.ym_finance_backfill_days")
@@ -1282,6 +1418,10 @@ def ym_finance_backfill_days(
         date_to=date_to,
     )
     if res.get("status") in {"success", "partial"}:
+        with contextlib.suppress(Exception):
+            res["services_sync"] = ym_marketplace_services_collect(
+                days=days, date_from=date_from, date_to=date_to
+            )
         trigger_post_backfill_rebuild(
             days,
             get_redis_client(),

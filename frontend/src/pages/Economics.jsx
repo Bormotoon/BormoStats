@@ -16,7 +16,7 @@ const CATEGORY_LABELS_RU = {
   compensation: 'Компенсации и декомпенсации',
   other_accruals: 'Прочие начисления',
   marketing: 'Маркетинг и реклама',
-  acquiring: 'Эквайринг',
+  acquiring: 'Приём и перевод платежей',
   logistics: 'Логистика',
   reverse_logistics: 'Обратная логистика',
   storage: 'Хранение',
@@ -66,32 +66,63 @@ export default function Economics() {
     return [...old.filter(k=>!remove.has(k)),...(expanded?[g.columns[0].key]:g.columns.map(c=>c.key))];});
   const shownValue=(row,col)=>row.sku==='unallocated'&&col.key.endsWith('_unit')?row[col.key.slice(0,-5)]
     :row.sku==='unallocated'&&col.key==='period'?'Суммы за период':row[col.key];
+  const missingCellTitle = (row, colKey) => {
+    if (row[colKey] != null) return undefined;
+    if (colKey === 'roi' || colKey === 'profit_pct') {
+      if (row.cogs == null) return 'Не задана себестоимость';
+      if (row.cogs <= 0) return 'Себестоимость равна 0';
+      return row.data_status_reason || 'Прибыль не определена';
+    }
+    return row.data_status_reason || undefined;
+  };
+  const taxDisabled = !data?.tax_enabled || data?.tax_status === 'disabled';
   const exportView=()=>{
     const cols=visibleCols;
-    const showDataStatus = Boolean(data.finance_status && data.finance_status !== 'complete');
+    const showDataStatus = Boolean(
+      (data.finance_status && data.finance_status !== 'complete')
+      || data.data_status_reason
+      || filtered.some((r) => Boolean(r.data_status_reason || r.is_estimated))
+    );
     const rowsToExport = [data.total, ...filtered].filter(Boolean).map((r) => {
       const base = cols.map((c) => {
         const val = shownValue(r, c);
-        if (c.type === 'percent' && val == null) {
-          return (c.key === 'roi' || c.key === 'profit_pct') ? '— (не задана себестоимость)' : '—';
-        }
-        return val;
+        return val === undefined ? null : val;
       });
       if (showDataStatus) {
         const rowEstimated = Boolean(r.is_estimated || (r.sku === 'total' && data.is_estimated));
-        base.push(r.sku === 'unallocated' ? '—' : rowEstimated ? 'Расчётная оценка (фин. отчёт не загружен)' : 'Подтверждено (фин. отчёт)');
+        const rowReason = r.data_status_reason || (r.sku === 'total' ? data.data_status_reason : null);
+        base.push(
+          r.sku === 'unallocated'
+            ? '—'
+            : rowReason || (rowEstimated ? 'Расчётная оценка' : 'Подтверждено')
+        );
       }
       return base;
     });
+    const colCount = cols.length + (showDataStatus ? 1 : 0);
+    if (taxDisabled) {
+      const taxRow = new Array(colCount).fill('');
+      taxRow[0] = 'Налог';
+      if (taxRow.length > 1) taxRow[1] = 'Без учёта налога';
+      rowsToExport.unshift(taxRow);
+    }
     if (showDataStatus) {
-      const modeRow = new Array(cols.length + 1).fill('');
+      const modeRow = new Array(colCount).fill('');
       modeRow[0] = 'Режим расчёта';
-      if (modeRow.length > 1) modeRow[1] = 'Расчётная оценка (финансовый отчёт не загружен)';
-      if (modeRow.length > 2) modeRow[2] = data.finance_error_message || '';
+      if (modeRow.length > 1) {
+        modeRow[1] = data.data_status_reason || data.finance_error_message || 'Частичные или оценочные данные';
+      }
+      if (
+        modeRow.length > 2
+        && data.finance_error_message
+        && data.finance_error_message !== modeRow[1]
+      ) {
+        modeRow[2] = data.finance_error_message;
+      }
       rowsToExport.unshift(modeRow);
     }
     if (Math.abs(data.unreconciled_delta || 0) > 0.01) {
-      const deltaRow = new Array(cols.length + (showDataStatus ? 1 : 0)).fill('');
+      const deltaRow = new Array(colCount).fill('');
       deltaRow[0] = 'Неразобранная разница сверки';
       if (deltaRow.length > 1) deltaRow[1] = Number((data.unreconciled_delta || 0).toFixed(2));
       rowsToExport.push(deltaRow);
@@ -147,7 +178,7 @@ export default function Economics() {
     </div>}
     <div className="text-xs text-[var(--color-on-surface-variant)] flex flex-wrap gap-x-4 gap-y-1">
       <span>Артикулов: {filtered.length} · Период: {dateFrom}–{dateTo}</span>
-      <span>{data.tax_enabled?`Налог ${data.tax_rate_pct}% · ${data.tax_estimate?'оценка по дням / открытым месяцам':'по закрытым отчётам реализации'}`:'Налог отключён'}</span>
+      <span>{taxDisabled?'Без учёта налога':`Налог ${data.tax_rate_pct}% · ${data.tax_estimate?'оценка по дням / открытым месяцам':'по закрытым отчётам реализации'}`}</span>
       <span>Нажмите + / − в заголовке группы, чтобы раскрыть детали</span>
       <span>Без распределения между артикулами · реклама по SKU: {(data.ads_sku_linked||0).toLocaleString('ru-RU',{maximumFractionDigits:2})} ₽</span>
       {hasOzon&&<span>СНГ: {data.cis_coverage_complete?`${data.total?.sales_cis??0} шт. · отчёты за весь период`:'период загружен не полностью'}</span>}
@@ -176,7 +207,7 @@ export default function Economics() {
         </thead>
         <tbody>
           {[...(data.total?[data.total]:[]),...filtered].map((row,i)=><tr key={row.sku} className={i===0?'font-semibold':'hover:bg-slate-50'}>
-            {visibleCols.map(c=><td key={c.key} title={c.key==='offer_id'?`${row.title||''} · SKU ${row.sku}`:(c.key==='roi'||c.key==='profit_pct')&&row[c.key]==null?'Не задана себестоимость':undefined}
+            {visibleCols.map(c=><td key={c.key} title={c.key==='offer_id'?`${row.title||''} · SKU ${row.sku}${row.data_status_reason?` · ${row.data_status_reason}`:''}`:missingCellTitle(row,c.key)}
               className={`border-b border-r border-slate-200 px-2 py-2 tabular-nums whitespace-nowrap ${i===0?'bg-[#eaf1f7]':row.sku==='unallocated'?'bg-amber-50':c.key==='image_url'||c.key==='offer_id'?'bg-white':''} ${c.type==='text'?'text-left':'text-right'} ${typeof row[c.key]==='number'&&row[c.key]<0?'text-red-700':''}`}
               style={sticky(c)}>{cell(row,c)}</td>)}
           </tr>)}

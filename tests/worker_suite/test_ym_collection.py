@@ -487,3 +487,103 @@ def test_two_shops_of_same_business_keep_isolated_watermarks_and_locks(
     assert ("ym_finance", "shop-102") in locks_seen
     assert ("ym_finance", "shop-101") in watermarks
     assert ("ym_finance", "shop-102") in watermarks
+
+
+def test_united_netting_and_services_write_all_three_tables(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Defect 4: ym_finance_recent writes raw_ym_finance, raw_ym_netting_bonuses & services."""
+    inserted: list[tuple[str, list[dict[str, Any]]]] = []
+
+    class FullYmClient:
+        def campaigns(self) -> list[dict[str, Any]]:
+            return [{"id": 222, "business": {"id": 111}}]
+
+        def generate_and_fetch_report(
+            self, kind: str, body: dict[str, Any], **_kw: Any
+        ) -> list[dict[str, Any]]:
+            if kind == "united-netting":
+                return [
+                    {
+                        "transactionDate": "2026-11-20",
+                        "orderId": "12345",
+                        "shopSku": "SKU1",
+                        "transactionType": "Удержание",
+                        "transactionSource": "Оплата услуг Маркета",
+                        "paymentStatus": "Удержан",
+                        "offerOrServiceName": "Размещение товарных предложений",
+                        "amount": "-10.00",
+                        "partnerId": "222",
+                    },
+                    {
+                        "transactionDate": "2026-11-20",
+                        "orderId": "12345",
+                        "shopSku": "SKU1",
+                        "transactionType": "Списание",
+                        "transactionSource": "Скидка за участие в совместных акциях",
+                        "paymentStatus": "Справочно: списан с баланса",
+                        "bonusAccountYearMonth": "2026-11",
+                        "offerOrServiceName": "Размещение",
+                        "amount": "-100.00",
+                        "partnerId": "222",
+                    },
+                ]
+            return []
+
+        def generate_and_fetch_multisheet_report(
+            self, kind: str, body: dict[str, Any], **_kw: Any
+        ) -> dict[str, list[dict[str, Any]]]:
+            assert kind == "united-marketplace-services"
+            return {
+                "Размещение товаров и услуг": [
+                    {
+                        "Номер заказа или отгрузки": "12345",
+                        "Ваш SKU": "SKU1",
+                        "Дата и время оказания услуги": "2026-11-20",
+                        "Стоимость услуги (AY = AK - AM + AS + AU - AV - AW - AX), ₽": "10.0",
+                        "Скидка за участие в совместных акциях": "100.0",
+                    }
+                ]
+            }
+
+        def close(self) -> None:
+            pass
+
+    import contextlib
+
+    @contextlib.contextmanager
+    def noop_lock(*_a: Any, **_kw: Any) -> Any:
+        yield type("Lock", (), {"ensure_held": staticmethod(lambda: None)})()
+
+    monkeypatch.setattr(ym_collect, "_client", lambda: FullYmClient())
+    monkeypatch.setattr(ym_collect, "get_ch_client", lambda: object())
+    monkeypatch.setattr(ym_collect, "get_redis_client", lambda: object())
+    monkeypatch.setattr(ym_collect, "lock_scope", noop_lock)
+    monkeypatch.setattr(
+        ym_collect,
+        "insert_rows",
+        lambda _ch, table, _cols, rows: inserted.append((table, list(rows))) or len(rows),
+    )
+    monkeypatch.setattr(ym_collect, "log_task_run", lambda *_a, **_kw: None)
+    monkeypatch.setattr(ym_collect, "new_run_context", lambda: ("run", datetime.now(UTC)))
+    monkeypatch.setattr(ym_collect, "ensure_ym_account_registered", lambda *_a: None)
+    monkeypatch.setattr(ym_collect, "_with_product_ids", lambda _c, rows, **_k: rows)
+    monkeypatch.setattr(
+        ym_collect, "get_watermark", lambda *_a, **_kw: datetime(2026, 11, 18, tzinfo=UTC)
+    )
+    monkeypatch.setattr(ym_collect, "set_watermark", lambda *_a: True)
+    monkeypatch.setattr(ym_collect, "YM_BUSINESS_ID", "111")
+    monkeypatch.setattr(ym_collect, "YM_CAMPAIGN_ID", "222")
+    monkeypatch.setattr(ym_collect, "YM_ACCOUNT_ID", "222")
+    monkeypatch.setattr(
+        ym_collect,
+        "_get_ym_sync_settings",
+        lambda *_a: {"enabled": True, "history_days": 3, "overlap_days": 1},
+    )
+
+    res = ym_collect.ym_finance_recent()
+    assert res["status"] == "success"
+    tables_written = {t for t, rows in inserted if rows}
+    assert "raw_ym_finance" in tables_written
+    assert "raw_ym_netting_bonuses" in tables_written
+    assert "raw_ym_marketplace_services" in tables_written

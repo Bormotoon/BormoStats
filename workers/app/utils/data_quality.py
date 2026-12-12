@@ -353,6 +353,47 @@ EXPECTED_SCHEMA: dict[str, frozenset[str]] = {
     "dim_account": frozenset({"account_id", "marketplace", "organization_id"}),
     "dim_actionable_task": frozenset({"task_id", "organization_id", "dedupe_key", "status"}),
     "sys_marketplace_actions": frozenset({"idempotency_key", "status", "organization_id"}),
+    "raw_ym_finance": frozenset(
+        {
+            "account_id",
+            "transaction_id",
+            "event_date",
+            "transaction_type",
+            "service_type",
+            "transaction_source",
+            "payment_status",
+            "bonus_account_year_month",
+            "service_name",
+            "amount",
+        }
+    ),
+    "raw_ym_netting_bonuses": frozenset(
+        {
+            "account_id",
+            "transaction_id",
+            "event_date",
+            "transaction_type",
+            "transaction_source",
+            "payment_status",
+            "bonus_status",
+            "bonus_account_year_month",
+            "service_name",
+            "amount",
+        }
+    ),
+    "raw_ym_marketplace_services": frozenset(
+        {
+            "account_id",
+            "service_row_id",
+            "service_sheet",
+            "service_category",
+            "event_date",
+            "cost_after_netting",
+            "netted_bonuses",
+            "promo_bonuses",
+            "cost_before_netting",
+        }
+    ),
     "dim_review_settings": frozenset(
         {
             "organization_id",
