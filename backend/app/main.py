@@ -54,7 +54,7 @@ from app.core.deps import (
     open_redis_client,
 )
 from app.core.logging import configure_logging
-from app.core.observability import ObservabilityMiddleware
+from app.core.observability import ObservabilityMiddleware, apply_response_headers
 from app.core.ops_metrics import OperationalMetricsRefresher
 from app.core.ratelimit import setup_rate_limiter
 from app.core.security import constant_time_equals
@@ -357,10 +357,12 @@ async def unhandled_exception_handler(request: Request, exc: Exception) -> JSONR
         method=request.method,
         error=str(exc),
     )
-    return JSONResponse(
+    response = JSONResponse(
         status_code=500,
         content=_error_payload(code="internal_error", message="internal server error"),
     )
+    apply_response_headers(request, response)
+    return response
 
 
 # -- Health, metrics, schema --------------------------------------------------------------

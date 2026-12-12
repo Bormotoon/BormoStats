@@ -12,6 +12,13 @@ Every request resolves to an `AuthContext` (`principal_id`, `organization_id`, `
 `scopes`, `auth_method`). Services receive the organization from this context only;
 request bodies and query parameters cannot select a tenant.
 
+## HTTP caching
+
+The backend sends `Cache-Control: no-store` on API responses under `/api/`, including
+analytics, CSV downloads and errors. Keep this header when configuring a reverse proxy.
+The server can still reuse query results in Redis. Static files under `/ui/` keep their
+own cache policy. The header does not delete files a user saves to disk.
+
 ## Roles and scopes
 
 | Role | Satisfies | Scopes |

@@ -66,6 +66,23 @@ def _write_audit(app: FastAPI, row: dict[str, Any]) -> None:
         LOGGER.warning("audit_write_failed", action=row.get("action"), error=str(exc))
 
 
+def apply_response_headers(request: Request, response: Response) -> None:
+    """Keep normal responses and errors rendered outside the middleware consistent."""
+    request_id = getattr(request.state, "request_id", None)
+    if request_id:
+        response.headers[REQUEST_ID_HEADER] = request_id
+    response.headers["X-API-Version"] = "1"
+    response.headers["X-Content-Type-Options"] = "nosniff"
+    response.headers["X-Frame-Options"] = "SAMEORIGIN"
+    response.headers["Referrer-Policy"] = "strict-origin-when-cross-origin"
+    response.headers["Permissions-Policy"] = "geolocation=(), camera=(), microphone=(), payment=()"
+    if request.url.path.startswith("/api/"):
+        response.headers["Cache-Control"] = "no-store"
+        response.headers["Content-Security-Policy"] = "default-src 'none'; frame-ancestors 'none'"
+    if get_settings().is_strict_env:
+        response.headers["Strict-Transport-Security"] = "max-age=31536000; includeSubDomains"
+
+
 class ObservabilityMiddleware(BaseHTTPMiddleware):
     async def dispatch(self, request: Request, call_next: RequestResponseEndpoint) -> Response:
         request_id = resolve_request_id(request.headers.get(REQUEST_ID_HEADER))
@@ -76,24 +93,7 @@ class ObservabilityMiddleware(BaseHTTPMiddleware):
         try:
             response = await call_next(request)
             status_code = response.status_code
-            response.headers[REQUEST_ID_HEADER] = request_id
-            response.headers["X-API-Version"] = "1"
-            response.headers["X-Content-Type-Options"] = "nosniff"
-            response.headers["X-Frame-Options"] = "SAMEORIGIN"
-            response.headers["Referrer-Policy"] = "strict-origin-when-cross-origin"
-            response.headers["Permissions-Policy"] = (
-                "geolocation=(), camera=(), microphone=(), payment=()"
-            )
-            if request.url.path.startswith(("/api/v1/auth/", "/api/v1/marketplace-credentials")):
-                response.headers["Cache-Control"] = "no-store"
-            if request.url.path.startswith("/api/"):
-                response.headers["Content-Security-Policy"] = (
-                    "default-src 'none'; frame-ancestors 'none'"
-                )
-            if get_settings().is_strict_env:
-                response.headers["Strict-Transport-Security"] = (
-                    "max-age=31536000; includeSubDomains"
-                )
+            apply_response_headers(request, response)
             return response
         finally:
             route = _route_template(request)

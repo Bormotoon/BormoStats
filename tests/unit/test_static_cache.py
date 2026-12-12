@@ -5,6 +5,7 @@ from __future__ import annotations
 from pathlib import Path
 
 import pytest
+from app.core.observability import ObservabilityMiddleware
 from app.core.static_files import (
     DEFAULT_CACHE_CONTROL,
     IMMUTABLE_CACHE_CONTROL,
@@ -39,6 +40,7 @@ def client(tmp_path: Path) -> TestClient:
     (tmp_path / "index.html").write_text("<!doctype html>")
     (tmp_path / "assets" / "index-B0iVlrdM.js").write_text("console.log(1)")
     app = Starlette()
+    app.add_middleware(ObservabilityMiddleware)
     app.mount("/ui", CachedStaticFiles(directory=tmp_path, html=True), name="ui")
     return TestClient(app)
 

@@ -45,6 +45,7 @@ def test_public_endpoint_rejects_invalid_marketplace_with_standard_error(
     response = client.get("/api/v1/sales/daily", params={"marketplace": "amazon"})
 
     assert response.status_code == 422
+    assert response.headers["Cache-Control"] == "no-store"
     payload = response.json()
     assert payload["detail"] == "validation failed"
     assert payload["error"]["code"] == "validation_error"
@@ -139,11 +140,17 @@ def test_public_endpoint_sanitizes_unhandled_errors(
     app.dependency_overrides[get_ch_client] = lambda: object()
     try:
         with TestClient(app, raise_server_exceptions=False, headers=ADMIN_HEADERS) as test_client:
-            response = test_client.get("/api/v1/sales/daily")
+            response = test_client.get("/api/v1/sales/daily", headers={"X-Request-ID": "sales-500"})
     finally:
         app.dependency_overrides.clear()
 
     assert response.status_code == 500
+    assert response.headers["Cache-Control"] == "no-store"
+    assert (
+        response.headers["Content-Security-Policy"] == "default-src 'none'; frame-ancestors 'none'"
+    )
+    assert response.headers["X-Content-Type-Options"] == "nosniff"
+    assert response.headers["X-Request-ID"] == "sales-500"
     assert response.json() == {
         "detail": "internal server error",
         "error": {
