@@ -83,6 +83,7 @@ def test_download_serves_file_of_own_org_only(ch: FakeClickHouse) -> None:
     ch.on("FROM sys_export_jobs", [JOB])
     response = _client().get(f"/api/v1/exports/{JOB['export_id']}/download")
     assert response.status_code == 200
+    assert response.headers["Cache-Control"] == "no-store"
     assert response.text.startswith("day,marketplace")
     _, params = ch.queries[-1]
     assert params["oid"] == "org-a"

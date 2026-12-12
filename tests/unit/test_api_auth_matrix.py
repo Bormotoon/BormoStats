@@ -63,6 +63,7 @@ def test_route_inventory_is_not_empty() -> None:
 def test_every_api_route_requires_credentials(client: TestClient, method: str, path: str) -> None:
     response = client.request(method, path, json={})
     assert response.status_code == 401, (method, path, response.text)
+    assert response.headers["Cache-Control"] == "no-store"
 
 
 def test_sign_in_with_unknown_credentials_is_rejected(client: TestClient) -> None:
@@ -70,6 +71,7 @@ def test_sign_in_with_unknown_credentials_is_rejected(client: TestClient) -> Non
         "/api/v1/auth/login", json={"email": "nobody@example.com", "password": "whatever1"}
     )
     assert response.status_code == 401
+    assert response.headers["Cache-Control"] == "no-store"
 
 
 @pytest.mark.parametrize(("method", "path"), _api_routes())

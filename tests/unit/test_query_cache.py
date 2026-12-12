@@ -184,6 +184,7 @@ def test_analytics_endpoint_reuses_cached_rows(
     second = client.get("/api/v1/sales/daily", params=params)
 
     assert first.status_code == second.status_code == 200
+    assert first.headers["Cache-Control"] == second.headers["Cache-Control"] == "no-store"
     assert first.json() == second.json()
     assert first.json()["items"] == [{"day": "2026-09-01", "revenue": 10.0}]
     assert _sales_queries(ch) == 1
