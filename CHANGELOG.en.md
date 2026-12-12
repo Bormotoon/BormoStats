@@ -5,6 +5,33 @@
 All notable changes to this project are documented here. The project follows
 [Semantic Versioning](https://semver.org/); database migrations are listed per release.
 
+## [1.7.0] — 2026-12-12
+
+**Bilingual interactive page tours with progress tracking, sidebar/table/select UX polish, Yandex Market unit economics (TZ 1.3), and API/export security hardening.**
+
+### Added
+
+- **Guided page tours (#127 + follow-up):**
+  - Step-by-step Russian and English walkthroughs on the sign-in screen and all 23 sections powered by lazy-loaded `Guide.js 0.1.0` (MIT), role-aware and read-only, with `prefers-reduced-motion`, background `inert` isolation, and focus restoration.
+  - Keyboard controls: `?` opens the tour menu outside inputs, `←`/`→` navigate steps, `Esc` exits; the launcher can be hidden per browser and restored via **Settings → Show tour button**.
+  - Browser-local completion tracking (`Completed: X of 23` in `localStorage`, no PII), **Done** badge, replay button, and progress reset.
+  - Automated tour integrity & static HTML safety unit tests (`guide.test.mjs`) and expanded Playwright E2E coverage (18 tests).
+- **Quick warehouse link:** **Open warehouse** button in the header when BormoBridge is connected (opens BormoSklad in a new tab).
+- **Unified `<select>` styling:** consistent single-select styling across the app (including tables and the date picker) with progressive `appearance: base-select` and native fallback.
+
+### Changed & Fixed
+
+- **Yandex Market unit economics (TZ 1.3):** implemented pre-netting service base, bonus contour (`bonus_accrued_rub`, `bonus_netted_rub`), order-subtype coverage, stable netting `tx_id` generation, deduplication, locks, and coverage status reporting.
+- **Sidebar, table, and History UX (#127):**
+  - Independent scrolling for sidebar settings and container-responsive field layout (`@container`) in `BormoSkladBridgeCard`.
+  - Translated `sales`/`stocks` dataset labels and null-safe summary rendering in History.
+  - Viewport-contained table scrolling in Pricing on desktop, inset scrollbars inside rounded `DataTable` containers, and `6px` scrollbar spacing beside P&L values.
+  - Updated Russian and English Starlight guides for page tours and BormoSklad setup.
+- **API & export security:**
+  - Disabled HTTP caching of API responses (`Cache-Control: no-store`) while preserving security headers on error responses (#126), plus hardened `X-Request-ID` fallback.
+  - Extended CSV/spreadsheet formula-injection protection across headers and rows (#125) with stricter numeric checks.
+- **Production & infra fixes:** resolved funnel SQL, bridge worker import, WB Adverts v3, `llama.cpp` Redis DNS, and `host-gateway` compose override wiring.
+
 ## [1.6.0] — 2026-12-11
 
 **BormoBridge ↔ BormoSklad security, reliability, and feature upgrade (scheduled realization push, PIM catalog export, reactive Repricer mart refresh, batch FBS delegation, and diagnostics).**

@@ -81,6 +81,7 @@ starts in **dry-run**, and requires an explicit global switch (`MARKETPLACE_ACTI
 - **Daily & Monthly P&L + Realization Taxes (`/#/pnl`, `/#/taxes`, `/#/sales-monthly`)**: dated and monthly indirect expenses, Ozon factoring adjustments, realization tax calculation (`confirmed` closed reports vs. `estimated` open days), USN 6% + 1% over 300k RUB calculator, and monthly sales summary up to 730 days
 - **ABC/XYZ** assortment matrix (revenue share × weekly demand stability) & **30-day KPIs**
 - **Excel everywhere**: per-column filters (`> 100`, `10-20`), sorting, and instant `.xlsx` export of any table
+- **Built-in guided tours (RU/EN)**: role-aware interactive walkthroughs on the sign-in screen and all 23 sections with `?` shortcut, arrow-key navigation, and local completion progress (`X of 23`)
 
 </td>
 <td width="50%" valign="top">
@@ -120,7 +121,7 @@ starts in **dry-run**, and requires an explicit global switch (`MARKETPLACE_ACTI
 - **Multi-tenant RBAC**: organizations, roles (`owner`, `admin`, `manager`, `analyst`, `viewer`), and per-user API keys (`bsk_…`) stored as salted `scrypt` hashes
 - **Cost & Finance Isolation**: strict `ManagerAuth` masking of procurement costs (`cost_price_rub`), unit economics, and financial overlays in both API responses, CSV exports, and Redis query cache keys
 - **Session Coherence**: password changes, admin resets, and member updates immediately revoke active sessions and flush the in-memory auth cache
-- **Defensive Security**: HTTP security headers (`CSP`, `HSTS`, `X-Frame-Options`, `nosniff`), `.xlsx` zip-bomb & buffer-overflow guards, CSV formula-injection neutralization, SQL path-traversal bounds checks, and frontend image URL scheme sanitization
+- **Defensive Security**: HTTP security headers (`CSP`, `HSTS`, `X-Frame-Options`, `nosniff`, `Cache-Control: no-store` on API responses including errors), `.xlsx` zip-bomb & buffer-overflow guards, CSV formula-injection neutralization across headers and rows, SQL path-traversal bounds checks, and frontend image URL scheme sanitization
 - **Hardened Containers & Local Assets**: non-root, read-only rootfs, `no-new-privileges`, TLS-only Nginx entry point, and self-hosted fonts (`Manrope`, `IBM Plex Mono`) with zero external font calls
 - **Supply Chain**: hash-locked Python/Node deps, digest-pinned Docker images, `pip-audit`, `npm audit`, Grype, and SPDX SBOM in CI
 
@@ -329,7 +330,7 @@ BormoStats/
   - **Realization reports** — pushed daily (`04:15 UTC`) or on demand into idempotent commission reports with sales, returns, commissions, and actual period logistics.
   - **PIM catalog & ERP replenishment drafts** — product cards/barcodes enrich ERP SKU links, and multi-line purchase orders or warehouse moves can be created directly from the Stocks page.
   - **Unified FBS stock push** — optional single-batch FBS stock delegation to BormoSklad (`delegate_fbs_stocks`) to prevent conflicting marketplace updates.
-- **Security & diagnostics:** `HMAC-SHA256` with replay protection, strict tenant isolation, bidirectional option/disconnect sync with zero data loss, **Sync Now**, **Ping**, and unmatched SKU diagnostics (`/api/v1/bridge/unmatched-skus`).
+- **Security & diagnostics:** `HMAC-SHA256` with replay protection, strict tenant isolation, bidirectional option/disconnect sync with zero data loss, quick **Open warehouse** header link, **Sync Now**, **Ping**, and unmatched SKU diagnostics (`/api/v1/bridge/unmatched-skus`).
 
 ## 📡 API
 
