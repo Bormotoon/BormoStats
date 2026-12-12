@@ -31,6 +31,8 @@ from common.exports import (
 LOGGER = structlog.get_logger(__name__)
 PRUNE_TASK = "tasks.exports.prune_exports"
 DEFAULT_WINDOW_DAYS = 30
+# Some spreadsheet importers recognize full-width operators in localized text.
+CSV_TEXT_PREFIXES = "=+-@\t\r\n\uff1d\uff0b\uff0d\uff20"
 
 
 def _load_job(client: Client, organization_id: str, export_id: str) -> dict[str, Any] | None:
@@ -80,17 +82,19 @@ def build_query_parameters(
 
 def sanitize_csv_cell(val: Any) -> Any:
     """Neutralize formula injection in CSV cells while preserving valid numbers."""
-    if isinstance(val, str) and val:
-        first = val[0]
-        if first in ("=", "+", "-", "@", "\t", "\r"):
-            if first in ("+", "-"):
-                try:
-                    float(val)
-                    return val
-                except ValueError:
-                    pass
-            return f"'{val}"
-    return val
+    if not isinstance(val, str):
+        return val
+    # Inspect past padding without removing it from the exported value.
+    text = val.lstrip(" \u00a0\ufeff")
+    if not text or text[0] not in CSV_TEXT_PREFIXES:
+        return val
+    if text[0] in "+-":
+        try:
+            float(text)
+            return val
+        except ValueError:
+            pass
+    return f"'{val}"
 
 
 def write_csv(

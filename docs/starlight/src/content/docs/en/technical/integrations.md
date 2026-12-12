@@ -64,6 +64,8 @@ curl --fail-with-body --silent --show-error \
 
 Downloading before completion returns `409`. The same status code is returned when `status` is `done` if the file has already been purged. A scheduled worker cleans up export files older than 7 days. CSV files are encoded in UTF-8 with BOM so Excel opens them cleanly. A single export is capped at 1,000,000 rows; if your export hits the cap, split the request into smaller date ranges.
 
+BormoStats adds an apostrophe to text that starts like a spreadsheet formula. For example, the SKU `+SKU` appears in the CSV as `'+SKU`, while the amount `-12.50` stays unchanged. If you parse the file in code, the apostrophe is part of the field value.
+
 Date filters are supported for `sales_daily`, `sales_monthly`, `finance_daily`, `funnel_daily`, and `ads_daily`, with a maximum range of 366 days. `stocks_current` exports the latest snapshot and includes inventory cost for `manager` roles and above. `kpis` exports summary KPIs. See the full list in the [export registry](https://github.com/Bormotoon/BormoStats/blob/main/common/exports.py).
 
 ## Updating Stock Levels

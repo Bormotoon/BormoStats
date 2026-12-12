@@ -14,7 +14,6 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
-from types import SimpleNamespace
 from uuid import uuid4
 from zoneinfo import ZoneInfo
 
@@ -44,7 +43,7 @@ for key, value in {
     os.environ.setdefault(key, value)
 
 from app.core.config import get_settings
-from app.core.deps import close_ch_client, get_app_settings, get_ch_client
+from app.core.deps import close_ch_client, get_ch_client
 from app.db.ch import build_raw_client
 from app.main import app
 from app.tasks import marts, transforms
@@ -396,7 +395,7 @@ def _ingest_sample_marketplace_data(monkeypatch: pytest.MonkeyPatch) -> date:
     from app.tasks import ozon_collect, wb_collect
 
     recent_ts = datetime.now(UTC).replace(microsecond=0) - timedelta(days=1)
-    monkeypatch.setattr(wb_collect, "_wb_client", lambda: FakeWbApi(recent_ts))
+    monkeypatch.setattr(wb_collect, "_wb_client", lambda capability: FakeWbApi(recent_ts))
     monkeypatch.setattr(ozon_collect, "_ozon_client", lambda: FakeOzonApi(recent_ts))
     monkeypatch.setattr(
         ozon_collect, "_ozon_performance_client", lambda: FakeOzonPerformance(recent_ts)
@@ -525,9 +524,7 @@ def _raw_row_count(env: IntegrationEnv) -> int:
 
 async def _run_api_latency_smoke(env: IntegrationEnv, target_day: str) -> dict[str, float | int]:
     ch_client = env.ch_client()
-    settings = SimpleNamespace(redis_url=env.redis_url, admin_api_key=env.admin_api_key)
     app.dependency_overrides[get_ch_client] = lambda: ch_client
-    app.dependency_overrides[get_app_settings] = lambda: settings
 
     latencies_ms: list[float] = []
     total_requests = 50
@@ -539,6 +536,7 @@ async def _run_api_latency_smoke(env: IntegrationEnv, target_day: str) -> dict[s
         async with httpx.AsyncClient(
             transport=transport,
             base_url="http://testserver",
+            headers={"X-API-Key": env.admin_api_key},
             limits=httpx.Limits(max_connections=concurrency, max_keepalive_connections=concurrency),
         ) as client:
 
