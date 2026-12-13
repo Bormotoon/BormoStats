@@ -509,7 +509,13 @@ class YmClient:
         if not sheets:
             return []
         if sheet_name:
-            return list(sheets.get(sheet_name, []))
+            if sheet_name in sheets:
+                return list(sheets[sheet_name])
+            if sheet_name == "netting_bonuses":
+                for cand in ("Отчёт о платежах", "Сводка"):
+                    if cand in sheets:
+                        return list(sheets[cand])
+            return []
         if report_type == "united-netting":
             if "Отчёт о платежах" in sheets:
                 return list(sheets["Отчёт о платежах"])

@@ -7,6 +7,7 @@ import inspect
 import os
 from contextvars import ContextVar
 from datetime import UTC, date, datetime, timedelta
+from decimal import Decimal, InvalidOperation
 from typing import Any
 from zoneinfo import ZoneInfo
 
@@ -1020,6 +1021,16 @@ def _campaign_rows(client: YmClient, fetch: Any) -> list[dict[str, Any]]:
 
 def _normalize_campaign_id(val: Any) -> str:
     s = str(val or "").strip()
+    if not s:
+        return ""
+    if s.isdigit():
+        return s
+    try:
+        dec = Decimal(s)
+        if dec.is_finite() and dec == dec.to_integral_value():
+            return str(int(dec))
+    except InvalidOperation, ValueError:
+        pass
     if s.endswith(".0") and s[:-2].isdigit():
         return s[:-2]
     return s
@@ -1122,7 +1133,9 @@ def _collect_report(
                         or row.get("campaignId")
                     )
                     if explicit_cid is not None and str(explicit_cid).strip() != "":
-                        if str(explicit_cid).strip() == _campaign_id():
+                        if _normalize_campaign_id(explicit_cid) == _normalize_campaign_id(
+                            _campaign_id()
+                        ):
                             win_records.append({**row, "_campaignId": _campaign_id()})
                     elif _campaign_id() == primary_shop_id:
                         win_records.append({**row, "_campaignId": _campaign_id()})
@@ -1378,16 +1391,19 @@ def ym_netting_bonuses_month(year: int | None = None, month: int | None = None) 
     target_month = month or now.month
 
     def fetch(client: YmClient, _wm: datetime | None) -> list[dict[str, Any]]:
+        target_cid = _campaign_id()
         body: dict[str, Any] = {
             "businessId": int(_business_id()),
+            "campaignIds": [int(target_cid)],
             "monthOfYear": {"year": target_year, "month": target_month},
         }
-        return [
+        rows = [
             normalize_report_row(r)
             for r in client.generate_and_fetch_report(
                 "united-netting", body, sheet_name="netting_bonuses"
             )
         ]
+        return [r for r in rows if _row_matches_campaign(r, target_cid)]
 
     return _collect(
         "ym_netting_bonuses_month",

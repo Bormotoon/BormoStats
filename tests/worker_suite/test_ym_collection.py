@@ -695,3 +695,101 @@ def test_ym_client_select_xlsx_sheet_for_united_netting() -> None:
     rows = YmClient._select_xlsx_sheet_rows(sheets, report_type="united-netting", sheet_name=None)
     assert len(rows) == 1
     assert rows[0]["Тип транзакции"] == "Начисление"
+
+    # Fallback when sheet_name="netting_bonuses" is requested on an XLSX workbook
+    bonus_rows = YmClient._select_xlsx_sheet_rows(
+        sheets, report_type="united-netting", sheet_name="netting_bonuses"
+    )
+    assert len(bonus_rows) == 1
+    assert bonus_rows[0]["Тип транзакции"] == "Начисление"
+
+
+def test_ym_campaign_filter_handles_xlsx_scientific_notation() -> None:
+    """XLSX scientific notation shop IDs (e.g. 2.17081369E8) must match target campaign."""
+    assert ym_collect._normalize_campaign_id("2.17081369E8") == "217081369"
+    assert ym_collect._normalize_campaign_id("217081369.0") == "217081369"
+    assert ym_collect._normalize_campaign_id("217081369") == "217081369"
+    assert ym_collect._row_matches_campaign({"ID магазинов": "2.17081369E8"}, "217081369") is True
+    assert (
+        ym_collect._row_matches_campaign(
+            {"ID магазинов": "2.17081369E8, 2.17137327E8"}, "217081369"
+        )
+        is True
+    )
+    assert ym_collect._row_matches_campaign({"ID магазинов": "2.17137327E8"}, "217081369") is False
+
+
+def test_ym_netting_bonuses_month_passes_campaign_and_filters_scientific_id(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """ym_netting_bonuses_month must scope request to campaignIds and filter scientific IDs."""
+    captured_bodies: list[dict[str, Any]] = []
+    inserted: list[tuple[str, list[dict[str, Any]]]] = []
+
+    class FakeClient:
+        def __enter__(self) -> FakeClient:
+            return self
+
+        def __exit__(self, *_: object) -> None:
+            return None
+
+        def generate_and_fetch_report(
+            self, _report_type: str, body: dict[str, Any], *, sheet_name: str | None = None
+        ) -> list[dict[str, Any]]:
+            captured_bodies.append(dict(body))
+            return [
+                {
+                    "ID магазинов": "2.17081369E8",
+                    "Дата транзакции": "15.11.2026 10:00",
+                    "Номер заказа или отгрузки": "6.4970429314E10",
+                    "Ваш SKU": "TRE778",
+                    "Сумма транзакции, ₽": "784.0",
+                    "Тип транзакции": "Начисление",
+                    "Источник транзакции": "Баллы за скидку Маркета",
+                    "Статус": "Справочно: пополнен баланс",
+                },
+                {
+                    "ID магазинов": "2.17137327E8",
+                    "Дата транзакции": "15.11.2026 10:00",
+                    "Номер заказа или отгрузки": "9.9999999999E10",
+                    "Ваш SKU": "OTHER",
+                    "Сумма транзакции, ₽": "500.0",
+                    "Тип транзакции": "Начисление",
+                    "Источник транзакции": "Баллы за скидку Маркета",
+                    "Статус": "Справочно: пополнен баланс",
+                },
+            ]
+
+        def close(self) -> None:
+            return None
+
+    import contextlib
+
+    @contextlib.contextmanager
+    def noop_lock(*_a: Any, **_kw: Any) -> Any:
+        yield type("Lock", (), {"ensure_held": staticmethod(lambda: None)})()
+
+    monkeypatch.setattr(ym_collect, "_client", lambda: FakeClient())
+    monkeypatch.setattr(ym_collect, "YM_BUSINESS_ID", "111")
+    monkeypatch.setattr(ym_collect, "YM_CAMPAIGN_ID", "217081369")
+    monkeypatch.setattr(ym_collect, "YM_ACCOUNT_ID", "217081369")
+    monkeypatch.setattr(ym_collect, "get_ch_client", lambda: object())
+    monkeypatch.setattr(ym_collect, "get_redis_client", lambda: object())
+    monkeypatch.setattr(ym_collect, "lock_scope", noop_lock)
+    monkeypatch.setattr(ym_collect, "log_task_run", lambda *_a, **_kw: None)
+    monkeypatch.setattr(ym_collect, "new_run_context", lambda: ("run", datetime.now(UTC)))
+    monkeypatch.setattr(ym_collect, "ensure_ym_account_registered", lambda *_a: None)
+    monkeypatch.setattr(ym_collect, "_with_product_ids", lambda _c, rows, **_k: rows)
+    monkeypatch.setattr(
+        ym_collect,
+        "insert_rows",
+        lambda _ch, table, _cols, rows: inserted.append((table, list(rows))) or len(rows),
+    )
+
+    res = ym_collect.ym_netting_bonuses_month(year=2026, month=11)
+    assert res["status"] == "success"
+    assert captured_bodies and captured_bodies[0]["campaignIds"] == [217081369]
+    assert len(inserted) == 1
+    assert inserted[0][0] == "raw_ym_netting_bonuses"
+    assert len(inserted[0][1]) == 1
+    assert inserted[0][1][0]["offer_id"] == "TRE778"
