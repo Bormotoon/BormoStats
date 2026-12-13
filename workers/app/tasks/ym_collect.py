@@ -1018,6 +1018,24 @@ def _campaign_rows(client: YmClient, fetch: Any) -> list[dict[str, Any]]:
     return rows
 
 
+def _normalize_campaign_id(val: Any) -> str:
+    s = str(val or "").strip()
+    if s.endswith(".0") and s[:-2].isdigit():
+        return s[:-2]
+    return s
+
+
+def _row_matches_campaign(row: dict[str, Any], target_cid: str) -> bool:
+    for key in ("partnerId", "campaignId", "saleCampaignId", "SALE_CAMPAIGN_ID", "ID магазинов"):
+        raw = row.get(key)
+        if raw is None or str(raw).strip() == "":
+            continue
+        parts = [cid for p in str(raw).split(",") if (cid := _normalize_campaign_id(p))]
+        if parts:
+            return _normalize_campaign_id(target_cid) in parts
+    return True
+
+
 def _collect_report(
     name: str,
     report_type: str,
@@ -1030,6 +1048,7 @@ def _collect_report(
     date_to: str | date | None = None,
 ) -> dict[str, Any]:
     safe = max(1, min(days, 730))
+    parse_stats: dict[str, Any] = {"bonus_rows": 0, "min_event_date": None}
 
     def fetch(client: YmClient, now: datetime) -> list[dict[str, Any]]:
         allow_business_wide = os.getenv("YM_ALLOW_BUSINESS_WIDE_ADS", "").strip().lower() in {
@@ -1108,12 +1127,20 @@ def _collect_report(
                     elif _campaign_id() == primary_shop_id:
                         win_records.append({**row, "_campaignId": _campaign_id()})
             else:
+                target_cid = _campaign_id()
                 win_records = [
-                    {**row, "_campaignId": _campaign_id()}
+                    {**row, "_campaignId": target_cid}
                     for row in report_rows
-                    if str(row.get("partnerId") or row.get("campaignId", _campaign_id()))
-                    == _campaign_id()
+                    if _row_matches_campaign(row, target_cid)
                 ]
+                if report_rows and not win_records:
+                    LOGGER.warning(
+                        "ym_report_all_rows_filtered_by_campaign",
+                        report_type=report_type,
+                        campaign_id=target_cid,
+                        rows_before_filter=len(report_rows),
+                        rows_after_filter=0,
+                    )
             if flush is not None:
                 flush(win_records, start, end, req_start, req_end)
             else:
@@ -1127,18 +1154,32 @@ def _collect_report(
     ) -> list[dict[str, Any]]:
         parsed = parser(records, run_id=run_id, account_id=account_id)
         if table == "raw_ym_finance":
+            for r in parsed:
+                ev = r.get("day")
+                if isinstance(ev, date) and (
+                    parse_stats["min_event_date"] is None or ev < parse_stats["min_event_date"]
+                ):
+                    parse_stats["min_event_date"] = ev
             if report_type == "united-netting":
                 bonus_rows = parse_united_netting_bonuses(
                     records, run_id=run_id, account_id=account_id
                 )
                 if bonus_rows:
+                    for br in bonus_rows:
+                        ev = br.get("event_date")
+                        if isinstance(ev, date) and (
+                            parse_stats["min_event_date"] is None
+                            or ev < parse_stats["min_event_date"]
+                        ):
+                            parse_stats["min_event_date"] = ev
                     try:
-                        insert_rows(
+                        inserted_bonuses = insert_rows(
                             get_ch_client(),
                             "raw_ym_netting_bonuses",
                             NETTING_BONUSES_COLUMNS,
                             bonus_rows,
                         )
+                        parse_stats["bonus_rows"] += int(inserted_bonuses or 0)
                     except Exception:
                         LOGGER.warning(
                             "ym_netting_bonuses_insert_failed",
@@ -1209,7 +1250,7 @@ def _collect_report(
         ]
 
     recent = name.endswith("recent")
-    return _collect(
+    out = _collect(
         name,
         f"ym_{name.split('_')[1]}",
         table,
@@ -1219,6 +1260,11 @@ def _collect_report(
         watermark=recent,
         backfill_days=None if recent else safe,
     )
+    if table == "raw_ym_finance" and isinstance(out, dict):
+        out["bonus_rows"] = parse_stats["bonus_rows"]
+        if parse_stats["min_event_date"] is not None:
+            out["min_event_date"] = parse_stats["min_event_date"].isoformat()
+    return out
 
 
 @shared_task(name="tasks.ym_collect.ym_funnel_recent")
@@ -1413,6 +1459,9 @@ def ym_finance_recent() -> dict[str, Any]:
             res["services_sync"] = ym_marketplace_services_collect(days=7)
         except Exception:
             LOGGER.warning("ym_marketplace_services_recent_sync_failed", exc_info=True)
+        min_ev = _parse_optional_date(res.get("min_event_date"))
+        if min_ev is not None and (datetime.now(UTC).date() - min_ev).days > 3:
+            trigger_post_backfill_rebuild(3, get_redis_client(), start_day=min_ev)
     return res
 
 
@@ -1438,11 +1487,11 @@ def ym_finance_backfill_days(
             )
         except Exception:
             LOGGER.warning("ym_marketplace_services_backfill_sync_failed", exc_info=True)
-        trigger_post_backfill_rebuild(
-            days,
-            get_redis_client(),
-            start_day=_resolve_backfill_start_day(days, date_from, date_to),
-        )
+        start_day = _resolve_backfill_start_day(days, date_from, date_to)
+        min_ev = _parse_optional_date(res.get("min_event_date"))
+        if min_ev is not None and min_ev < start_day:
+            start_day = min_ev
+        trigger_post_backfill_rebuild(days, get_redis_client(), start_day=start_day)
     return res
 
 

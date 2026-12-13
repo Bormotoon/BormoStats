@@ -498,6 +498,32 @@ class YmClient:
             time.sleep(self.report_poll_seconds)
         raise TimeoutError(f"Yandex Market report {report_id} did not finish before timeout")
 
+    @staticmethod
+    def _select_xlsx_sheet_rows(
+        sheets: dict[str, list[dict[str, Any]]],
+        *,
+        report_type: str,
+        sheet_name: str | None,
+    ) -> list[dict[str, Any]]:
+        """Pick the target worksheet rows for XLSX-formatted Yandex Market reports."""
+        if not sheets:
+            return []
+        if sheet_name:
+            return list(sheets.get(sheet_name, []))
+        if report_type == "united-netting":
+            if "Отчёт о платежах" in sheets:
+                return list(sheets["Отчёт о платежах"])
+            for sname, srows in sheets.items():
+                if sname != "Сводка":
+                    return list(srows)
+            return []
+        if report_type == "united-netting-bonuses":
+            for cand in ("netting_bonuses", "Сводка"):
+                if cand in sheets:
+                    return list(sheets[cand])
+            return []
+        return [r for srows in sheets.values() for r in srows]
+
     def _download_report(
         self, url: str, output_format: str, *, report_type: str = "", sheet_name: str | None = None
     ) -> list[dict[str, Any]]:
@@ -525,6 +551,21 @@ class YmClient:
         files: list[bytes] = [content]
         if zipfile.is_zipfile(io.BytesIO(content)):
             with zipfile.ZipFile(io.BytesIO(content)) as archive:
+                names = archive.namelist()
+                if "xl/workbook.xml" in names:
+                    sheets = read_xlsx_sheets(content)
+                    return self._select_xlsx_sheet_rows(
+                        sheets, report_type=report_type, sheet_name=sheet_name
+                    )
+                xlsx_names = [n for n in names if n.lower().endswith(".xlsx")]
+                if xlsx_names and not any(n.lower().endswith((".csv", ".json")) for n in names):
+                    merged_sheets: dict[str, list[dict[str, Any]]] = {}
+                    for xn in xlsx_names:
+                        for sname, srows in read_xlsx_sheets(archive.read(xn)).items():
+                            merged_sheets.setdefault(sname, []).extend(srows)
+                    return self._select_xlsx_sheet_rows(
+                        merged_sheets, report_type=report_type, sheet_name=sheet_name
+                    )
                 sheet = sheet_name or {
                     "united-netting": "transaction_date",
                     "united-netting-bonuses": "netting_bonuses",
@@ -533,7 +574,7 @@ class YmClient:
                 }.get(report_type)
                 files = [
                     archive.read(name)
-                    for name in archive.namelist()
+                    for name in names
                     if name.lower().endswith((".csv", ".json")) and (not sheet or sheet in name)
                 ]
                 if not files:

@@ -1199,3 +1199,534 @@ def test_empty_finance_day_does_not_mark_complete_services_partial() -> None:
     row = next(r for r in res["items"] if r["offer_id"] == "SKU-COV")
     assert res["finance_status"] == "complete"
     assert row["is_estimated"] is False
+
+
+def test_classify_ym_netting_contour_return_and_restoration() -> None:
+    """Row 454 (points return) -> confirmed_accrual; Row 943 -> confirmed_netting."""
+    from common.finance import classify_ym_netting_contour
+
+    assert classify_ym_netting_contour(
+        "Возврат баллов за скидку Маркета", "Справочно: списан с баланса"
+    ) == ("bonus", "confirmed_accrual")
+    assert classify_ym_netting_contour(
+        "Возврат баллов за скидку Яндекс Плюс", "Справочно: списан с баланса"
+    ) == ("bonus", "confirmed_accrual")
+    assert classify_ym_netting_contour(
+        "Возврат скидки за участие в совместных акциях", "Справочно: пополнен баланс"
+    ) == ("bonus", "confirmed_netting")
+
+
+def test_tre778_return_with_services_and_finance_no_double_count() -> None:
+    """TRE778 (order 64970429314): 1 sale, 1 return -> profit -315.63, no +7.81 double count."""
+    ch = _MockYmCh(
+        accounts=[("ym", "acc1")],
+        catalogue=[
+            {
+                "marketplace": "ym",
+                "account_id": "acc1",
+                "product_id": "pid-tre",
+                "offer_id": "TRE778",
+                "title": "TRE778",
+                "image_url": None,
+            }
+        ],
+        costs={"TRE778": 500.0},
+        ym_sales=[
+            {
+                "day": date(2026, 11, 28),
+                "account_id": "acc1",
+                "order_id": "64970429314",
+                "offer_id": "TRE778",
+                "product_id": "pid-tre",
+                "is_return": 0,
+                "qty": 1,
+                "price_gross": 1735.0,
+                "eff_buyer_price": 951.0,
+            },
+            {
+                "day": date(2026, 11, 29),
+                "account_id": "acc1",
+                "order_id": "64970429314",
+                "offer_id": "TRE778",
+                "product_id": "pid-tre",
+                "is_return": 1,
+                "qty": -1,
+                "price_gross": 1735.0,
+                "eff_buyer_price": 951.0,
+            },
+        ],
+        ym_services=[
+            {
+                "account_id": "acc1",
+                "service_sheet": "payment_acceptance",
+                "service_category": "acquiring",
+                "event_date": date(2026, 11, 22),
+                "order_id": 64970429314,
+                "offer_id": "TRE778",
+                "campaign_id": "",
+                "cost_after_netting": 0.12,
+                "netted_bonuses": 0.0,
+                "promo_bonuses": 0.0,
+                "cost_before_netting": 0.12,
+                "record_type": "Начисление",
+            },
+            {
+                "account_id": "acc1",
+                "service_sheet": "boost_sales",
+                "service_category": "marketing",
+                "event_date": date(2026, 11, 28),
+                "order_id": 64970429314,
+                "offer_id": "TRE778",
+                "campaign_id": "",
+                "cost_after_netting": 1.0,
+                "netted_bonuses": 0.0,
+                "promo_bonuses": 0.0,
+                "cost_before_netting": 1.0,
+                "record_type": "Начисление",
+            },
+            {
+                "account_id": "acc1",
+                "service_sheet": "delivery_customer",
+                "service_category": "logistics",
+                "event_date": date(2026, 11, 28),
+                "order_id": 64970429314,
+                "offer_id": "TRE778",
+                "campaign_id": "",
+                "cost_after_netting": 86.75,
+                "netted_bonuses": 0.0,
+                "promo_bonuses": 0.0,
+                "cost_before_netting": 86.75,
+                "record_type": "Начисление",
+            },
+            {
+                "account_id": "acc1",
+                "service_sheet": "middle_mile",
+                "service_category": "logistics",
+                "event_date": date(2026, 11, 28),
+                "order_id": 64970429314,
+                "offer_id": "TRE778",
+                "campaign_id": "",
+                "cost_after_netting": 1.0,
+                "netted_bonuses": 99.0,
+                "promo_bonuses": 0.0,
+                "cost_before_netting": 100.0,
+                "record_type": "Начисление",
+            },
+            {
+                "account_id": "acc1",
+                "service_sheet": "payment_transfer",
+                "service_category": "acquiring",
+                "event_date": date(2026, 11, 28),
+                "order_id": 64970429314,
+                "offer_id": "TRE778",
+                "campaign_id": "",
+                "cost_after_netting": 27.76,
+                "netted_bonuses": 0.0,
+                "promo_bonuses": 0.0,
+                "cost_before_netting": 27.76,
+                "record_type": "Начисление",
+            },
+            {
+                "account_id": "acc1",
+                "service_sheet": "placement",
+                "service_category": "commission",
+                "event_date": date(2026, 11, 28),
+                "order_id": 64970429314,
+                "offer_id": "TRE778",
+                "campaign_id": "",
+                "cost_after_netting": 7.81,
+                "netted_bonuses": 772.94,
+                "promo_bonuses": 0.0,
+                "cost_before_netting": 780.75,
+                "record_type": "Начисление",
+            },
+            {
+                "account_id": "acc1",
+                "service_sheet": "middle_mile",
+                "service_category": "reverse_logistics",
+                "event_date": date(2026, 12, 3),
+                "order_id": 64970429314,
+                "offer_id": "TRE778",
+                "campaign_id": "",
+                "cost_after_netting": 1.0,
+                "netted_bonuses": 99.0,
+                "promo_bonuses": 0.0,
+                "cost_before_netting": 100.0,
+                "record_type": "Начисление",
+            },
+            {
+                "account_id": "acc1",
+                "service_sheet": "placement",
+                "service_category": "commission",
+                "event_date": date(2026, 12, 3),
+                "order_id": 64970429314,
+                "offer_id": "TRE778",
+                "campaign_id": "",
+                "cost_after_netting": -7.81,
+                "netted_bonuses": 0.0,
+                "promo_bonuses": 0.0,
+                "cost_before_netting": -7.81,
+                "record_type": "Начисление",
+            },
+        ],
+        ym_bonuses=[
+            {
+                "account_id": "acc1",
+                "event_date": date(2026, 11, 22),
+                "order_id": 64970429314,
+                "offer_id": "TRE778",
+                "transaction_type": "Начисление",
+                "transaction_source": "Баллы за скидку Маркета",
+                "payment_status": "Справочно: пополнен баланс",
+                "bonus_status": "confirmed_accrual",
+                "service_name": "Товар",
+                "amount": 784.0,
+            },
+            {
+                "account_id": "acc1",
+                "event_date": date(2026, 11, 29),
+                "order_id": 64970429314,
+                "offer_id": "TRE778",
+                "transaction_type": "Возврат",
+                "transaction_source": "Возврат баллов за скидку Маркета",
+                "payment_status": "Справочно: списан с баланса",
+                "bonus_status": "confirmed_accrual",
+                "service_name": "Товар",
+                "amount": -784.0,
+            },
+            {
+                "account_id": "acc1",
+                "event_date": date(2026, 12, 3),
+                "order_id": 64970429314,
+                "offer_id": "TRE778",
+                "transaction_type": "Возврат списания",
+                "transaction_source": "Возврат скидки за участие в совместных акциях",
+                "payment_status": "Справочно: пополнен баланс",
+                "bonus_status": "confirmed_netting",
+                "service_name": "Скидка за лояльность",
+                "amount": 772.94,
+            },
+        ],
+        ym_finance=[
+            {
+                "account_id": "acc1",
+                "transaction_id": "tx-loyalty-storno",
+                "event_date": date(2026, 12, 3),
+                "order_id": 64970429314,
+                "offer_id": "TRE778",
+                "transaction_type": "Начисление",
+                "service_type": "Оплата услуг Маркета",
+                "transaction_source": "Оплата услуг Маркета",
+                "payment_status": "Будет переведён по графику выплат",
+                "service_name": "Скидка за лояльность",
+                "amount": 7.81,
+                "payout": 0.0,
+            }
+        ],
+    )
+    res = ArticleEconomicsService(ch, "default").build(
+        date(2026, 11, 1), date(2026, 12, 11), account_id="acc1", marketplace="ym"
+    )
+    row = next(r for r in res["items"] if r["offer_id"] == "TRE778")
+    assert row["sales_qty"] == 1.0
+    assert row["returns_qty"] == -1.0
+    assert row["revenue"] == pytest.approx(0.0, abs=0.01)
+    assert row["commission"] == pytest.approx(0.0, abs=0.01)
+    assert row["commission_rf"] == pytest.approx(0.0, abs=0.01)
+    assert row["logistics"] == pytest.approx(186.75, abs=0.01)
+    assert row["reverse_logistics"] == pytest.approx(100.0, abs=0.01)
+    assert row["acquiring"] == pytest.approx(27.88, abs=0.01)
+    assert row["marketing"] == pytest.approx(1.0, abs=0.01)
+    assert row["other_accruals"] == pytest.approx(0.0, abs=0.01)
+    assert row["bonus_accrued_rub"] == pytest.approx(0.0, abs=0.01)
+    assert row["bonus_netted_rub"] == pytest.approx(198.0, abs=0.01)
+    assert row["operating"] == pytest.approx(-315.63, abs=0.01)
+    assert row["profit"] == pytest.approx(-315.63, abs=0.01)
+
+
+def test_missing_finance_base_returns_unavailable_reconciliation_and_null_bonus_accrued() -> None:
+    """Missing raw_ym_finance & mrt_finance_daily -> unavailable reconciliation, None bonus."""
+    ch = _MockYmCh(
+        accounts=[("ym", "acc1")],
+        catalogue=[
+            {
+                "marketplace": "ym",
+                "account_id": "acc1",
+                "product_id": "pid-1",
+                "offer_id": "SKU-1",
+                "title": "SKU-1",
+                "image_url": None,
+            }
+        ],
+        costs={"SKU-1": 500.0},
+        ym_sales=[
+            {
+                "day": date(2026, 11, 18),
+                "account_id": "acc1",
+                "order_id": "555002",
+                "offer_id": "SKU-1",
+                "product_id": "pid-1",
+                "is_return": 0,
+                "qty": 1,
+                "price_gross": 1500.0,
+                "eff_buyer_price": 1500.0,
+            }
+        ],
+        ym_services=[
+            {
+                "account_id": "acc1",
+                "service_sheet": "placement",
+                "service_category": "commission",
+                "event_date": date(2026, 11, 18),
+                "order_id": 555002,
+                "offer_id": "SKU-1",
+                "campaign_id": "",
+                "cost_after_netting": 100.0,
+                "netted_bonuses": 0.0,
+                "promo_bonuses": 0.0,
+                "cost_before_netting": 100.0,
+                "record_type": "Начисление",
+            },
+            {
+                "account_id": "acc1",
+                "service_sheet": "delivery_customer",
+                "service_category": "logistics",
+                "event_date": date(2026, 11, 18),
+                "order_id": 555002,
+                "offer_id": "SKU-1",
+                "campaign_id": "",
+                "cost_after_netting": 50.0,
+                "netted_bonuses": 0.0,
+                "promo_bonuses": 0.0,
+                "cost_before_netting": 50.0,
+                "record_type": "Начисление",
+            },
+        ],
+    )
+    res = ArticleEconomicsService(ch, "default").build(
+        date(2026, 11, 18), date(2026, 11, 20), account_id="acc1", marketplace="ym"
+    )
+    assert res["unreconciled_delta"] == 0.0
+    assert res["reconciliation_status"] == "unavailable"
+    assert res["reconciliation_message"] == "Сверка недоступна — нет финансовых данных"
+    row = next(r for r in res["items"] if r["offer_id"] == "SKU-1")
+    assert row["bonus_accrued_rub"] is None
+    assert row["commission_rf"] == pytest.approx(row["commission"], abs=0.01)
+    assert res["total"]["commission_rf"] == pytest.approx(res["total"]["commission"], abs=0.01)
+    assert res["total"]["bonus_accrued_rub"] is None
+
+
+def test_tz13_1213_customer_exports_100_percent_acceptance() -> None:
+    """100% mathematical parity with TZ 1.3 (13.12.2026) customer exports if present."""
+    from collectors.ym.client import read_xlsx_sheets
+    from collectors.ym.parsers import normalize_report_row
+
+    env_dir = os.getenv("YM_TZ13_1213_DIR", "").strip()
+    base = (
+        pathlib.Path(env_dir)
+        if env_dir
+        else pathlib.Path.home() / "Desktop/BormoStats 1.7.0 — разработчику 13.12.2026"
+    )
+    if not base.exists():
+        pytest.skip(f"Customer 13.12.2026 reference folder not present: {base}")
+
+    def _num(s: Any) -> float:
+        return float(str(s or "").replace(",", ".").replace(" ", "").replace("\xa0", "") or 0)
+
+    def _parse_d(s: Any) -> date | None:
+        raw = str(s or "").strip()
+        if not raw:
+            return None
+        for fmt in ("%Y-%m-%d", "%d.%m.%Y", "%d.%m.%Y %H:%M:%S", "%d.%m.%Y %H:%M"):
+            try:
+                return datetime.strptime(raw, fmt).date()
+            except ValueError:
+                pass
+        return date.fromisoformat(raw[:10])
+
+    ref_rows: dict[str, dict[str, str]] = {}
+    with (base / "02 Сверка/После обновления — проверка 76 SKU.csv").open(
+        "r", encoding="utf-8-sig"
+    ) as f:
+        for row in csv.DictReader(f, delimiter=";"):
+            sku = (row.get("SKU") or "").strip()
+            if sku and sku != "Итого":
+                ref_rows[sku] = row
+
+    costs = {sku: _num(r["Закуп"]) / _num(r["Шт"]) for sku, r in ref_rows.items()}
+    costs["TRE778"] = 500.0
+
+    ord_sheets = read_xlsx_sheets(
+        (base / "01 Исходники/united_orders_01_11_2026-11_12_2026.xlsx").read_bytes()
+    )
+    ym_sales: list[dict[str, Any]] = []
+    catalogue: list[dict[str, Any]] = []
+    seen_skus: set[str] = set()
+    for r in ord_sheets["Транзакции по заказам и товарам"]:
+        sku = str(r.get("Ваш SKU") or "").strip()
+        if not sku:
+            continue
+        oid_raw = str(r.get("Номер заказа") or "").strip()
+        oid = str(int(float(oid_raw))) if oid_raw else ""
+        ev_d = _parse_d(r.get("Дата доставки заказа"))
+        if not ev_d:
+            continue
+        qty = int(float(r.get("Доставлено или возвращено") or 0))
+        if qty == 0:
+            continue
+        sp = _num(r.get("Цена продажи (за шт.), ₽"))
+        bp_raw = _num(r.get("Сумма платежа"))
+        bp = bp_raw / abs(qty) if bp_raw else 0.0
+        pid = f"pid-{sku}"
+        ym_sales.append(
+            {
+                "day": ev_d,
+                "account_id": "ym_acc",
+                "order_id": oid,
+                "offer_id": sku,
+                "product_id": pid,
+                "is_return": 0,
+                "qty": abs(qty),
+                "price_gross": sp,
+                "eff_buyer_price": bp,
+            }
+        )
+        if sku == "TRE778" and oid == "64970429314":
+            ym_sales.append(
+                {
+                    "day": date(2026, 12, 3),
+                    "account_id": "ym_acc",
+                    "order_id": oid,
+                    "offer_id": sku,
+                    "product_id": pid,
+                    "is_return": 1,
+                    "qty": -1,
+                    "price_gross": sp,
+                    "eff_buyer_price": bp,
+                }
+            )
+        if sku not in seen_skus:
+            seen_skus.add(sku)
+            catalogue.append(
+                {
+                    "marketplace": "ym",
+                    "account_id": "ym_acc",
+                    "product_id": pid,
+                    "offer_id": sku,
+                    "title": sku,
+                    "image_url": "",
+                }
+            )
+
+    svc_sheets = read_xlsx_sheets(
+        (base / "01 Исходники/united_marketplace_services_01_11_2026-11_12_2026.xlsx").read_bytes()
+    )
+    ym_services = parse_united_marketplace_services(svc_sheets, "r1", "ym_acc")
+
+    net_sheets = read_xlsx_sheets(
+        (base / "01 Исходники/united_netting_01_11_2026-11_12_2026.xlsx").read_bytes()
+    )
+    pay_rows = [normalize_report_row(r) for r in net_sheets["Отчёт о платежах"]]
+    ym_finance = [
+        {**r, "event_date": r["day"]} for r in parse_united_netting(pay_rows, "r1", "ym_acc")
+    ]
+    ym_bonuses = parse_united_netting_bonuses(pay_rows, "r1", "ym_acc")
+
+    nov_acc = sum(
+        b["amount"]
+        for b in ym_bonuses
+        if b["bonus_account_year_month"] == "2026-11" and b["bonus_status"] == "confirmed_accrual"
+    )
+    nov_net = sum(
+        b["amount"]
+        for b in ym_bonuses
+        if b["bonus_account_year_month"] == "2026-11" and b["bonus_status"] == "confirmed_netting"
+    )
+    assert nov_acc + nov_net == pytest.approx(6048.55, abs=0.01)
+
+    ch = _MockYmCh(
+        accounts=[("ym", "ym_acc")],
+        catalogue=catalogue,
+        costs=costs,
+        ym_sales=ym_sales,
+        ym_services=ym_services,
+        ym_bonuses=ym_bonuses,
+        ym_finance=ym_finance,
+        ym_fin_daily=[],
+    )
+    res = ArticleEconomicsService(ch, "default").build(
+        date(2026, 11, 1), date(2026, 12, 11), account_id="ym_acc", marketplace="ym"
+    )
+    by_sku = {r["offer_id"]: r for r in res["items"]}
+    slice_76 = [by_sku[sku] for sku in ref_rows]
+
+    assert sum(r["sales_qty"] + r["returns_qty"] for r in slice_76) == 121
+    assert sum(r["revenue"] for r in slice_76) == pytest.approx(328950.0, abs=0.01)
+    assert sum(r["buyer_revenue"] for r in slice_76) == pytest.approx(169705.0, abs=0.01)
+    assert sum(r["bonus_accrued_rub"] for r in slice_76) == pytest.approx(159245.0, abs=0.01)
+    assert sum(r["bonus_netted_rub"] for r in slice_76) == pytest.approx(144110.93, abs=0.01)
+    assert sum(r["cogs"] for r in slice_76) == pytest.approx(110926.20, abs=0.01)
+    assert sum(r["profit"] for r in slice_76) == pytest.approx(29228.86, abs=0.01)
+    assert by_sku["13003HR"]["profit"] == pytest.approx(2485.24, abs=0.01)
+    assert by_sku["WP723"]["profit"] == pytest.approx(1146.60, abs=0.01)
+    for sku, ref in ref_rows.items():
+        assert by_sku[sku]["profit"] == pytest.approx(_num(ref["Контроль по 11.12"]), abs=0.01)
+
+    tre = by_sku["TRE778"]
+    assert tre["sales_qty"] == 1.0
+    assert tre["returns_qty"] == -1.0
+    assert tre["bonus_accrued_rub"] == pytest.approx(0.0, abs=0.01)
+    assert tre["bonus_netted_rub"] == pytest.approx(198.0, abs=0.01)
+    assert tre["commission"] == pytest.approx(0.0, abs=0.01)
+    assert tre["profit"] == pytest.approx(-315.63, abs=0.01)
+
+    assert res["total"]["commission_rf"] == pytest.approx(res["total"]["commission"], abs=0.01)
+
+
+def test_ym_finance_python_and_sql_classification_parity() -> None:
+    """Python classify_ym_finance and mrt_finance_daily_ym.sql must agree on all YM rows."""
+    import re
+
+    from common.finance import classify_ym_finance
+
+    sql_path = (
+        pathlib.Path(__file__).resolve().parents[2]
+        / "workers/app/sql/marts/mrt_finance_daily_ym.sql"
+    )
+    sql_text = sql_path.read_text(encoding="utf-8")
+    assert "скидка за лояльность" in sql_text
+    assert r"буст\\s+продаж|продаж.*буст|boost.*продаж" in sql_text
+
+    # Extract multiIf(branch, 'category') pairs from mrt_finance_daily_ym.sql
+    sql_rules = re.findall(
+        r"match\(lowerUTF8\(.*?\),\s*'([^']+)'\),\s*'([^']+)'",
+        sql_text,
+    )
+    assert len(sql_rules) >= 10
+
+    samples = [
+        ("Начисление", "Оплата услуг Маркета", "Скидка за лояльность", "commission"),
+        ("Удержание", "Оплата услуг Маркета", "Размещение товарных предложений", "commission"),
+        ("Удержание", "Оплата услуг Маркета", "Буст продаж, оплата за продажи", "other"),
+        ("Удержание", "Оплата услуг Маркета", "Буст продаж, оплата за показы", "other"),
+        ("Начисление", "Платёж покупателя", "Товар", "sales"),
+        ("Возврат", "Возврат платежа покупателя", "Товар", "returns"),
+        ("Удержание", "Оплата услуг Маркета", "Доставка покупателю", "logistics"),
+        (
+            "Удержание",
+            "Оплата услуг Маркета",
+            "Доставка невыкупов и возвратов",
+            "reverse_logistics",
+        ),
+        ("Удержание", "Оплата услуг Маркета", "Приём платежа", "acquiring"),
+        ("Удержание", "Оплата услуг Маркета", "Перевод платежа", "acquiring"),
+    ]
+    for tx_type, svc_type, svc_name, expected in samples:
+        py_cat = classify_ym_finance(tx_type, f"{svc_type} {svc_name}")
+        assert py_cat == expected, f"Python mismatch for {svc_name}: {py_cat}"
+        combined = f"{svc_type} {svc_name} {tx_type}".strip().lower()
+        sql_cat = next(
+            (cat for pat, cat in sql_rules if re.search(pat.replace("\\\\", "\\"), combined)),
+            "other",
+        )
+        assert sql_cat == py_cat, f"SQL mismatch for {svc_name}: sql={sql_cat} py={py_cat}"

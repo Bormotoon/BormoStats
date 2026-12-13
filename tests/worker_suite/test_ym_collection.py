@@ -587,3 +587,111 @@ def test_united_netting_and_services_write_all_three_tables(
     assert "raw_ym_finance" in tables_written
     assert "raw_ym_netting_bonuses" in tables_written
     assert "raw_ym_marketplace_services" in tables_written
+
+
+def test_united_netting_windowed_flush_writes_bonuses_and_normalizes_shop_ids(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Windowed flush_window path writes raw_ym_netting_bonuses & normalizes .0 shop IDs."""
+    inserted: list[tuple[str, list[dict[str, Any]]]] = []
+    rebuilds: list[tuple[int, Any]] = []
+
+    class WindowedYmClient:
+        def campaigns(self) -> list[dict[str, Any]]:
+            return [{"id": 217081369, "business": {"id": 111}}]
+
+        def generate_and_fetch_report(
+            self, kind: str, body: dict[str, Any], **_kw: Any
+        ) -> list[dict[str, Any]]:
+            if kind == "united-netting":
+                return [
+                    {
+                        "Дата транзакции": "15.11.2026 00:00",
+                        "Номер заказа или отгрузки": "64970429314",
+                        "Ваш SKU": "TRE778",
+                        "Тип транзакции": "Начисление",
+                        "Источник транзакции": "Платёж покупателя",
+                        "Статус": "Будет переведён по графику выплат",
+                        "Сумма транзакции, ₽": "951.0",
+                        "ID магазинов": "217081369.0",
+                    },
+                    {
+                        "Дата транзакции": "15.11.2026 00:00",
+                        "Номер заказа или отгрузки": "64970429314",
+                        "Ваш SKU": "TRE778",
+                        "Тип транзакции": "Начисление",
+                        "Источник транзакции": "Баллы за скидку Маркета",
+                        "Статус": "Справочно: пополнен баланс",
+                        "Расчётный период": "2026-11",
+                        "Сумма транзакции, ₽": "784.0",
+                        "ID магазинов": "217081369, 217137327",
+                    },
+                ]
+            return []
+
+        def generate_and_fetch_multisheet_report(
+            self, kind: str, body: dict[str, Any], **_kw: Any
+        ) -> dict[str, list[dict[str, Any]]]:
+            return {}
+
+        def close(self) -> None:
+            pass
+
+    import contextlib
+
+    @contextlib.contextmanager
+    def noop_lock(*_a: Any, **_kw: Any) -> Any:
+        yield type("Lock", (), {"ensure_held": staticmethod(lambda: None)})()
+
+    monkeypatch.setattr(ym_collect, "_client", lambda: WindowedYmClient())
+    monkeypatch.setattr(ym_collect, "get_ch_client", lambda: object())
+    monkeypatch.setattr(ym_collect, "get_redis_client", lambda: object())
+    monkeypatch.setattr(ym_collect, "lock_scope", noop_lock)
+    monkeypatch.setattr(
+        ym_collect,
+        "insert_rows",
+        lambda _ch, table, _cols, rows: inserted.append((table, list(rows))) or len(rows),
+    )
+    monkeypatch.setattr(ym_collect, "log_task_run", lambda *_a, **_kw: None)
+    monkeypatch.setattr(ym_collect, "new_run_context", lambda: ("run", datetime.now(UTC)))
+    monkeypatch.setattr(ym_collect, "ensure_ym_account_registered", lambda *_a: None)
+    monkeypatch.setattr(ym_collect, "_with_product_ids", lambda _c, rows, **_k: rows)
+    monkeypatch.setattr(
+        ym_collect, "get_watermark", lambda *_a, **_kw: datetime(2026, 11, 10, tzinfo=UTC)
+    )
+    monkeypatch.setattr(ym_collect, "set_watermark", lambda *_a: True)
+    monkeypatch.setattr(ym_collect, "REPORT_WINDOW_PAUSE_SECONDS", 0.0)
+    monkeypatch.setattr(ym_collect, "YM_BUSINESS_ID", "111")
+    monkeypatch.setattr(ym_collect, "YM_CAMPAIGN_ID", "217081369")
+    monkeypatch.setattr(ym_collect, "YM_ACCOUNT_ID", "217081369")
+    monkeypatch.setattr(
+        ym_collect,
+        "_get_ym_sync_settings",
+        lambda *_a: {"enabled": True, "history_days": 30, "overlap_days": 2},
+    )
+    monkeypatch.setattr(
+        ym_collect,
+        "trigger_post_backfill_rebuild",
+        lambda days, _r, *, start_day=None: rebuilds.append((days, start_day)),
+    )
+
+    res = ym_collect.ym_finance_recent()
+    assert res["status"] == "success"
+    assert res["bonus_rows"] > 0
+    tables_written = {t for t, rows in inserted if rows}
+    assert "raw_ym_finance" in tables_written
+    assert "raw_ym_netting_bonuses" in tables_written
+    assert rebuilds and rebuilds[0][1].isoformat() == "2026-11-15"
+
+
+def test_ym_client_select_xlsx_sheet_for_united_netting() -> None:
+    """XLSX united-netting must select Отчёт о платежах and skip Сводка."""
+    from collectors.ym.client import YmClient
+
+    sheets = {
+        "Сводка": [{"ID магазинов": "217081369, 217137327"}],
+        "Отчёт о платежах": [{"Тип транзакции": "Начисление", "Сумма транзакции, ₽": "100"}],
+    }
+    rows = YmClient._select_xlsx_sheet_rows(sheets, report_type="united-netting", sheet_name=None)
+    assert len(rows) == 1
+    assert rows[0]["Тип транзакции"] == "Начисление"

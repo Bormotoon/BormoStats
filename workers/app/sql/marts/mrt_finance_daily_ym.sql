@@ -21,6 +21,7 @@ FROM
   SELECT event_date, account_id, transaction_type, service_type, amount, payout,
     multiIf(
       payout != 0 OR match(lowerUTF8(trim(concat(service_type, ' ', service_name, ' ', transaction_type))), 'payout|выплат|перечисление продавцу'), 'payouts',
+      match(lowerUTF8(trim(concat(service_type, ' ', service_name, ' ', transaction_type))), 'буст\\s+продаж|продаж.*буст|boost.*продаж'), 'other',
       match(lowerUTF8(trim(concat(service_type, ' ', service_name, ' ', transaction_type))), 'reverse|return.*(delivery|logistic|processing)|возвратная логист|невыкуп'), 'reverse_logistics',
       match(lowerUTF8(trim(concat(service_type, ' ', service_name, ' ', transaction_type))), 'commission|(^| )fee( |$)|размещен|комисс|скидка за лояльность'), 'commission',
       match(lowerUTF8(trim(concat(service_type, ' ', service_name, ' ', transaction_type))), 'acquir|agency|payment_transfer|прием.*платеж|приём.*платеж|перевод.*платеж'), 'acquiring',
@@ -28,7 +29,6 @@ FROM
       match(lowerUTF8(trim(concat(service_type, ' ', service_name, ' ', transaction_type))), 'storage|хранен'), 'storage',
       match(lowerUTF8(trim(concat(service_type, ' ', service_name, ' ', transaction_type))), 'accept|приемк|приёмк'), 'acceptance',
       match(lowerUTF8(trim(concat(service_type, ' ', service_name, ' ', transaction_type))), 'penalt|штраф'), 'penalties',
-      match(lowerUTF8(trim(concat(service_type, ' ', service_name, ' ', transaction_type))), 'буст.*продаж|продаж.*буст'), 'other',
       match(lowerUTF8(trim(concat(service_type, ' ', service_name, ' ', transaction_type))), 'boost|буст|продвижен'), 'other',
       match(lowerUTF8(trim(concat(service_type, ' ', service_name, ' ', transaction_type))), 'return|возврат'), 'returns',
       match(lowerUTF8(trim(concat(service_type, ' ', service_name, ' ', transaction_type))), 'sale|продаж|платеж покупателя|платёж покупателя'), 'sales',

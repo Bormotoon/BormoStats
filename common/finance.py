@@ -79,15 +79,34 @@ def classify_ym_netting_contour(
     src = str(transaction_source or "").strip().lower()
     st = str(payment_status or "").strip().lower()
 
-    is_bonus = st.startswith("справочно:") or src in {
+    accrual_sources = {
         "баллы за скидку маркета",
         "баллы за скидку яндекс плюс",
         "возврат баллов за скидку маркета",
+        "возврат баллов за скидку яндекс плюс",
+    }
+    netting_sources = {
         "скидка за участие в совместных акциях",
         "возврат скидки за участие в совместных акциях",
     }
-    if is_bonus:
-        if "не будет пополнен" in st:
+    if src in accrual_sources or "баллы за скидку" in src:
+        if "не будет" in st:
+            return "bonus", "cancelled"
+        if "будет пополнен" in st:
+            return "bonus", "pending"
+        if "пополнен баланс" in st or "списан с баланса" in st:
+            return "bonus", "confirmed_accrual"
+        return "bonus", "other"
+    if src in netting_sources or "совместных акциях" in src:
+        if "не будет" in st:
+            return "bonus", "cancelled"
+        if "будет пополнен" in st:
+            return "bonus", "pending"
+        if "списан с баланса" in st or "пополнен баланс" in st:
+            return "bonus", "confirmed_netting"
+        return "bonus", "other"
+    if st.startswith("справочно:"):
+        if "не будет" in st:
             return "bonus", "cancelled"
         if "будет пополнен" in st:
             return "bonus", "pending"
