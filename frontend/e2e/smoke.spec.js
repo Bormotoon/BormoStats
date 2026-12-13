@@ -52,7 +52,7 @@ async function signInWithKey(page) {
 }
 
 async function openSettings(page) {
-  await page.getByRole("button", { name: /Настройки|Settings/ }).click();
+  await page.getByRole("link", { name: /Настройки|Settings/ }).click();
 }
 
 test("without a session the sign-in form is shown and no data is requested", async ({ page }) => {
@@ -100,25 +100,22 @@ test("platform-only pages are hidden and show the API's denial", async ({ page }
   expect(await page.evaluate(() => sessionStorage.getItem("bormostats_api_key"))).toBe(USER_KEY);
 });
 
-test("sidebar settings scroll independently by wheel and keyboard", async ({ page }) => {
+test("settings open in main, scroll independently, and are absent from the sidebar", async ({ page }) => {
   await page.setViewportSize({ width: 1280, height: 520 });
   await mockApi(page);
   await signInWithKey(page);
   await openSettings(page);
-  const panel = page.getByRole("region", { name: /Настройки|Settings/ });
-  const signOut = panel.getByRole("button", { name: /Выйти|Sign out/ });
-  await expect(panel).toBeVisible();
-  await panel.hover();
-  await expect(signOut).not.toBeInViewport();
-  await page.mouse.wheel(0, 2000);
-  await expect(signOut).toBeInViewport({ ratio: 1 });
-  await panel.press("Home");
-  await expect.poll(() => panel.evaluate((node) => node.scrollTop)).toBe(0);
-  await panel.press("End");
+  const settingsPage = page.locator('main [data-page="settings"]');
+  const signOut = settingsPage.getByRole("button", { name: /Выйти|Sign out/ });
+  await expect(settingsPage).toBeVisible();
+  await expect(page.locator("aside").getByLabel(/API-ключ|API key/)).toHaveCount(0);
+  await expect(page.locator("aside").getByRole("link", { name: /Настройки|Settings/ })).toHaveAttribute("aria-current", "page");
+  await signOut.scrollIntoViewIfNeeded();
   await expect(signOut).toBeInViewport({ ratio: 1 });
   await expect(page.getByRole("navigation").getByRole("link").first()).toBeInViewport();
-  await openSettings(page);
-  await expect(panel).toHaveCount(0);
+  await page.getByRole("link", { name: /Дашборд|Dashboard/ }).click();
+  await expect(settingsPage).toBeHidden();
+  await expect(page.locator('main [data-page="dashboard"]')).toBeVisible();
 });
 
 test("warehouse fields follow the card width, not the browser width", async ({ page }) => {
@@ -127,21 +124,22 @@ test("warehouse fields follow the card width, not the browser width", async ({ p
   await page.route("**/marketplace-credentials", (route) => json(route, 200, []));
   await page.route("**/api/v1/integrations/**", (route) => json(route, 200, []));
   await signInWithKey(page);
-  await page.goto("#/integrations");
-  await openSettings(page);
+  await page.goto("#/settings");
+  await expect(page.locator("aside").getByLabel("URL сервера BormoSklad")).toHaveCount(0);
   const fields = async (container) => {
     const inputs = container.getByLabel("URL сервера BormoSklad").or(container.getByLabel(/Код привязки/));
     await expect(inputs).toHaveCount(2);
-    // Measure both fields in the same frame while the page slides into view.
     const [url, code] = await inputs.evaluateAll((nodes) => nodes.map((node) => node.getBoundingClientRect().toJSON()));
     return { url, code };
   };
-  const sidebar = await fields(page.locator("aside"));
-  expect(sidebar.code.y).toBeGreaterThan(sidebar.url.y + sidebar.url.height);
-  expect(sidebar.code.width).toBe(sidebar.url.width);
+  await page.setViewportSize({ width: 1280, height: 900 });
   const full = await fields(page.locator("main"));
   expect(full.code.y).toBeCloseTo(full.url.y);
   expect(full.code.x).toBeGreaterThan(full.url.x + full.url.width);
+  await page.setViewportSize({ width: 375, height: 812 });
+  const narrow = await fields(page.locator("main"));
+  expect(narrow.code.y).toBeGreaterThan(narrow.url.y + narrow.url.height);
+  expect(narrow.code.width).toBe(narrow.url.width);
 });
 
 test("the tour menu keeps equal insets around actions with a long page title", async ({ page }) => {
@@ -420,7 +418,7 @@ test("question mark opens the tour menu outside inputs and completed tours persi
   await page.keyboard.press("?");
   const menu = page.getByRole("group", { name: "Продажи" });
   await expect(menu).toBeVisible();
-  await expect(menu).toContainText("Пройдено: 0 из 23");
+  await expect(menu).toContainText("Пройдено: 0 из 24");
   await menu.getByRole("button", { name: "Пройти обучение по странице" }).click();
 
   for (let i = 0; i < 20; i++) {
@@ -431,15 +429,69 @@ test("question mark opens the tour menu outside inputs and completed tours persi
   }
 
   await page.getByRole("button", { name: "Пройти обучение", exact: true }).click();
-  await expect(menu).toContainText("Пройдено: 1 из 23");
+  await expect(menu).toContainText("Пройдено: 1 из 24");
   await expect(menu).toContainText("Пройдено");
   await expect(menu.getByRole("button", { name: "Пройти ещё раз" })).toBeVisible();
 
   await page.reload();
   await page.getByRole("button", { name: "Пройти обучение", exact: true }).click();
-  await expect(menu).toContainText("Пройдено: 1 из 23");
+  await expect(menu).toContainText("Пройдено: 1 из 24");
 
   await menu.getByRole("button", { name: "Сбросить" }).click();
-  await expect(menu).toContainText("Пройдено: 0 из 23");
+  await expect(menu).toContainText("Пройдено: 0 из 24");
   await expect(menu.getByRole("button", { name: "Пройти обучение по странице" })).toBeVisible();
+});
+
+test("settings preserve unsaved values across navigation, close mobile drawer, and emit no errors", async ({ page }) => {
+  const pageErrors = [];
+  const consoleErrors = [];
+  page.on("pageerror", (err) => pageErrors.push(err.message));
+  page.on("console", (msg) => {
+    if (msg.type() === "error") consoleErrors.push(msg.text());
+  });
+
+  await mockApi(page);
+  await page.route("**/users/me", (route) => json(route, 200, { ...principal, role: "owner", organization_name: "Initial Shop" }));
+  await page.route("**/users/me/organization", (route) => {
+    const body = route.request().postDataJSON();
+    return json(route, 200, { name: body.name });
+  });
+  await page.route("**/marketplace-credentials", (route) =>
+    json(route, 200, [{ marketplace: "wb", manageable: true, revision: 1, configured: {}, source: "db" }]),
+  );
+  await page.route("**/reviews/settings", (route) =>
+    json(route, 200, { auto_enabled: false, llama_cpp_enabled: false, modes: {}, text_modes: {} }),
+  );
+  await page.route("**/bridge/status", (route) => json(route, 200, { connected: false, sync_options: {} }));
+
+  await page.setViewportSize({ width: 375, height: 812 });
+  await signInWithKey(page);
+  await page.getByRole("button", { name: /Открыть меню|Open menu/ }).click();
+  await openSettings(page);
+
+  await expect(page.locator("main h1")).toHaveText(/Настройки|Settings/);
+  await expect(page.locator("aside")).toHaveClass(/-translate-x-full/);
+  await expect(page.locator('[data-tour="period"]')).toHaveCount(0);
+  await expect(page.locator('[data-tour="freshness"]')).toHaveCount(0);
+
+  await page.setViewportSize({ width: 1280, height: 800 });
+  const settingsPage = page.locator('main [data-page="settings"]');
+  await expect(settingsPage.getByText(/Подключение маркетплейсов|Marketplace connections/)).toBeVisible();
+  await expect(settingsPage.getByText("BormoSklad ERP")).toBeVisible();
+
+  const shopInput = settingsPage.getByLabel(/Название магазина|Shop name/);
+  await shopInput.fill("Draft Shop");
+
+  await page.getByRole("link", { name: /^(Продажи|Sales)$/ }).click();
+  await expect(page.locator('main [data-page="sales"]')).toBeVisible();
+  await expect(settingsPage).toBeHidden();
+
+  await openSettings(page);
+  await expect(settingsPage).toBeVisible();
+  await expect(shopInput).toHaveValue("Draft Shop");
+
+  await settingsPage.locator("form").first().getByRole("button", { name: /Сохранить|Save/ }).click();
+  await expect(page.locator("header")).toContainText("Draft Shop");
+  expect(pageErrors).toEqual([]);
+  expect(consoleErrors).toEqual([]);
 });
