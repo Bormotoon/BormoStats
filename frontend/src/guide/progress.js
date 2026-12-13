@@ -24,6 +24,7 @@ export const TOUR_PAGES = [
   "taskRuns",
   "adminActions",
   "system",
+  "settings",
 ];
 
 function defaultStorage() {

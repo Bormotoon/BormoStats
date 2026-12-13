@@ -50,7 +50,7 @@ function ClosePrompt({ ru, onCancel, onConfirm }) {
         <input type="checkbox" checked={hide} onChange={(e) => setHide(e.target.checked)} />
         {ru ? "Больше не показывать кнопку обучения ни на одной странице" : "Hide the tour button on all pages"}
       </label>
-      <p className="help-note">{ru ? "Вернуть кнопку можно в настройках бокового меню. Выбор действует в этом браузере." : "Restore it in Settings in the sidebar. This choice applies to this browser."}</p>
+      <p className="help-note">{ru ? "Вернуть кнопку можно в разделе «Настройки». Выбор действует в этом браузере." : "Restore it in Settings. This choice applies to this browser."}</p>
       <div className="flex justify-end gap-2">
         <button className="help-secondary" onClick={onCancel}>{ru ? "Отмена" : "Cancel"}</button>
         <button className="help-primary" onClick={() => onConfirm(hide)}>

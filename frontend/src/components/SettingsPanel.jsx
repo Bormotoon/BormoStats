@@ -49,6 +49,7 @@ export default function SettingsPanel({ onRestoreHelp }) {
   const [keyInput, setKeyInput] = useState(settings.apiKey);
   const [orgInput, setOrgInput] = useState(settings.organizationId);
   const [baseError, setBaseError] = useState("");
+  const [category, setCategory] = useState("all");
 
   useEffect(() => {
     setKeyInput(settings.apiKey);
@@ -62,113 +63,186 @@ export default function SettingsPanel({ onRestoreHelp }) {
     setBaseError(result.ok ? "" : t(`common.apiBaseErrors.${result.error}`));
   };
 
+  const canManageShop = Boolean(principal && ["admin", "owner"].includes(principal.role));
+  const canChangePassword = Boolean(principal && principal.auth_method !== "admin_key");
+  const canManageConnections = Boolean(principal?.role === "owner");
+  const hasShopSection = canManageShop || canChangePassword;
+  const hasConnectionsSection = canManageShop || canManageConnections;
+
+  const categories = [
+    { id: "all", label: t("settingsPage.tabs.all") },
+    { id: "account", label: t("settingsPage.tabs.account") },
+    ...(hasShopSection ? [{ id: "shop", label: t("settingsPage.tabs.shop") }] : []),
+    ...(hasConnectionsSection ? [{ id: "connections", label: t("settingsPage.tabs.connections") }] : []),
+  ];
+
+  const showAccount = category === "all" || category === "account";
+  const showShop = (category === "all" || category === "shop") && hasShopSection;
+  const showConnections = (category === "all" || category === "connections") && hasConnectionsSection;
+
   return (
-    <div className="px-4 py-3 space-y-3">
-      {onRestoreHelp && (
-        <button type="button" onClick={onRestoreHelp} className="text-sm font-bold text-[var(--color-primary)] underline">
-          {lang === "ru" ? "Вернуть кнопку обучения" : "Show tour button"}
-        </button>
-      )}
-      <div data-tour="profile" className="rounded-lg bg-[var(--color-surface-container)] px-3 py-2 text-xs text-[var(--color-on-surface-variant)]" aria-live="polite">
-        {principal ? (
-          <div className="flex items-start gap-2">
-            <UserCircle size={18} aria-hidden="true" className="shrink-0 mt-0.5" />
-            <div className="min-w-0">
-              <p className="font-semibold text-[var(--color-on-surface)] truncate">
-                {principal.auth_method === "admin_key" ? t("common.platformAdmin") : `${t("common.signedInAs")} ${principal.name || principal.email || principal.principal_id}`}
-              </p>
-              <p className="truncate">{principal.organization_id} · {t("common.role")}: {principal.role}</p>
-              {principal.api_key_expires_at && (
-                <p>{t("common.keyExpires")}: {new Date(principal.api_key_expires_at).toLocaleDateString()}</p>
-              )}
-            </div>
-          </div>
-        ) : (
-          <p>{t("common.signedOutHint")}</p>
-        )}
+    <div className="max-w-5xl mx-auto space-y-5">
+      <div data-tour="settingsCategories" className="flex flex-wrap gap-2 border-b border-[var(--color-outline-variant)] pb-3" role="tablist" aria-label={t("common.settings")}>
+        {categories.map((item) => (
+          <button
+            key={item.id}
+            type="button"
+            role="tab"
+            aria-selected={category === item.id}
+            onClick={() => setCategory(item.id)}
+            className={`px-3.5 py-1.5 rounded-full text-sm font-medium transition-colors ${
+              category === item.id
+                ? "bg-[var(--color-primary)] text-white"
+                : "text-[var(--color-on-surface-variant)] hover:bg-[var(--color-surface-container)]"
+            }`}
+          >
+            {item.label}
+          </button>
+        ))}
       </div>
 
-      <label data-tour="apiKey" className="block">
-        <span className="text-xs font-semibold text-[var(--color-on-surface-variant)] block mb-1.5">{t("common.adminApiKey")}</span>
-        <input
-          type="password"
-          autoComplete="off"
-          value={keyInput}
-          onChange={(e) => setKeyInput(e.target.value)}
-          onBlur={() => setApiKey(keyInput)}
-          onKeyDown={(e) => { if (e.key === "Enter") setApiKey(keyInput); }}
-          placeholder={t("common.placeholderKey")}
-          className={inputClass}
-        />
-      </label>
-      <label data-tour="remember" className="flex items-center gap-2 text-sm text-[var(--color-on-surface)]">
-        <input
-          type="checkbox"
-          checked={settings.rememberKey}
-          onChange={(e) => { setApiKey(keyInput); setRememberKey(e.target.checked); }}
-        />
-        {t("common.rememberKey")}
-      </label>
+      <div className="grid grid-cols-1 xl:grid-cols-2 gap-5 items-start">
+        <section
+          hidden={!showAccount}
+          aria-hidden={!showAccount}
+          className={`md3-card-elevated p-5 space-y-4 ${showAccount ? "" : "hidden"}`}
+        >
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <h2 className="text-sm font-semibold text-[var(--color-on-surface)]">
+              {t("settingsPage.sections.account")}
+            </h2>
+            {onRestoreHelp && (
+              <button type="button" onClick={onRestoreHelp} className="text-sm font-bold text-[var(--color-primary)] underline">
+                {lang === "ru" ? "Вернуть кнопку обучения" : "Show tour button"}
+              </button>
+            )}
+          </div>
 
-      {principal?.auth_method === "admin_key" && (
-        <label data-tour="organization" className="block">
-          <span className="text-xs font-semibold text-[var(--color-on-surface-variant)] block mb-1.5">{t("common.organization")}</span>
-          <input
-            type="text"
-            value={orgInput}
-            onChange={(e) => setOrgInput(e.target.value)}
-            onBlur={() => setOrganizationId(orgInput)}
-            placeholder={t("common.placeholderOrg")}
-            className={inputClass}
-          />
-        </label>
-      )}
+          <div data-tour="profile" className="rounded-lg bg-[var(--color-surface-container)] px-3.5 py-2.5 text-xs text-[var(--color-on-surface-variant)]" aria-live="polite">
+            {principal ? (
+              <div className="flex items-start gap-2.5">
+                <UserCircle size={20} aria-hidden="true" className="shrink-0 mt-0.5" />
+                <div className="min-w-0 space-y-0.5">
+                  <p className="font-semibold text-sm text-[var(--color-on-surface)] truncate">
+                    {principal.auth_method === "admin_key" ? t("common.platformAdmin") : `${t("common.signedInAs")} ${principal.name || principal.email || principal.principal_id}`}
+                  </p>
+                  <p className="truncate">{principal.organization_id} · {t("common.role")}: {principal.role}</p>
+                  {principal.api_key_expires_at && (
+                    <p>{t("common.keyExpires")}: {new Date(principal.api_key_expires_at).toLocaleDateString()}</p>
+                  )}
+                </div>
+              </div>
+            ) : (
+              <p>{t("common.signedOutHint")}</p>
+            )}
+          </div>
 
-      <label data-tour="apiBase" className="block">
-        <span className="text-xs font-semibold text-[var(--color-on-surface-variant)] block mb-1.5">{t("common.apiBaseUrl")}</span>
-        <input
-          type="url"
-          value={apiBaseInput}
-          onChange={(e) => setApiBaseInput(e.target.value)}
-          onBlur={commitApiBase}
-          placeholder={t("common.placeholderApi")}
-          aria-invalid={!!baseError}
-          className={inputClass}
-        />
-        {baseError && <span className="block mt-1 text-xs text-[var(--color-error)]" role="alert">{baseError}</span>}
-        {!baseError && preview.ok && preview.crossOrigin && (
-          <span className="flex items-center gap-1 mt-1 text-xs text-[var(--color-warning)]">
-            <Warning size={14} aria-hidden="true" /> {t("common.crossOriginWarning")}
-          </span>
-        )}
-      </label>
+          <label data-tour="apiKey" className="block">
+            <span className="text-xs font-semibold text-[var(--color-on-surface-variant)] block mb-1.5">{t("common.adminApiKey")}</span>
+            <input
+              type="password"
+              autoComplete="off"
+              value={keyInput}
+              onChange={(e) => setKeyInput(e.target.value)}
+              onBlur={() => setApiKey(keyInput)}
+              onKeyDown={(e) => { if (e.key === "Enter") setApiKey(keyInput); }}
+              placeholder={t("common.placeholderKey")}
+              className={inputClass}
+            />
+          </label>
+          <label data-tour="remember" className="flex items-center gap-2 text-sm text-[var(--color-on-surface)]">
+            <input
+              type="checkbox"
+              checked={settings.rememberKey}
+              onChange={(e) => { setApiKey(keyInput); setRememberKey(e.target.checked); }}
+            />
+            {t("common.rememberKey")}
+          </label>
 
-      <p className="text-xs text-[var(--color-on-surface-variant)] leading-relaxed">{t("common.keyNote")}</p>
+          {principal?.auth_method === "admin_key" && (
+            <label data-tour="organization" className="block">
+              <span className="text-xs font-semibold text-[var(--color-on-surface-variant)] block mb-1.5">{t("common.organization")}</span>
+              <input
+                type="text"
+                value={orgInput}
+                onChange={(e) => setOrgInput(e.target.value)}
+                onBlur={() => setOrganizationId(orgInput)}
+                placeholder={t("common.placeholderOrg")}
+                className={inputClass}
+              />
+            </label>
+          )}
 
-      {principal && ["admin", "owner"].includes(principal.role) && <ShopName initial={principal.organization_name || ""} />}
+          <label data-tour="apiBase" className="block">
+            <span className="text-xs font-semibold text-[var(--color-on-surface-variant)] block mb-1.5">{t("common.apiBaseUrl")}</span>
+            <input
+              type="url"
+              value={apiBaseInput}
+              onChange={(e) => setApiBaseInput(e.target.value)}
+              onBlur={commitApiBase}
+              placeholder={t("common.placeholderApi")}
+              aria-invalid={!!baseError}
+              className={inputClass}
+            />
+            {baseError && <span className="block mt-1 text-xs text-[var(--color-error)]" role="alert">{baseError}</span>}
+            {!baseError && preview.ok && preview.crossOrigin && (
+              <span className="flex items-center gap-1 mt-1 text-xs text-[var(--color-warning)]">
+                <Warning size={14} aria-hidden="true" /> {t("common.crossOriginWarning")}
+              </span>
+            )}
+          </label>
 
-      {principal && ["admin", "owner"].includes(principal.role) && <LlamaCppReviewSettings />}
+          <p className="text-xs text-[var(--color-on-surface-variant)] leading-relaxed">{t("common.keyNote")}</p>
 
-      {principal && principal.auth_method !== "admin_key" && <PasswordChange />}
+          <div className="pt-1">
+            <button data-tour="logout"
+              type="button"
+              onClick={() => {
+                // end the session on the server too; sign out locally whatever it answers
+                request("/api/v1/auth/logout", { method: "POST" }).catch(() => null).finally(() => {
+                  signOut();
+                  setKeyInput("");
+                  setOrgInput("");
+                });
+              }}
+              disabled={!settings.apiKey}
+              className="inline-flex items-center justify-center gap-2 w-full sm:w-auto px-4 py-2 rounded-lg text-sm font-medium border border-[var(--color-outline-variant)] text-[var(--color-on-surface)] hover:bg-[var(--color-surface-container)] disabled:opacity-50 disabled:cursor-not-allowed focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--color-primary)]"
+            >
+              <SignOut size={16} aria-hidden="true" /> {t("common.signOut")}
+            </button>
+          </div>
+        </section>
 
-      {principal?.role === "owner" && <MarketplaceConnections key={principal.organization_id} principal={principal} />}
-      {principal && ["admin", "owner"].includes(principal.role) && <BormoSkladBridgeCard />}
+        <section
+          hidden={!showShop}
+          aria-hidden={!showShop}
+          className={`md3-card-elevated p-5 space-y-5 ${showShop ? "" : "hidden"}`}
+        >
+          <h2 className="text-sm font-semibold text-[var(--color-on-surface)]">
+            {t("settingsPage.sections.shop")}
+          </h2>
+          {canManageShop && <ShopName initial={principal.organization_name || ""} />}
+          {canChangePassword && (
+            <div className={canManageShop ? "border-t border-[var(--color-outline-variant)] pt-4" : ""}>
+              <PasswordChange />
+            </div>
+          )}
+        </section>
+      </div>
 
-      <button data-tour="logout"
-        type="button"
-        onClick={() => {
-          // end the session on the server too; sign out locally whatever it answers
-          request("/api/v1/auth/logout", { method: "POST" }).catch(() => null).finally(() => {
-            signOut();
-            setKeyInput("");
-            setOrgInput("");
-          });
-        }}
-        disabled={!settings.apiKey}
-        className="flex items-center justify-center gap-2 w-full px-3 py-2 rounded-lg text-sm font-medium border border-[var(--color-outline-variant)] text-[var(--color-on-surface)] hover:bg-[var(--color-surface-container)] disabled:opacity-50 disabled:cursor-not-allowed focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--color-primary)]"
+      <div
+        hidden={!showConnections}
+        aria-hidden={!showConnections}
+        className={`space-y-5 ${showConnections ? "" : "hidden"}`}
       >
-        <SignOut size={16} aria-hidden="true" /> {t("common.signOut")}
-      </button>
+        {canManageConnections && (
+          <div className="md3-card-elevated p-5">
+            <MarketplaceConnections key={principal.organization_id} principal={principal} />
+          </div>
+        )}
+        {canManageShop && <BormoSkladBridgeCard />}
+        {canManageShop && <LlamaCppReviewSettings />}
+      </div>
     </div>
   );
 }
@@ -224,9 +298,9 @@ function LlamaCppReviewSettings() {
   };
 
   return (
-    <div className="rounded-lg border border-[var(--color-outline-variant)] p-3 space-y-2">
-      <p className="flex items-center gap-1.5 text-xs font-semibold text-[var(--color-on-surface-variant)]">
-        <ChatCircleText size={14} aria-hidden="true" /> {t("reviews.llamaCppTitle")}
+    <div className="md3-card-elevated p-5 space-y-2.5">
+      <p className="flex items-center gap-1.5 text-sm font-semibold text-[var(--color-on-surface)]">
+        <ChatCircleText size={16} aria-hidden="true" className="text-[var(--color-primary)]" /> {t("reviews.llamaCppTitle")}
       </p>
       <label className="flex items-start gap-2 text-xs text-[var(--color-on-surface)] cursor-pointer">
         <input
@@ -275,7 +349,7 @@ function ShopName({ initial }) {
         </span>
         <input type="text" maxLength={255} value={name} onChange={(e) => setName(e.target.value)} className={inputClass} />
       </label>
-      <button type="submit" disabled={!name.trim() || name.trim() === initial} className="w-full px-3 py-2 rounded-lg text-sm font-medium border border-[var(--color-outline-variant)] disabled:opacity-50">
+      <button type="submit" disabled={!name.trim() || name.trim() === initial} className="w-full sm:w-auto px-4 py-2 rounded-lg text-sm font-medium border border-[var(--color-outline-variant)] hover:bg-[var(--color-surface-container)] disabled:opacity-50">
         {t("common.save")}
       </button>
       {message && <p className="text-xs text-[var(--color-on-surface-variant)]" role="status">{message}</p>}
@@ -304,7 +378,7 @@ function PasswordChange() {
       <p className="text-sm font-medium text-[var(--color-on-surface)]">{t("login.changePassword")}</p>
       <input type="password" autoComplete="current-password" placeholder={t("login.currentPassword")} value={current} onChange={(e) => setCurrent(e.target.value)} className={inputClass} />
       <input type="password" autoComplete="new-password" placeholder={t("login.newPassword")} value={next} onChange={(e) => setNext(e.target.value)} className={inputClass} />
-      <button type="submit" disabled={next.length < 8} className="w-full px-3 py-2 rounded-lg text-sm font-medium border border-[var(--color-outline-variant)] disabled:opacity-50">
+      <button type="submit" disabled={next.length < 8} className="w-full sm:w-auto px-4 py-2 rounded-lg text-sm font-medium border border-[var(--color-outline-variant)] hover:bg-[var(--color-surface-container)] disabled:opacity-50">
         {t("login.savePassword")}
       </button>
       {message && <p className="text-xs text-[var(--color-on-surface-variant)]">{message}</p>}

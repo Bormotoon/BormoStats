@@ -237,6 +237,10 @@ login: [
     ["health", "Три проверки", "Первая карточка показывает, отвечает ли приложение. Вторая — готово ли оно обрабатывать запросы. Третья обобщает состояние подключённых сервисов.", "Three checks", "The first card checks whether the app responds. The second shows readiness. The third summarises service health."],
     ["services", "Куда смотреть при сбое", "ClickHouse хранит отчёты, Redis помогает обрабатывать запросы. Найдите строку с ошибкой и передайте администратору название сервиса и время проверки.", "Where to look", "ClickHouse stores data. Redis supports request processing. Send the affected service name and check time to the administrator."],
   ],
+  settings: [
+    ["title", "Настройки", "Управляйте учётной записью, ключом доступа, названием магазина, подключениями маркетплейсов и интеграциями.", "Settings", "Manage your account, access key, shop name, marketplace connections, and integrations."],
+    ["settingsCategories", "Группы настроек", "Фильтруйте разделы настроек по категориям или просматривайте все параметры на одном экране.", "Settings groups", "Filter settings by category or view all parameters on one screen."],
+  ],
 };
 
 const freshness = ["freshness", "Насколько свежие данные", "Здесь показано время обновления. Если отчёт отстаёт, откройте «Синхронизацию данных» справа и проверьте загрузку.", "How current is the report?", "Check the update time. Open Data sync on the right to investigate missing recent figures."];
@@ -250,7 +254,7 @@ const preferences = [
   ["logout", "Выход", "Завершите сеанс, когда закончите работу. Для следующего входа понадобятся ваши учётные данные.", "Sign out", "End the session when you finish. You will need your credentials to sign in again."],
 ];
 const toolbar = ["toolbar", "Обновление и язык", "Круглая стрелка перезагружает страницу. Соседняя кнопка переключает русский и английский язык.", "Refresh and language", "Use the circular arrow to reload the page and the adjacent button to switch languages."];
-const settings = ["settings", "Где найти настройки", "В боковом меню можно проверить учётную запись, настроить подключения и выйти из системы. Здесь же можно вернуть скрытую кнопку обучения.", "Settings", "Open the sidebar settings to check your account, manage available connections, sign out or restore the tour button."];
+const settings = ["settings", "Где найти настройки", "Откройте раздел «Настройки» в боковом меню, чтобы проверить учётную запись, настроить подключения и выйти из системы. Здесь же можно вернуть скрытую кнопку обучения.", "Settings", "Open Settings in the sidebar to check your account, manage available connections, sign out or restore the tour button."];
 const warehouse = ["warehouseLink", "Перейдите на склад", "Кнопка открывает подключённый BormoSklad в новой вкладке.", "Open the warehouse", "Open your connected BormoSklad in a new tab."];
 
 export const ALL_TOUR_PAGES = Object.keys(pages);

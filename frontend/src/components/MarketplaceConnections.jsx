@@ -67,9 +67,10 @@ function ConnectionForm({ connection, onSaved }) {
       {!connection.manageable ? (
         <p className="px-3 pb-3 text-xs text-[var(--color-on-surface-variant)]">{t("marketplaceConnections.notOwned")}</p>
       ) : (
-        <form className="p-3 space-y-3" onSubmit={(event) => { event.preventDefault(); save(); }}>
+        <form className="p-4 space-y-4" onSubmit={(event) => { event.preventDefault(); save(); }}>
           {connection.source === "env" && hasSecret && <p className="text-xs text-[var(--color-on-surface-variant)]">{t("marketplaceConnections.legacy")}</p>}
           <p className="text-xs text-[var(--color-on-surface-variant)]">{t("marketplaceConnections.sameSeller")}</p>
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
           {market.fields.map((key) => {
             const locked = IDENTITY_FIELDS.has(key) && configured[key];
             const changed = Object.hasOwn(changes, key);
@@ -107,12 +108,15 @@ function ConnectionForm({ connection, onSaved }) {
               </div>
             );
           })}
+          </div>
           {error && <p role="alert" className="text-sm text-[var(--color-error)]">{error}</p>}
           {message && <p role="status" className="text-sm">{message}</p>}
-          <button type="submit" className={buttonClass + " w-full bg-[var(--color-primary)] text-[var(--color-on-primary)]"} disabled={busy || !Object.keys(changes).length}>
-            {t("marketplaceConnections.save")}
-          </button>
-          {hasSecret && !confirmDisconnect && <button type="button" className={buttonClass + " w-full"} disabled={busy} onClick={() => setConfirmDisconnect(true)}>{t("marketplaceConnections.disconnect")}</button>}
+          <div className="flex flex-wrap gap-2">
+            <button type="submit" className={buttonClass + " w-full sm:w-auto bg-[var(--color-primary)] text-[var(--color-on-primary)]"} disabled={busy || !Object.keys(changes).length}>
+              {t("marketplaceConnections.save")}
+            </button>
+            {hasSecret && !confirmDisconnect && <button type="button" className={buttonClass + " w-full sm:w-auto"} disabled={busy} onClick={() => setConfirmDisconnect(true)}>{t("marketplaceConnections.disconnect")}</button>}
+          </div>
           {confirmDisconnect && (
             <div className="space-y-2">
               <p className="text-xs">{t("marketplaceConnections.disconnectConfirm")}</p>
@@ -145,7 +149,7 @@ export default function MarketplaceConnections({ principal }) {
   }, [principal.organization_id, principal.principal_id, reload]);
 
   return (
-    <section className="space-y-2 border-t border-[var(--color-outline-variant)] pt-3">
+    <section className="space-y-3">
       <h2 data-tour="connections" className="text-sm font-semibold">{t("marketplaceConnections.title")}</h2>
       <p className="text-xs text-[var(--color-on-surface-variant)]">{t("marketplaceConnections.hint")}</p>
       {error && <div role="alert" className="space-y-2 text-xs text-[var(--color-error)]">{error}<button type="button" className="block underline" onClick={() => setReload((v) => v + 1)}>{t("marketplaceConnections.reload")}</button></div>}
