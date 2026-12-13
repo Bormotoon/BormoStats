@@ -48,7 +48,7 @@ export default function FreshnessBanner({ lang }) {
     return () => { cancelled = true; };
   }, [apiKey]);
 
-  if (!data) return null;
+  if (pathname === "/settings" || !data) return null;
   const scope = PAGE_SCOPE[pathname];
   const updatedAt = latest(data.marts || [], scope?.marts);
   const stale = !updatedAt || Date.now() - updatedAt > STALE_AFTER_MS;

@@ -1,9 +1,8 @@
 import { useState, useEffect } from "react";
 import { Link, useLocation, useSearchParams } from "react-router-dom";
-import { motion, AnimatePresence, useReducedMotion } from "motion/react";
+import { motion, AnimatePresence } from "motion/react";
 import { useI18n } from "../utils/i18n.jsx";
 import AccountSwitcher from "./AccountSwitcher.jsx";
-import SettingsPanel from "./SettingsPanel.jsx";
 import FreshnessBanner from "./FreshnessBanner.jsx";
 import { getCurrentPrincipal, request } from "../utils/api.js";
 
@@ -48,8 +47,6 @@ const GLOBAL_FILTER_KEYS = ["dateFrom", "dateTo", "marketplace", "accountId"];
 
 export default function Layout({ children, onReload, onRestoreHelp }) {
   const [sidebarOpen, setSidebarOpen] = useState(false);
-  const [settingsOpen, setSettingsOpen] = useState(false);
-  const reduceMotion = useReducedMotion();
   const location = useLocation();
   const [searchParams] = useSearchParams();
   const currentPath = location.pathname.replace(/^\/+/, "").split("/")[0] || "dashboard";
@@ -151,19 +148,20 @@ export default function Layout({ children, onReload, onRestoreHelp }) {
         </nav>
 
         <div className="px-2 pb-3 space-y-0.5">
-          <button
+          <Link
             data-tour="settings"
-            onClick={() => setSettingsOpen(!settingsOpen)}
-            aria-expanded={settingsOpen}
+            to={`/settings${preservedQuery}`}
+            onClick={() => setSidebarOpen(false)}
+            aria-current={currentPath === "settings" ? "page" : undefined}
             className={`flex items-center gap-3 w-full px-3 py-2 rounded-xl text-sm font-medium transition-all duration-150 ${
-              settingsOpen
+              currentPath === "settings"
                 ? "bg-[var(--color-primary-container)] text-[var(--color-on-primary-container)]"
                 : "text-[var(--color-on-surface-variant)] hover:bg-[var(--color-surface-container)] hover:text-[var(--color-on-surface)]"
             }`}
           >
-            <Gear size={18} weight={settingsOpen ? "fill" : "regular"} />
+            <Gear size={18} weight={currentPath === "settings" ? "fill" : "regular"} />
             <span>{t("common.settings")}</span>
-          </button>
+          </Link>
           <button
             onClick={toggleLang}
             className="flex items-center gap-3 w-full px-3 py-2 rounded-xl text-sm font-medium text-[var(--color-on-surface-variant)] hover:bg-[var(--color-surface-container)] hover:text-[var(--color-on-surface)] transition-all duration-150"
@@ -172,22 +170,6 @@ export default function Layout({ children, onReload, onRestoreHelp }) {
             <span>{lang === "ru" ? "English" : "Русский"}</span>
           </button>
         </div>
-
-        <AnimatePresence>
-          {settingsOpen && (
-            <motion.section
-              aria-label={t("common.settings")}
-              tabIndex={0}
-              initial={{ height: reduceMotion ? "60%" : "0%", opacity: 0 }}
-              animate={{ height: "60%", opacity: 1 }}
-              transition={{ duration: reduceMotion ? 0.15 : 0.6, ease: [0.35, 0, 0.25, 1] }}
-              exit={{ height: reduceMotion ? "60%" : "0%", opacity: 0, transition: { duration: reduceMotion ? 0.1 : 0.4, ease: "easeInOut" } }}
-              className="min-h-0 max-h-fit overflow-y-auto overscroll-contain border-t border-[var(--color-outline-variant)] focus-visible:-outline-offset-2"
-            >
-              <SettingsPanel onRestoreHelp={onRestoreHelp} />
-            </motion.section>
-          )}
-        </AnimatePresence>
       </aside>
 
       <main className="flex-1 flex flex-col min-w-0 overflow-hidden">
