@@ -19,6 +19,8 @@ from dataclasses import dataclass, field
 from decimal import Decimal
 from typing import Any
 
+from .decimal_utils import round_half_away_from_zero
+
 ZERO = Decimal(0)
 CENT = Decimal("0.01")
 EXPENSES = (
@@ -135,18 +137,28 @@ def metric_row(values: Mapping[str, Any]) -> dict[str, Any]:
     cis_q = r.get("cis_qty", r.get("sales_cis", ZERO)) or ZERO
     qty = r.get("sales_qty", ZERO) + r.get("returns_qty", ZERO) + cis_q
     r["qty"] = qty
+    r["divisor_q"] = qty
     r["mp_cost"] = sum(r.get(k, ZERO) for k in EXPENSES if k != "marketing")
-    r["net_accrued"] = r.get("revenue", ZERO) - r.get("commission", ZERO) - r["mp_cost"]
-    r["operating"] = (
-        None
-        if r.get("cogs") is None
-        else r["revenue"] - r["commission"] - r["cogs"] - r["mp_cost"] - r.get("marketing", ZERO)
+    eaeu_net = r.get("eaeu_net", ZERO) or ZERO
+    r["eaeu_net"] = eaeu_net
+    r["direct_accruals_f"] = (
+        r["direct_accruals_f"]
+        if r.get("direct_accruals_f") is not None
+        else r.get("revenue", ZERO) - r.get("commission", ZERO) - r["mp_cost"]
     )
+    r["recalculation_in_f"] = r.get("recalculation_in_f", ZERO) or ZERO
+    r["ad_direct_in_f"] = r.get("ad_direct_in_f", ZERO) or ZERO
+    mkt_val = r.get("marketing", ZERO) or ZERO
+    ad_tr = r.get("ad_transferred")
+    r["ad_transferred"] = ad_tr if ad_tr not in (None, ZERO) or mkt_val == ZERO else -mkt_val
+    r["net_accrued"] = r.get("revenue", ZERO) - r.get("commission", ZERO) - r["mp_cost"] + eaeu_net
+    r["operating"] = None if r.get("cogs") is None else r["net_accrued"] - r["cogs"] - mkt_val
     r["profit"] = (
         None
         if r["operating"] is None or r.get("tax") is None or r.get("external") is None
         else r["operating"] - r["external"] - r["tax"]
     )
+    r["profit_p"] = r["profit"]
     money_keys = (
         "revenue",
         "buyer_revenue",
@@ -166,6 +178,13 @@ def metric_row(values: Mapping[str, Any]) -> dict[str, Any]:
         r[key + "_pct"] = (
             value / r["revenue"] if value is not None and r.get("revenue", ZERO) > 0 else None
         )
+    unit_profit = (
+        round_half_away_from_zero(r["profit"] / qty)
+        if r["profit"] is not None and qty > 0
+        else None
+    )
+    r["profit_unit"] = unit_profit
+    r["profit_per_unit"] = unit_profit
     r["roi"] = (
         r["profit"] / r["cogs"]
         if r["profit"] is not None and r.get("cogs") and r["cogs"] > 0
@@ -177,7 +196,14 @@ def metric_row(values: Mapping[str, Any]) -> dict[str, Any]:
 class AccrualEconomics:
     """Incremental O(N + S) reader for signed Ozon accrual payloads."""
 
-    def __init__(self) -> None:
+    def __init__(
+        self,
+        calc_version: str = "v2",
+        *,
+        collect_operations: bool = False,
+    ) -> None:
+        self.calc_version = calc_version
+        self.collect_operations = collect_operations
         self.rows: dict[str, dict[str, Decimal]] = defaultdict(lambda: defaultdict(lambda: ZERO))
         self.pool: dict[str, Decimal] = defaultdict(lambda: ZERO)
         self.raw_total: Decimal = ZERO
@@ -186,6 +212,7 @@ class AccrualEconomics:
             lambda: defaultdict(lambda: ZERO)
         )
         self.campaign_charges: dict[tuple[str, str], Decimal] = defaultdict(lambda: ZERO)
+        self.campaign_charges_by_id: dict[str, Decimal] = defaultdict(lambda: ZERO)
         self.domestic_sales: dict[tuple[str, str], dict[str, Any]] = defaultdict(
             lambda: defaultdict(lambda: ZERO)
         )
@@ -197,30 +224,260 @@ class AccrualEconomics:
         self.seen_buyouts: dict[tuple[str, str], dict[str, Any]] = {}
         self._running_net: Decimal = ZERO
         self.missing_buyer_skus: set[str] = set()
+        self.warnings: list[str] = []
+        self.operation_log: list[dict[str, Any]] = []
+        self.ad_pool_original: Decimal = ZERO
+        self.ad_allocated_to_skus: Decimal = ZERO
+        self.ad_discrepancy: Decimal = ZERO
+        self.ad_allocation_status: str = "unallocated"
+        self.sale_events: list[tuple[str, str, str, Decimal]] = []
+        self.return_events: list[tuple[str, str, str, Decimal]] = []
+        self.currencies: set[str] = set()
+        self.offer_to_skus: dict[str, set[str]] = defaultdict(set)
+
+    def _log_op(
+        self,
+        *,
+        source: str,
+        day: str,
+        operation_id: str,
+        operation_type: str,
+        sku: str,
+        offer_id: str,
+        qty_contribution: int,
+        amount: Decimal,
+        bucket: str,
+        currency: str = "RUB",
+    ) -> None:
+        if not self.collect_operations:
+            return
+        self.operation_log.append(
+            {
+                "source": source,
+                "day": day,
+                "operation_id": operation_id,
+                "operation_type": operation_type,
+                "sku": sku or "unallocated",
+                "offer_id": offer_id,
+                "qty_contribution": qty_contribution,
+                "amount": amount,
+                "sign": "+" if amount > 0 else ("-" if amount < 0 else "0"),
+                "bucket": bucket,
+                "currency": currency,
+            }
+        )
+
+    @staticmethod
+    def _classify_report_op(op_type: str, service_group: str) -> tuple[str, bool]:
+        """Map Ozon XLSX/accrual operation type to bucket; returns (bucket, is_known)."""
+        t = op_type.lower()
+        g = service_group.lower()
+        if t in ("сумма реализации", "возврат суммы реализации"):
+            return "revenue", True
+        if "пересчёт" in t or "пересчет" in t:
+            return "recalculation", True
+        if "продвижение бренда" in t:
+            return "promotion", True
+        if (
+            "оплата за клик" in t
+            or "продвижение с оплатой за заказ" in t
+            or "реклам" in t
+            or "продвижен" in g
+        ):
+            return "marketing", True
+        if "вознагражден" in t or "комисси" in t or "комисси" in g:
+            return "commission", True
+        if "эквайринг" in t:
+            return "acquiring", True
+        if "обратн" in t or ("возврат" in t and ("логистик" in t or "достав" in t)):
+            return "reverse_logistics", True
+        if "логистик" in t or "магистрал" in t or "доставк" in t or "последняя миля" in t:
+            return "delivery", True
+        if "хранен" in t or "размещен" in t:
+            return "storage", True
+        if "кросс-докинг" in t or "кроссдокинг" in t:
+            return "cross_docking", True
+        if "fbo" in t or "обработка" in t or "приемка" in t or "приёмка" in t or "отгрузк" in t:
+            return "fbo", True
+        if "партнёр" in t or "партнер" in t or "выдача" in t:
+            return "partners", True
+        if "компенсац" in t or "декомпенсац" in t or "баллы" in t or "программ" in t:
+            return "compensation", True
+        if (
+            "штраф" in t
+            or "услуг" in t
+            or "утилизац" in t
+            or "удержан" in t
+            or "услуг" in g
+            or "продаж" in g
+        ):
+            return "other_services", True
+        return "other_accruals", False
 
     def fee(self, sku: str | None, fee: dict[str, Any]) -> Decimal:
         amt = number(fee.get("accrued"))
         cat = category(fee.get("type_id"))
         if sku:
-            self.rows[str(sku)][cat] -= amt
+            # Direct SKU-attributed marketing belongs in F (promotion/mp_cost),
+            # never in transferred pool A (`marketing`).
+            if cat == "marketing":
+                self.rows[str(sku)]["promotion"] -= amt
+                self.rows[str(sku)]["ad_direct_in_f"] += amt
+            else:
+                self.rows[str(sku)][cat] -= amt
         else:
             self.pool[cat] -= amt
         return amt
 
-    def add(self, payload: dict[str, Any]) -> None:
+    def _add_xlsx_row(self, payload: dict[str, Any]) -> None:
         total_amount = number(payload.get("total_amount"))
         self.raw_total += total_amount
         self.operations += 1
-        posting = payload.get("posting") or {}
-        delta = ZERO
+        self._running_net += total_amount
 
-        for p in posting.get("products") or []:
-            sku = str(p.get("sku") or "")
+        op_day = str(payload.get("date") or "")[:10]
+        accrual_id = str(payload.get("accrual_id") or "")
+        op_type = str(payload.get("operation_type") or "").strip()
+        svc_group = str(payload.get("service_group") or "").strip()
+        offer_id = str(payload.get("offer_id") or "").strip()
+        sku = str(payload.get("sku") or "").strip()
+        qty_contrib = int(payload.get("qty_contribution") or 0)
+        currency = str(payload.get("currency") or "RUB")
+
+        bucket, is_known = self._classify_report_op(op_type, svc_group)
+        if not is_known and op_type:
+            msg = f"Неизвестный тип операции Ozon отнесён в «Прочие»: {op_type}"
+            if msg not in self.warnings:
+                self.warnings.append(msg)
+
+        if not sku:
+            if bucket == "revenue":
+                self.pool["other_accruals"] -= total_amount
+            elif bucket == "commission" or bucket == "recalculation":
+                self.pool["other_services"] -= total_amount
+            else:
+                self.pool[bucket] -= total_amount
+            if bucket == "marketing":
+                self.ad_pool_original += total_amount
+                if accrual_id:
+                    self.campaign_charges[(op_day, accrual_id)] += total_amount
+                    self.campaign_charges_by_id[accrual_id] += total_amount
+            self._log_op(
+                source="ozon_accrual_xlsx",
+                day=op_day,
+                operation_id=accrual_id,
+                operation_type=op_type,
+                sku="unallocated",
+                offer_id=offer_id,
+                qty_contribution=0,
+                amount=total_amount,
+                bucket="unallocated",
+                currency=currency,
+            )
+            return
+
+        row = self.rows[sku]
+        if currency and currency != "RUB":
+            msg = f"Обнаружена нерублёвая валюта операции Ozon: {currency}"
+            if msg not in self.warnings:
+                self.warnings.append(msg)
+        self.currencies.add(currency)
+        if offer_id and sku:
+            self.offer_to_skus[offer_id].add(sku)
+        if op_type == "Сумма реализации":
+            row["sales_qty"] += abs(qty_contrib)
+            row["revenue"] += total_amount
+            row["revenue_rf"] += total_amount
+            row["buyer_revenue"] += total_amount
+            row["buyer_rf"] += total_amount
+            if accrual_id:
+                orig = self.domestic_sales[(accrual_id, sku)]
+                orig["quantity"] += Decimal(abs(qty_contrib))
+                orig["gross"] += total_amount
+                orig["receipt"] += total_amount
+                orig["net_accrued"] += total_amount
+            self.sale_events.append((op_day, accrual_id, sku, Decimal(abs(qty_contrib))))
+        elif op_type == "Возврат суммы реализации":
+            row["returns_qty"] -= abs(qty_contrib)
+            row["revenue"] += total_amount
+            row["revenue_rf"] += total_amount
+            row["buyer_revenue"] += total_amount
+            row["buyer_rf"] += total_amount
+            self.return_events.append((op_day, accrual_id, sku, Decimal(abs(qty_contrib))))
+        elif bucket == "commission":
+            row["commission"] -= total_amount
+            row["commission_rf"] -= total_amount
+        elif bucket == "recalculation":
+            row["other_services"] -= total_amount
+            row["recalculation_in_f"] += total_amount
+        elif bucket == "promotion":
+            row["promotion"] -= total_amount
+            row["ad_direct_in_f"] += total_amount
+        else:
+            row[bucket] -= total_amount
+
+        self._log_op(
+            source="ozon_accrual_xlsx",
+            day=op_day,
+            operation_id=accrual_id,
+            operation_type=op_type,
+            sku=sku,
+            offer_id=offer_id,
+            qty_contribution=qty_contrib,
+            amount=total_amount,
+            bucket="recalculation" if bucket == "recalculation" else "F",
+            currency=currency,
+        )
+
+    def add(self, payload: dict[str, Any]) -> None:
+        if payload.get("source") == "xlsx_accrual_report":
+            self._add_xlsx_row(payload)
+            return
+
+        total_amount = number(payload.get("total_amount"))
+        raw_total_obj = payload.get("total_amount")
+        op_currency = (
+            str(raw_total_obj.get("currency") or "RUB")
+            if isinstance(raw_total_obj, dict)
+            else str(payload.get("currency") or "RUB")
+        )
+        self.currencies.add(op_currency)
+        if op_currency != "RUB":
+            msg = f"Обнаружена нерублёвая валюта операции Ozon: {op_currency}"
+            if msg not in self.warnings:
+                self.warnings.append(msg)
+        self.raw_total += total_amount
+        self.operations += 1
+        posting = payload.get("posting") or {}
+        collect = self.collect_operations
+        op_type_raw = (
+            payload.get("operation_type_name")
+            or payload.get("operation_type")
+            or payload.get("accrued_category")
+            or ""
+        )
+        op_type_lower = str(op_type_raw).lower() if op_type_raw else ""
+        is_recalc_op = "пересч" in op_type_lower or "recalc" in op_type_lower
+        delta = ZERO
+        op_day_str = str(payload.get("date") or "")[:10]
+        unit_num = str(payload.get("unit_number") or "")
+        acc_id_str = str(payload.get("accrual_id") or unit_num or "")
+
+        raw_products = posting.get("products") or ()
+        for p in raw_products:
+            sku_raw = p.get("sku")
+            if not sku_raw:
+                continue
+            sku = str(sku_raw).strip()
             if not sku:
                 continue
+            offer_str = str(p.get("offer_id") or "").strip()
+            if offer_str:
+                self.offer_to_skus[offer_str].add(sku)
             row = self.rows[sku]
             commission = p.get("commission") or {}
             revenue = number(commission.get("sale_amount"))
+            comm_val = number(commission.get("commission"))
             if revenue:
                 qty = number(p.get("quantity") or 1)
                 signed_qty = -qty if revenue < 0 else qty
@@ -230,124 +487,524 @@ class AccrualEconomics:
                 row["buyer_revenue"] += sale_price_val
                 row["revenue_rf"] += revenue
                 row["buyer_rf"] += sale_price_val
-                comm_val = number(commission.get("commission"))
                 row["commission_rf"] -= comm_val
                 self.sale_days[sku][str(payload["date"])[:7]] += sale_price_val
                 row["commission"] -= comm_val
                 delta += revenue + comm_val
-                if revenue > 0 and payload.get("unit_number"):
-                    original = self.domestic_sales[(str(payload["unit_number"]), sku)]
+                if revenue > 0 and unit_num:
+                    original = self.domestic_sales[(unit_num, sku)]
                     original["quantity"] += qty
                     original["gross"] += revenue
                     original["receipt"] += abs(number(commission.get("sale_price"))) * qty
                     original["deduction"] -= comm_val
+                    original["net_accrued"] += revenue + comm_val
+                if revenue > 0:
+                    self.sale_events.append((op_day_str, unit_num, sku, qty))
+                else:
+                    self.return_events.append((op_day_str, unit_num, sku, qty))
+                if collect:
+                    self._log_op(
+                        source="ozon_accrual_api",
+                        day=op_day_str,
+                        operation_id=acc_id_str,
+                        operation_type=(
+                            "Сумма реализации" if revenue > 0 else "Возврат суммы реализации"
+                        ),
+                        sku=sku,
+                        offer_id=offer_str,
+                        qty_contribution=int(signed_qty),
+                        amount=revenue,
+                        bucket="F",
+                        currency=op_currency,
+                    )
+                    if comm_val:
+                        self._log_op(
+                            source="ozon_accrual_api",
+                            day=op_day_str,
+                            operation_id=acc_id_str,
+                            operation_type="Вознаграждение Ozon (комиссия)",
+                            sku=sku,
+                            offer_id=offer_str,
+                            qty_contribution=0,
+                            amount=comm_val,
+                            bucket="F",
+                            currency=op_currency,
+                        )
+            elif comm_val:
+                row["commission"] -= comm_val
+                row["commission_rf"] -= comm_val
+                delta += comm_val
+                if collect:
+                    self._log_op(
+                        source="ozon_accrual_api",
+                        day=op_day_str,
+                        operation_id=acc_id_str,
+                        operation_type="Комиссия / корректировка комиссии",
+                        sku=sku,
+                        offer_id=offer_str,
+                        qty_contribution=0,
+                        amount=comm_val,
+                        bucket="F",
+                        currency=op_currency,
+                    )
+
+            # Product-level recalculation fields (works for both single-SKU and multi-SKU postings)
+            for recalc_field in (
+                "recalculation",
+                "service_recalculation",
+                "service_cost_recalculation",
+                "recalculation_amount",
+            ):
+                for container in (p, commission):
+                    if container.get(recalc_field) is not None:
+                        rec_amt = number(container.get(recalc_field))
+                        if rec_amt:
+                            row["other_services"] -= rec_amt
+                            row["recalculation_in_f"] += rec_amt
+                            delta += rec_amt
+                            if collect:
+                                self._log_op(
+                                    source="ozon_accrual_api",
+                                    day=op_day_str,
+                                    operation_id=acc_id_str,
+                                    operation_type="Пересчёт стоимости услуг",
+                                    sku=sku,
+                                    offer_id=offer_str,
+                                    qty_contribution=0,
+                                    amount=rec_amt,
+                                    bucket="recalculation",
+                                    currency=op_currency,
+                                )
+
+            # Direct product services list (p["services"])
+            for fee in p.get("services") or ():
+                amt = self.fee(sku, fee)
+                delta += amt
+                fee_name = str(fee.get("type_name") or fee.get("name") or "")
+                is_fee_recalc = is_recalc_op or "пересч" in fee_name.lower()
+                if is_fee_recalc:
+                    row["recalculation_in_f"] += amt
+                if collect:
+                    self._log_op(
+                        source="ozon_accrual_api",
+                        day=op_day_str,
+                        operation_id=acc_id_str,
+                        operation_type=fee_name or str(op_type_raw) or "product_service",
+                        sku=sku,
+                        offer_id=offer_str,
+                        qty_contribution=0,
+                        amount=amt,
+                        bucket="recalculation" if is_fee_recalc else "F",
+                        currency=op_currency,
+                    )
 
             delivery = p.get("delivery") or {}
-            services = delivery.get("services") or []
+            services = delivery.get("services") or ()
             for fee in services:
-                delta += self.fee(sku, fee)
+                amt = self.fee(sku, fee)
+                delta += amt
+                fee_name = str(fee.get("type_name") or "")
+                is_fee_recalc = is_recalc_op or "пересч" in fee_name.lower()
+                if is_fee_recalc:
+                    row["recalculation_in_f"] += amt
+                if unit_num and revenue > 0:
+                    self.domestic_sales[(unit_num, sku)]["net_accrued"] += amt
+                if collect:
+                    self._log_op(
+                        source="ozon_accrual_api",
+                        day=op_day_str,
+                        operation_id=acc_id_str,
+                        operation_type=fee_name or str(op_type_raw) or "Услуги доставки",
+                        sku=sku,
+                        offer_id=offer_str,
+                        qty_contribution=0,
+                        amount=amt,
+                        bucket="recalculation" if is_fee_recalc else "F",
+                        currency=op_currency,
+                    )
             tot_acc = number(delivery.get("total_accrued"))
             svc_sum = sum((number(f.get("accrued")) for f in services), ZERO)
             diff = tot_acc - svc_sum
             row["other_services"] -= diff
+            if is_recalc_op and diff:
+                row["recalculation_in_f"] += diff
+            if diff and collect:
+                self._log_op(
+                    source="ozon_accrual_api",
+                    day=op_day_str,
+                    operation_id=acc_id_str,
+                    operation_type="Доп. услуги доставки",
+                    sku=sku,
+                    offer_id=offer_str,
+                    qty_contribution=0,
+                    amount=diff,
+                    bucket="recalculation" if is_recalc_op else "F",
+                    currency=op_currency,
+                )
             delta += diff
 
-        for item in (payload.get("item_fees") or {}).get("fees") or []:
-            for fee in item.get("fees") or []:
-                delta += self.fee(item.get("sku"), fee)
+        for item in (payload.get("item_fees") or {}).get("fees") or ():
+            item_sku = str(item.get("sku") or "").strip() or None
+            for fee in item.get("fees") or ():
+                amt = self.fee(item_sku, fee)
+                delta += amt
+                fee_name = str(fee.get("type_name") or "")
+                is_fee_recalc = is_recalc_op or "пересч" in fee_name.lower()
+                if item_sku:
+                    if is_fee_recalc:
+                        self.rows[item_sku]["recalculation_in_f"] += amt
+                    if collect:
+                        self._log_op(
+                            source="ozon_accrual_api",
+                            day=op_day_str,
+                            operation_id=acc_id_str,
+                            operation_type=fee_name or str(op_type_raw) or "item_fee",
+                            sku=item_sku,
+                            offer_id="",
+                            qty_contribution=0,
+                            amount=amt,
+                            bucket="recalculation" if is_fee_recalc else "F",
+                            currency=op_currency,
+                        )
+                elif collect:
+                    self._log_op(
+                        source="ozon_accrual_api",
+                        day=op_day_str,
+                        operation_id=acc_id_str,
+                        operation_type=fee_name or str(op_type_raw) or "item_fee_unalloc",
+                        sku="unallocated",
+                        offer_id="",
+                        qty_contribution=0,
+                        amount=amt,
+                        bucket="unallocated",
+                        currency=op_currency,
+                    )
 
         non_item = payload.get("non_item_fee")
         if non_item:
-            delta += self.fee(None, non_item)
-            if int(non_item.get("type_id") or 0) in {41, 75}:
-                self.campaign_charges[
-                    (str(payload.get("date")), str(payload.get("unit_number")))
-                ] -= number(non_item.get("accrued"))
+            amt = self.fee(None, non_item)
+            delta += amt
+            fee_cat = category(non_item.get("type_id"))
+            if fee_cat == "marketing":
+                self.campaign_charges[(str(payload.get("date")), unit_num)] += amt
+                if unit_num:
+                    self.campaign_charges_by_id[unit_num] += amt
+                self.ad_pool_original += amt
+            if collect:
+                self._log_op(
+                    source="ozon_accrual_api",
+                    day=op_day_str,
+                    operation_id=acc_id_str,
+                    operation_type=str(non_item.get("type_name") or op_type_raw or "non_item_fee"),
+                    sku="unallocated",
+                    offer_id="",
+                    qty_contribution=0,
+                    amount=amt,
+                    bucket="unallocated",
+                    currency=op_currency,
+                )
 
-        for fee in (payload.get("container_fees") or {}).get("fees") or []:
-            delta += self.fee(None, fee)
+        for fee in (payload.get("container_fees") or {}).get("fees") or ():
+            amt = self.fee(None, fee)
+            delta += amt
+            if collect:
+                self._log_op(
+                    source="ozon_accrual_api",
+                    day=op_day_str,
+                    operation_id=acc_id_str,
+                    operation_type=str(fee.get("type_name") or op_type_raw or "container_fee"),
+                    sku="unallocated",
+                    offer_id="",
+                    qty_contribution=0,
+                    amount=amt,
+                    bucket="unallocated",
+                    currency=op_currency,
+                )
 
         remainder = total_amount - delta
-        self.pool["other_accruals"] -= remainder
+        if remainder != ZERO:
+            valid_products = [p for p in raw_products if str(p.get("sku") or "").strip()]
+            # If the payload is a single-SKU posting operation without unallocated
+            # non-item/container fees, attribute the item-level remainder to that SKU.
+            if (
+                len(valid_products) == 1
+                and not non_item
+                and not ((payload.get("container_fees") or {}).get("fees") or ())
+            ):
+                single_sku = str(valid_products[0].get("sku") or "").strip()
+                self.rows[single_sku]["other_services"] -= remainder
+                if is_recalc_op:
+                    self.rows[single_sku]["recalculation_in_f"] += remainder
+                if collect:
+                    self._log_op(
+                        source="ozon_accrual_api",
+                        day=op_day_str,
+                        operation_id=acc_id_str,
+                        operation_type=str(op_type_raw) or "Пересчёт стоимости услуг",
+                        sku=single_sku,
+                        offer_id=str(valid_products[0].get("offer_id") or ""),
+                        qty_contribution=0,
+                        amount=remainder,
+                        bucket="recalculation" if is_recalc_op else "F",
+                        currency=op_currency,
+                    )
+            else:
+                self.pool["other_accruals"] -= remainder
+                if collect:
+                    self._log_op(
+                        source="ozon_accrual_api",
+                        day=op_day_str,
+                        operation_id=acc_id_str,
+                        operation_type=str(op_type_raw) or "Прочее начисление",
+                        sku="unallocated",
+                        offer_id="",
+                        qty_contribution=0,
+                        amount=remainder,
+                        bucket="unallocated",
+                        currency=op_currency,
+                    )
         self._running_net += total_amount
 
     def net(self) -> Decimal:
         return sum(
             (
-                r["revenue"] - r["commission"] - sum((r[e] for e in EXPENSES), ZERO)
+                r["revenue"]
+                + r.get("eaeu_net", ZERO)
+                - r["commission"]
+                - sum((r[e] for e in EXPENSES), ZERO)
                 for r in self.rows.values()
             ),
             ZERO,
         ) - sum(self.pool.values(), ZERO)
 
-    def add_buyouts(self, day: Any, payload: dict[str, Any]) -> None:
+    def add_buyouts(
+        self,
+        day: Any,
+        payload: dict[str, Any],
+        *,
+        mode: str = "confirmed",
+    ) -> None:
+        if mode == "exclude":
+            return
         from .ozon_buyouts import parse_buyouts
 
         for record in parse_buyouts(payload):
             identity = (record["posting_number"], record["sku"])
-            if identity in self.seen_buyouts:
-                if self.seen_buyouts[identity] != record:
-                    raise ValueError("Conflicting buyout rows for the same posting/SKU")
-                self.buyout_overlap_count += 1
-                continue
-            self.seen_buyouts[identity] = record
             sku = record["sku"]
             row = self.rows[sku]
-            original = self.domestic_sales.get((record["posting_number"], sku))
-            if original:
+
+            if identity in self.seen_buyouts:
+                prev = self.seen_buyouts[identity]
+                if prev == record:
+                    self.buyout_overlap_count += 1
+                    continue
+                extra_receipt = record["receipt"] - prev["receipt"]
+                if extra_receipt > ZERO:
+                    row["eaeu_net"] += extra_receipt
+                    row["revenue_cis"] += extra_receipt
+                    row["buyer_cis"] += extra_receipt
+                    self.buyout_receipts += extra_receipt
+                    self.raw_total += extra_receipt
+                    self.seen_buyouts[identity] = {**prev, "receipt": record["receipt"]}
                 self.buyout_overlap_count += 1
-                row["sales_qty"] -= original["quantity"]
-                row["sales_cis"] += original["quantity"]
-                for target, field_name in [
-                    ("revenue", "gross"),
-                    ("buyer", "receipt"),
-                    ("commission", "deduction"),
-                ]:
-                    row[target + "_rf"] -= original[field_name]
-                    row[target + "_cis"] += original[field_name]
                 continue
+
+            self.seen_buyouts[identity] = record
+            original = self.domestic_sales.get(identity)
+            if original:
+                # Quantity is already counted in domestic sales (F); compare vs domestic net.
+                self.buyout_overlap_count += 1
+                domestic_net = original.get("net_accrued", original.get("receipt", ZERO))
+                missing_money = record["receipt"] - domestic_net
+                if missing_money != ZERO and missing_money > ZERO:
+                    row["eaeu_net"] += missing_money
+                    row["revenue_cis"] += missing_money
+                    row["buyer_cis"] += missing_money
+                    self.buyout_receipts += missing_money
+                    self.raw_total += missing_money
+                    self._log_op(
+                        source="ozon_eaeu_buyout",
+                        day=str(day)[:10],
+                        operation_id=record["posting_number"],
+                        operation_type="Доплата ЕАЭС (нетто)",
+                        sku=sku,
+                        offer_id=record.get("offer_id") or "",
+                        qty_contribution=0,
+                        amount=missing_money,
+                        bucket="E",
+                    )
+                continue
+
             row["sales_cis"] += record["quantity"]
-            row["revenue"] += record["gross"]
-            row["revenue_cis"] += record["gross"]
-            row["buyer_revenue"] += record["receipt"]
-            row["buyer_cis"] += record["receipt"]
-            row["commission"] += record["deduction"]
-            row["commission_cis"] += record["deduction"]
+            if self.calc_version == "legacy":
+                row["revenue"] += record["gross"]
+                row["revenue_cis"] += record["gross"]
+                row["buyer_revenue"] += record["receipt"]
+                row["buyer_cis"] += record["receipt"]
+                row["commission"] += record["deduction"]
+                row["commission_cis"] += record["deduction"]
+            else:
+                row["eaeu_net"] += record["receipt"]
+                row["revenue_cis"] += record["receipt"]
+                row["buyer_cis"] += record["receipt"]
             self.sale_days[sku][str(day)[:7]] += record["receipt"]
             self.cis_sale_days[sku][str(day)[:7]] += record["receipt"]
             self.buyout_receipts += record["receipt"]
             self.raw_total += record["receipt"]
+            self._log_op(
+                source="ozon_eaeu_buyout",
+                day=str(day)[:10],
+                operation_id=record["posting_number"],
+                operation_type=(
+                    "Возврат/корректировка ЕАЭС (нетто)"
+                    if record["receipt"] < ZERO
+                    else "Выкуп ЕАЭС (нетто)"
+                ),
+                sku=sku,
+                offer_id=record.get("offer_id") or "",
+                qty_contribution=int(record["quantity"]),
+                amount=record["receipt"],
+                bucket="E",
+            )
 
     def allocate(self) -> dict[str, Decimal]:
         original_pool = dict(self.pool)
         for key, amount in original_pool.items():
             if amount:
                 self.rows["unallocated"][key] += amount
+                if key == "marketing":
+                    self.rows["unallocated"]["ad_transferred"] -= amount
         self.pool.clear()
         if abs(self.net() - self.raw_total) > CENT:
             raise ValueError("Article attribution does not reconcile to the raw accruals")
         return original_pool
 
-    def bind_ad_costs(self, records: Iterable[Any]) -> tuple[Decimal, int]:
+    def bind_ad_costs(
+        self,
+        records: Iterable[Any],
+        *,
+        ad_mode: str = "strict",
+    ) -> tuple[Decimal, int]:
+        if ad_mode == "disabled":
+            self.ad_allocation_status = "disabled"
+            self.ad_allocated_to_skus = ZERO
+            self.ad_discrepancy = ZERO
+            return ZERO, 0
+
         linked = ZERO
         matched = set()
+        reported_total = ZERO
+        # Campaign-level cap + per-(day, campaign) tracking prevents pool over-allocation.
+        remaining_by_cid = {k: -v for k, v in self.campaign_charges_by_id.items() if v < ZERO}
+        remaining_by_key = {k: -v for k, v in self.campaign_charges.items() if v < ZERO}
+        refund_by_cid = {k: v for k, v in self.campaign_charges_by_id.items() if v > ZERO}
+
         for day, campaign, sku, cost in records:
-            key = (str(day), str(campaign))
-            if key not in self.campaign_charges:
-                continue
             amount = number(cost)
-            if amount:
-                self.rows[str(sku)]["marketing"] += amount
-                self.rows["unallocated"]["marketing"] -= amount
-                linked += amount
-                matched.add(key)
+            if amount == ZERO:
+                continue
+            reported_total += amount
+            cid = str(campaign)
+            key = (str(day), cid)
+            sku_str = str(sku)
+
+            if amount < ZERO:
+                # Ad spend refund/reversal: apply with opposite sign within pool or SKU spend.
+                refund_abs = abs(amount)
+                avail_refund = min(
+                    refund_abs,
+                    refund_by_cid.get(cid, ZERO) + self.rows[sku_str]["marketing"],
+                )
+                if avail_refund > ZERO:
+                    if cid in refund_by_cid and refund_by_cid[cid] > ZERO:
+                        refund_by_cid[cid] = max(ZERO, refund_by_cid[cid] - avail_refund)
+                    self.rows[sku_str]["marketing"] -= avail_refund
+                    self.rows[sku_str]["ad_transferred"] += avail_refund
+                    self.rows["unallocated"]["marketing"] += avail_refund
+                    self.rows["unallocated"]["ad_transferred"] -= avail_refund
+                    linked -= avail_refund
+                    matched.add(key)
+                    self._log_op(
+                        source="ozon_performance_api",
+                        day=str(day),
+                        operation_id=cid,
+                        operation_type="Возврат рекламы по SKU",
+                        sku=sku_str,
+                        offer_id="",
+                        qty_contribution=0,
+                        amount=avail_refund,
+                        bucket="A",
+                    )
+                continue
+
+            avail = ZERO
+            cid_cap = remaining_by_cid.get(cid, ZERO)
+            if cid_cap > ZERO:
+                if key in remaining_by_key and remaining_by_key[key] > ZERO:
+                    avail_day = min(amount, remaining_by_key[key], cid_cap)
+                    remaining_by_key[key] -= avail_day
+                    avail = avail_day
+                else:
+                    avail_day = ZERO
+                left_need = amount - avail_day
+                left_cap = cid_cap - avail_day
+                if left_need > ZERO and left_cap > ZERO:
+                    avail_lag = min(left_need, left_cap)
+                    to_drain = avail_lag
+                    for k_day, k_cid in list(remaining_by_key):
+                        if (
+                            k_cid == cid
+                            and remaining_by_key[(k_day, k_cid)] > ZERO
+                            and to_drain > ZERO
+                        ):
+                            take = min(to_drain, remaining_by_key[(k_day, k_cid)])
+                            remaining_by_key[(k_day, k_cid)] -= take
+                            to_drain -= take
+                    avail += avail_lag
+                if avail > ZERO:
+                    remaining_by_cid[cid] = cid_cap - avail
+                    matched.add(key)
+
+            if avail > ZERO:
+                self.rows[sku_str]["marketing"] += avail
+                self.rows[sku_str]["ad_transferred"] -= avail
+                self.rows["unallocated"]["marketing"] -= avail
+                self.rows["unallocated"]["ad_transferred"] += avail
+                linked += avail
+                self._log_op(
+                    source="ozon_performance_api",
+                    day=str(day),
+                    operation_id=cid,
+                    operation_type="Реклама по SKU (перенесено из общей строки)",
+                    sku=sku_str,
+                    offer_id="",
+                    qty_contribution=0,
+                    amount=-avail,
+                    bucket="A",
+                )
+
+        pool_abs = (
+            abs(self.ad_pool_original)
+            if self.ad_pool_original < ZERO
+            else self.rows.get("unallocated", {}).get("marketing", ZERO) + linked
+        )
+        self.ad_allocated_to_skus = -linked
+        self.ad_discrepancy = reported_total - linked
+        if linked == ZERO:
+            self.ad_allocation_status = "unallocated"
+        elif linked < pool_abs - CENT or abs(self.ad_discrepancy) > CENT:
+            self.ad_allocation_status = "partial"
+        else:
+            self.ad_allocation_status = "full"
+
         if abs(self.net() - self.raw_total) > CENT:
             raise ValueError("Performance binding changed the source finance total")
         return linked, len(matched)
 
-    def add_wb_realization_row(self, payload: dict[str, Any]) -> None:
+    def add_wb_realization_row(self, payload: dict[str, Any], *, default_day: str = "") -> None:
         """Process one line from raw_wb_sales_report (camelCase or snake_case) in O(1)."""
         self.operations += 1
+        collect = self.collect_operations
 
         def _pick(*keys: str, default: Any = 0) -> Any:
             for key in keys:
@@ -358,6 +1015,20 @@ class AccrualEconomics:
 
         nm_id = str(_pick("nm_id", "nmId", default="")).strip()
         sku = nm_id if (nm_id and nm_id != "0") else "unallocated"
+        offer_str = str(_pick("sa_name", "supplierArticle", "offer_id", default="")).strip()
+        if offer_str and sku != "unallocated":
+            self.offer_to_skus[offer_str].add(sku)
+        op_currency = str(_pick("currency_name", "currency", default="RUB") or "RUB").strip()
+        self.currencies.add(op_currency)
+        if op_currency != "RUB":
+            msg = f"Обнаружена нерублёвая валюта операции WB: {op_currency}"
+            if msg not in self.warnings:
+                self.warnings.append(msg)
+
+        op_day = str(_pick("rr_dt", "sale_dt", "order_dt", default=default_day) or default_day)[:10]
+        op_id = str(_pick("rrd_id", "srid", "gi_id", default="wb"))
+        srid = str(_pick("srid", "rrd_id", default=""))
+
         doc_type = (
             str(_pick("doc_type_name", "docTypeName", "doc_type", default="")).strip().lower()
         )
@@ -393,6 +1064,7 @@ class AccrualEconomics:
 
         is_return = "возврат" in doc_type or "возврат" in oper_name
         is_sale = ("продаж" in doc_type or "продаж" in oper_name) and not is_return
+        base_bucket = "unallocated" if sku == "unallocated" else "F"
 
         target = self.rows[sku]
         if is_sale:
@@ -405,6 +1077,34 @@ class AccrualEconomics:
             target["commission"] += comm
             target["commission_rf"] += comm
             self.raw_total += for_pay
+            if sku != "unallocated":
+                self.sale_events.append((op_day, srid, sku, qty))
+            if collect:
+                self._log_op(
+                    source="wb_sales_report",
+                    day=op_day,
+                    operation_id=op_id,
+                    operation_type="Продажа WB",
+                    sku=sku,
+                    offer_id=offer_str,
+                    qty_contribution=int(qty),
+                    amount=seller_amount,
+                    bucket=base_bucket,
+                    currency=op_currency,
+                )
+                if comm:
+                    self._log_op(
+                        source="wb_sales_report",
+                        day=op_day,
+                        operation_id=op_id,
+                        operation_type="Комиссия WB",
+                        sku=sku,
+                        offer_id=offer_str,
+                        qty_contribution=0,
+                        amount=-comm,
+                        bucket=base_bucket,
+                        currency=op_currency,
+                    )
         elif is_return:
             target["returns_qty"] -= abs(qty)
             target["revenue"] -= abs(seller_amount)
@@ -415,28 +1115,134 @@ class AccrualEconomics:
             target["commission"] -= comm
             target["commission_rf"] -= comm
             self.raw_total -= abs(for_pay)
+            if sku != "unallocated":
+                self.return_events.append((op_day, srid, sku, abs(qty)))
+            if collect:
+                self._log_op(
+                    source="wb_sales_report",
+                    day=op_day,
+                    operation_id=op_id,
+                    operation_type="Возврат WB",
+                    sku=sku,
+                    offer_id=offer_str,
+                    qty_contribution=-int(abs(qty)),
+                    amount=-abs(seller_amount),
+                    bucket=base_bucket,
+                    currency=op_currency,
+                )
+                if comm:
+                    self._log_op(
+                        source="wb_sales_report",
+                        day=op_day,
+                        operation_id=op_id,
+                        operation_type="Возврат комиссии WB",
+                        sku=sku,
+                        offer_id=offer_str,
+                        qty_contribution=0,
+                        amount=comm,
+                        bucket=base_bucket,
+                        currency=op_currency,
+                    )
 
         if acquiring:
             target["acquiring"] += acquiring
             self.raw_total -= acquiring
+            if collect:
+                self._log_op(
+                    source="wb_sales_report",
+                    day=op_day,
+                    operation_id=op_id,
+                    operation_type="Эквайринг WB",
+                    sku=sku,
+                    offer_id=offer_str,
+                    qty_contribution=0,
+                    amount=-acquiring,
+                    bucket=base_bucket,
+                    currency=op_currency,
+                )
         if delivery:
             if is_return or "возврат" in oper_name:
                 target["reverse_logistics"] += delivery
             else:
                 target["logistics"] += delivery
             self.raw_total -= delivery
+            if collect:
+                self._log_op(
+                    source="wb_sales_report",
+                    day=op_day,
+                    operation_id=op_id,
+                    operation_type="Логистика WB",
+                    sku=sku,
+                    offer_id=offer_str,
+                    qty_contribution=0,
+                    amount=-delivery,
+                    bucket=base_bucket,
+                    currency=op_currency,
+                )
         if storage:
             target["storage"] += storage
             self.raw_total -= storage
+            if collect:
+                self._log_op(
+                    source="wb_sales_report",
+                    day=op_day,
+                    operation_id=op_id,
+                    operation_type="Хранение WB",
+                    sku=sku,
+                    offer_id=offer_str,
+                    qty_contribution=0,
+                    amount=-storage,
+                    bucket=base_bucket,
+                    currency=op_currency,
+                )
         if acceptance:
             target["cross_docking"] += acceptance
             self.raw_total -= acceptance
+            if collect:
+                self._log_op(
+                    source="wb_sales_report",
+                    day=op_day,
+                    operation_id=op_id,
+                    operation_type="Платная приёмка WB",
+                    sku=sku,
+                    offer_id=offer_str,
+                    qty_contribution=0,
+                    amount=-acceptance,
+                    bucket=base_bucket,
+                    currency=op_currency,
+                )
         if penalty or deduction:
             target["other_services"] += penalty + deduction
             self.raw_total -= penalty + deduction
+            if collect:
+                self._log_op(
+                    source="wb_sales_report",
+                    day=op_day,
+                    operation_id=op_id,
+                    operation_type="Штрафы и удержания WB",
+                    sku=sku,
+                    offer_id=offer_str,
+                    qty_contribution=0,
+                    amount=-(penalty + deduction),
+                    bucket=base_bucket,
+                    currency=op_currency,
+                )
         if additional:
             target["other_services"] -= additional
             self.raw_total += additional
+            if collect:
+                self._log_op(
+                    source="wb_sales_report",
+                    day=op_day,
+                    operation_id=op_id,
+                    operation_type="Доплата WB",
+                    sku=sku,
+                    offer_id=offer_str,
+                    qty_contribution=0,
+                    amount=additional,
+                    bucket=base_bucket,
+                    currency=op_currency,
+                )
 
     def add_standardized_sale(
         self,
@@ -448,15 +1254,31 @@ class AccrualEconomics:
         commission: Decimal,
         acquiring: Decimal,
         logistics: Decimal,
+        day: str = "",
+        order_id: str = "",
+        offer_id: str = "",
+        source: str = "standardized_sale",
+        currency: str = "RUB",
     ) -> None:
         """Process a normalized sale/return row in O(1) (used for YM and WB fallback)."""
         self.operations += 1
         sku_key = sku or "unallocated"
+        if offer_id and sku_key != "unallocated":
+            self.offer_to_skus[offer_id].add(sku_key)
+        self.currencies.add(currency)
+        if currency != "RUB":
+            msg = f"Обнаружена нерублёвая валюта операции: {currency}"
+            if msg not in self.warnings:
+                self.warnings.append(msg)
         target = self.rows[sku_key]
         if qty >= ZERO:
             target["sales_qty"] += qty
+            if sku_key != "unallocated" and qty > ZERO:
+                self.sale_events.append((day[:10], order_id, sku_key, qty))
         else:
             target["returns_qty"] += qty
+            if sku_key != "unallocated":
+                self.return_events.append((day[:10], order_id, sku_key, abs(qty)))
         target["revenue"] += revenue
         target["revenue_rf"] += revenue
         if buyer_revenue is None:
@@ -468,7 +1290,22 @@ class AccrualEconomics:
         target["commission_rf"] += commission
         target["acquiring"] += acquiring
         target["logistics"] += logistics
-        self.raw_total += revenue - commission - acquiring - logistics
+        net_val = revenue - commission - acquiring - logistics
+        self.raw_total += net_val
+        if self.collect_operations:
+            bucket = "unallocated" if sku_key == "unallocated" else "F"
+            self._log_op(
+                source=source,
+                day=day[:10],
+                operation_id=order_id or f"{source}:{sku_key}",
+                operation_type="Возврат" if qty < ZERO else "Продажа",
+                sku=sku_key,
+                offer_id=offer_id,
+                qty_contribution=int(qty),
+                amount=net_val,
+                bucket=bucket,
+                currency=currency,
+            )
 
 
 # (account_id, sku_or_product_id)
