@@ -349,14 +349,35 @@ class PricingService:
             for r in rows
         ]
 
-    def set_costs(self, costs: dict[str, float]) -> int:
+    def set_costs(
+        self,
+        costs: dict[str, float],
+        *,
+        confirmed_zero_offers: set[str] | None = None,
+    ) -> int:
         if not costs:
             return 0
         now = utc_now()
+        zero_set = confirmed_zero_offers or set()
         self._ch.insert(
             "dim_offer_cost",
-            [[self._org, offer, float(cost), now] for offer, cost in costs.items()],
-            column_names=["organization_id", "offer_id", "cost_price_rub", "updated_at"],
+            [
+                [
+                    self._org,
+                    offer,
+                    float(cost),
+                    1 if (float(cost) == 0.0 and offer in zero_set) else 0,
+                    now,
+                ]
+                for offer, cost in costs.items()
+            ],
+            column_names=[
+                "organization_id",
+                "offer_id",
+                "cost_price_rub",
+                "is_confirmed_zero",
+                "updated_at",
+            ],
         )
         return len(costs)
 

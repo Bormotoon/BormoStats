@@ -122,7 +122,8 @@ def set_cost(
     auth: AdminAuth,
     offer_id: str = OfferPath,
 ) -> dict[str, object]:
-    _svc(ch, auth).set_costs({offer_id: body.cost_price_rub})
+    zero_set = {offer_id} if (body.is_confirmed_zero and body.cost_price_rub == 0) else set()
+    _svc(ch, auth).set_costs({offer_id: body.cost_price_rub}, confirmed_zero_offers=zero_set)
     return {"offer_id": offer_id, "cost_price_rub": body.cost_price_rub}
 
 

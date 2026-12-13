@@ -93,27 +93,54 @@ def cis_adjustments(ch: Any, account_id: str, start: date, stop: date) -> dict[s
         except Exception:
             pass
 
-    # 2. Fetch product costs for SKU
+    # 2. Fetch product costs + confirmed zero flags for SKU
     costs: dict[str, Decimal] = {}
+    confirmed_zero_skus: set[str] = set()
     try:
-        cost_sql = (
-            "SELECT p.product_id AS product_id,"
-            " if(ifNull(oc.cost_price_rub,0)>0,oc.cost_price_rub,"
-            "ifNull(c.cost_price_rub,0)) AS cost"
-            " FROM dim_product AS p FINAL"
-            " LEFT JOIN v_offer_cost AS oc"
-            " ON p.marketplace=oc.marketplace AND p.account_id=oc.account_id"
-            " AND p.product_id=oc.product_id"
-            " LEFT JOIN dim_product_cost AS c FINAL"
-            " ON p.marketplace=c.marketplace AND p.product_id=toString(c.product_id)"
-            " WHERE p.marketplace='ozon' AND p.account_id={aid:String}"
-        )
-        cost_rows = ch.query(cost_sql, parameters={"aid": account_id}).named_results()
-        costs = {str(r["product_id"]): number(r["cost"]) for r in cost_rows}
+        try:
+            cost_sql = (
+                "SELECT p.product_id AS product_id,"
+                " if(ifNull(oc.cost_price_rub,0)>0,oc.cost_price_rub,"
+                "ifNull(c.cost_price_rub,0)) AS cost,"
+                " ifNull(doc.is_confirmed_zero, 0) AS is_confirmed_zero"
+                " FROM dim_product AS p FINAL"
+                " LEFT JOIN dim_account AS da FINAL"
+                " ON da.marketplace=p.marketplace AND da.account_id=p.account_id"
+                " LEFT JOIN v_offer_cost AS oc"
+                " ON p.marketplace=oc.marketplace AND p.account_id=oc.account_id"
+                " AND p.product_id=oc.product_id"
+                " LEFT JOIN dim_offer_cost AS doc FINAL"
+                " ON doc.organization_id = da.organization_id AND doc.offer_id = p.offer_id"
+                " LEFT JOIN dim_product_cost AS c FINAL"
+                " ON p.marketplace=c.marketplace AND p.product_id=toString(c.product_id)"
+                " WHERE p.marketplace='ozon' AND p.account_id={aid:String}"
+            )
+            cost_rows = ch.query(cost_sql, parameters={"aid": account_id}).named_results()
+        except Exception:
+            fallback_sql = (
+                "SELECT p.product_id AS product_id,"
+                " if(ifNull(oc.cost_price_rub,0)>0,oc.cost_price_rub,"
+                "ifNull(c.cost_price_rub,0)) AS cost,"
+                " 0 AS is_confirmed_zero"
+                " FROM dim_product AS p FINAL"
+                " LEFT JOIN v_offer_cost AS oc"
+                " ON p.marketplace=oc.marketplace AND p.account_id=oc.account_id"
+                " AND p.product_id=oc.product_id"
+                " LEFT JOIN dim_product_cost AS c FINAL"
+                " ON p.marketplace=c.marketplace AND p.product_id=toString(c.product_id)"
+                " WHERE p.marketplace='ozon' AND p.account_id={aid:String}"
+            )
+            cost_rows = ch.query(fallback_sql, parameters={"aid": account_id}).named_results()
+        for r in cost_rows:
+            pid_s = str(r["product_id"])
+            costs[pid_s] = number(r["cost"])
+            if int(r.get("is_confirmed_zero") or 0) == 1:
+                confirmed_zero_skus.add(pid_s)
     except Exception:
         pass
 
-    # 3. Aggregate adjustments by day
+    # 3. Aggregate adjustments by day (deduped by posting_number + sku)
+    seen_cis: set[tuple[str, str]] = set()
     result: dict[str, dict[str, Any]] = defaultdict(
         lambda: {
             "receipts": Decimal(0),
@@ -128,8 +155,10 @@ def cis_adjustments(ch: Any, account_id: str, start: date, stop: date) -> dict[s
 
     for r in cis_rows:
         posting = str(r["posting_number"])
-        if posting in already_accrued_postings:
+        sku_str = str(r["sku"])
+        if posting in already_accrued_postings or (posting, sku_str) in seen_cis:
             continue
+        seen_cis.add((posting, sku_str))
 
         day_key = r["day"].isoformat() if isinstance(r["day"], date) else str(r["day"])
         target = result[day_key]
@@ -144,9 +173,8 @@ def cis_adjustments(ch: Any, account_id: str, start: date, stop: date) -> dict[s
         target["receipts"] += receipt
         target["commission"] += deduction
 
-        sku_str = str(r["sku"])
         unit_cost = costs.get(sku_str, Decimal(0))
-        if unit_cost <= 0:
+        if unit_cost <= 0 and sku_str not in confirmed_zero_skus:
             target["missing_costs"] += 1
             target["missing_cost_offers"].add(r.get("offer_id") or sku_str)
         else:

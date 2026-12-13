@@ -21,11 +21,59 @@ def economics(
     date_to: date | None = None,
     marketplace: Literal["ozon", "wb", "ym"] | None = Query(default=None),
     account_id: str | None = Query(default=None, max_length=64),
+    calc_version: Literal["v2", "legacy"] = Query(default="v2"),
+    eaeu_mode: Literal["exclude", "confirmed", "preliminary"] = Query(default="confirmed"),
+    ad_mode: Literal["strict", "disabled"] = Query(default="strict"),
 ) -> dict[str, Any]:
     stop = date_to or datetime.now(ZoneInfo("Europe/Moscow")).date()
     start = date_from or stop - timedelta(days=29)
     if start > stop or (stop - start).days > 730:
         raise HTTPException(status_code=422, detail="Выберите корректный период не более 730 дней")
     return ArticleEconomicsService(ch, auth.organization_id).build(
-        start, stop, account_id=account_id, marketplace=marketplace
+        start,
+        stop,
+        account_id=account_id,
+        marketplace=marketplace,
+        calc_version=calc_version,
+        eaeu_mode=eaeu_mode,
+        ad_mode=ad_mode,
+    )
+
+
+@router.get("/operations")
+def economics_operations(
+    ch: ChClientDependency,
+    auth: ManagerAuth,
+    date_from: date | None = None,
+    date_to: date | None = None,
+    marketplace: Literal["ozon", "wb", "ym"] | None = Query(default=None),
+    account_id: str | None = Query(default=None, max_length=64),
+    sku: str | None = Query(default=None, max_length=128),
+    bucket: Literal[
+        "all",
+        "F",
+        "recalculation",
+        "E",
+        "A",
+        "C",
+        "tax",
+        "external",
+        "unallocated",
+    ] = Query(default="all"),
+    eaeu_mode: Literal["exclude", "confirmed", "preliminary"] = Query(default="confirmed"),
+    ad_mode: Literal["strict", "disabled"] = Query(default="strict"),
+) -> dict[str, Any]:
+    stop = date_to or datetime.now(ZoneInfo("Europe/Moscow")).date()
+    start = date_from or stop - timedelta(days=29)
+    if start > stop or (stop - start).days > 730:
+        raise HTTPException(status_code=422, detail="Выберите корректный период не более 730 дней")
+    return ArticleEconomicsService(ch, auth.organization_id).operations(
+        start,
+        stop,
+        account_id=account_id,
+        marketplace=marketplace,
+        sku=sku,
+        bucket=bucket,
+        eaeu_mode=eaeu_mode,
+        ad_mode=ad_mode,
     )

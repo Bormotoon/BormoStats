@@ -105,7 +105,8 @@ class OfferCost(BaseModel):
 
 
 class OfferCostSet(BaseModel):
-    cost_price_rub: float = Field(gt=0, le=10_000_000)
+    cost_price_rub: float = Field(ge=0, le=10_000_000)
+    is_confirmed_zero: bool = False
 
 
 class OfferCostImport(BaseModel):
