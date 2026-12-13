@@ -206,7 +206,7 @@ export default function Economics() {
           {filtersOpen&&<tr>{visibleCols.map(c=><th key={c.key} className="bg-slate-50 border-b px-1 py-1" style={sticky(c)}>{c.type!=='image'&&<input aria-label={`Фильтр ${c.groupLabel} ${c.label}`} value={filters[c.key]||''} onChange={e=>setFilters({...filters,[c.key]:e.target.value})} className="border rounded w-full min-w-0 px-1 py-1" placeholder="Фильтр"/>}</th>)}</tr>}
         </thead>
         <tbody>
-          {[...(data.total?[data.total]:[]),...filtered].map((row,i)=><tr key={row.sku} className={i===0?'font-semibold':'hover:bg-slate-50'}>
+          {[...(data.total?[data.total]:[]),...filtered].map((row,i)=><tr key={row.sku==='total'?'total':`${row.marketplace||''}:${row.account_id||''}:${row.sku}`} className={i===0?'font-semibold':'hover:bg-slate-50'}>
             {visibleCols.map(c=><td key={c.key} title={c.key==='offer_id'?`${row.title||''} · SKU ${row.sku}${row.data_status_reason?` · ${row.data_status_reason}`:''}`:missingCellTitle(row,c.key)}
               className={`border-b border-r border-slate-200 px-2 py-2 tabular-nums whitespace-nowrap ${i===0?'bg-[#eaf1f7]':row.sku==='unallocated'?'bg-amber-50':c.key==='image_url'||c.key==='offer_id'?'bg-white':''} ${c.type==='text'?'text-left':'text-right'} ${typeof row[c.key]==='number'&&row[c.key]<0?'text-red-700':''}`}
               style={sticky(c)}>{cell(row,c)}</td>)}

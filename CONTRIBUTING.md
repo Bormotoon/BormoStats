@@ -42,6 +42,7 @@ docker compose --env-file .env -f infra/docker/docker-compose.yml config -q
 
 ## Pull Request Expectations
 
+- **Full 3-marketplace parity (WB, Ozon, Yandex Market):** every change (features, bug fixes, economics, P&L, collectors, marts, data quality, API contracts, UI, and tests) MUST maintain full parity across `wb`, `ozon`, and `ym`, even if the issue or customer data only mentions one marketplace.
 - Describe the user-visible or operator-visible change.
 - Explain risks, migrations, and rollback considerations when relevant.
 - Update docs together with code.

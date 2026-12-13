@@ -582,6 +582,8 @@ class ArticleEconomicsService:
 
         # WB branch
         wb_accounts = [aid for mp, aid in accounts if mp == "wb"]
+        wb_sku_estimated: dict[tuple[str, str], bool] = defaultdict(bool)
+        wb_sku_status_reason: dict[tuple[str, str], str] = {}
         if wb_accounts:
             wb_params = {**params, "wb_accounts": wb_accounts}
             wb_report_days: dict[str, set[date]] = defaultdict(set)
@@ -717,9 +719,10 @@ class ArticleEconomicsService:
                             buyer_returns_rev = None
                         eng_wb = engines[("wb", aid_val)]
                         raw_before = eng_wb.raw_total
+                        wb_sku_key = str(r["product_id"])
                         if sales_q > ZERO or sales_rev != ZERO:
                             eng_wb.add_standardized_sale(
-                                sku=str(r["product_id"]),
+                                sku=wb_sku_key,
                                 qty=sales_q,
                                 revenue=sales_rev,
                                 buyer_revenue=buyer_sales_rev,
@@ -727,9 +730,13 @@ class ArticleEconomicsService:
                                 acquiring=acq_unit * sales_q,
                                 logistics=log_unit * sales_q,
                             )
+                            wb_sku_estimated[(aid_val, wb_sku_key)] = True
+                            wb_sku_status_reason.setdefault(
+                                (aid_val, wb_sku_key), "Оценка по продажам и тарифам WB"
+                            )
                         if returns_q > ZERO or returns_rev != ZERO:
                             eng_wb.add_standardized_sale(
-                                sku=str(r["product_id"]),
+                                sku=wb_sku_key,
                                 qty=-returns_q,
                                 revenue=-returns_rev,
                                 buyer_revenue=-buyer_returns_rev
@@ -738,6 +745,10 @@ class ArticleEconomicsService:
                                 commission=-(returns_rev * comm_p / Decimal(100)),
                                 acquiring=ZERO,
                                 logistics=ZERO,
+                            )
+                            wb_sku_estimated[(aid_val, wb_sku_key)] = True
+                            wb_sku_status_reason.setdefault(
+                                (aid_val, wb_sku_key), "Оценка по продажам и тарифам WB"
                             )
                         wb_fallback_net_by_acc[aid_val] += eng_wb.raw_total - raw_before
                 except Exception:
@@ -1891,26 +1902,17 @@ class ArticleEconomicsService:
                 errors.append(msg)
 
             # Inspect latest ym_finance task run status for rate-limit diagnostics
-            try:
-                run_rows = self.ch.query(
-                    "SELECT status, finished_at, meta_json, message FROM sys_task_runs"
-                    " WHERE startsWith(task_name, 'tasks.ym_collect.ym_finance')"
-                    " ORDER BY finished_at DESC LIMIT 1"
-                ).result_rows
-                if run_rows:
-                    r_status, _r_finished, _r_meta, r_msg = run_rows[0]
-                    if str(r_status) in {"rate_limited", "partial"}:
-                        ym_finance_status = str(r_status)
-                        ym_finance_error_msg = (
-                            "Финансовый отчёт Яндекс Маркета (united-netting) ожидает лимита API "
-                            "(HTTP 420); данные за период неполные."
-                        )
-                    elif str(r_status) == "failed":
-                        ym_finance_error_msg = str(
-                            r_msg or "Ошибка загрузки финансового отчёта ЯМ."
-                        )
-            except Exception:
-                pass
+            ym_rl_status, ym_rl_msg = _inspect_task_rate_limit(
+                "tasks.ym_collect.ym_finance",
+                "Финансовый отчёт Яндекс Маркета (united-netting) ожидает лимита API "
+                "(HTTP 420); данные за период неполные.",
+                "Ошибка загрузки финансового отчёта ЯМ.",
+            )
+            if ym_rl_status:
+                ym_finance_status = ym_rl_status
+                ym_finance_error_msg = ym_rl_msg
+            elif ym_rl_msg:
+                ym_finance_error_msg = ym_rl_msg
 
             total_req_days = max(1, (date_to - date_from).days + 1)
             for aid_val in ym_accounts:
@@ -2135,6 +2137,7 @@ class ArticleEconomicsService:
         # 8. Assemble result rows
         items: list[dict[str, Any]] = []
         missing: list[str] = []
+        missing_by_mp: dict[str, list[str]] = defaultdict(list)
         period = (
             date_from.strftime("%d.%m")
             if date_from == date_to
@@ -2196,6 +2199,7 @@ class ArticleEconomicsService:
                 r["cogs"] = cost * units if cost is not None else (ZERO if not units else None)
                 if r["cogs"] is None:
                     missing.append(offer)
+                    missing_by_mp[mp].append(offer)
 
                 if sku in mp_engine.missing_buyer_skus and sku != "unallocated":
                     r["buyer_revenue"] = None
@@ -2241,7 +2245,8 @@ class ArticleEconomicsService:
                 row_is_est = (
                     (
                         unconfirmed_netting
-                        or ym_sku_estimated.get((aid, sku), False)
+                        or (mp == "ym" and ym_sku_estimated.get((aid, sku), False))
+                        or (mp == "wb" and wb_sku_estimated.get((aid, sku), False))
                         or mp_finance_status.get(mp) != "complete"
                     )
                     if sku != "unallocated"
@@ -2252,14 +2257,33 @@ class ArticleEconomicsService:
                     if unconfirmed_netting
                     else ym_sku_status_reason.get((aid, sku))
                     if mp == "ym" and sku != "unallocated"
+                    else wb_sku_status_reason.get((aid, sku))
+                    if mp == "wb" and sku != "unallocated"
                     else None
                 )
                 if not row_reason and row_is_est:
-                    row_reason = (
-                        "Отчёт united-netting не загружен"
-                        if mp == "ym" and mp_finance_status.get("ym") == "missing"
-                        else mp_finance_error_msg.get(mp) or "Оценка по тарифам / stats/orders"
-                    )
+                    if mp == "ym":
+                        row_reason = (
+                            "Отчёт united-netting не загружен"
+                            if mp_finance_status.get("ym") == "missing"
+                            else mp_finance_error_msg.get("ym")
+                            or "Оценка по тарифам / stats/orders"
+                        )
+                    elif mp == "wb":
+                        row_reason = (
+                            "Отчёт реализации WB не загружен"
+                            if mp_finance_status.get("wb") == "missing"
+                            else mp_finance_error_msg.get("wb") or "Оценка по продажам и тарифам WB"
+                        )
+                    elif mp == "ozon":
+                        row_reason = (
+                            "Финансовые операции Ozon не загружены"
+                            if mp_finance_status.get("ozon") == "missing"
+                            else mp_finance_error_msg.get("ozon")
+                            or "Неполные финансовые начисления Ozon"
+                        )
+                    else:
+                        row_reason = mp_finance_error_msg.get(mp) or "Расчётная оценка"
                 r.update(
                     sku=sku,
                     offer_id=offer,
@@ -2411,9 +2435,11 @@ class ArticleEconomicsService:
             for k, v in alloc.items():
                 combined_unattributed[k] = combined_unattributed.get(k, 0.0) + float(v)
 
-        costs_status = "complete" if not missing else "partial"
         for mp_key in source_coverage:
-            source_coverage[mp_key]["costs"] = costs_status
+            source_coverage[mp_key]["costs"] = (
+                "complete" if not missing_by_mp[mp_key] else "partial"
+            )
+        ym_costs_status = "complete" if not missing_by_mp["ym"] else "partial"
 
         status_priority = {"rate_limited": 0, "missing": 1, "partial": 2, "complete": 3}
         active_statuses = [mp_finance_status[m] for m in marketplaces if m in mp_finance_status]
@@ -2470,7 +2496,7 @@ class ArticleEconomicsService:
                     "orders": "loaded" if ym_orders_loaded else "missing",
                     "finance": ym_finance_status,
                     "ads": "loaded" if ym_ads_loaded else "missing",
-                    "costs": costs_status,
+                    "costs": ym_costs_status,
                 }
                 if ym_accounts
                 else None
@@ -2482,6 +2508,11 @@ class ArticleEconomicsService:
             "tax_rate_pct": float(rate),
             "tax_enabled": any_tax_enabled,
             "tax_estimate": any_tax_enabled and tax_estimate,
+            "tax_status": (
+                "disabled"
+                if not any_tax_enabled
+                else ("estimated" if tax_estimate else "confirmed")
+            ),
             "missing_costs": missing,
             "operations": total_operations,
             "source_net_accrued": float(total_raw_net),

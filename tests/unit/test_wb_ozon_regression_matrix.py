@@ -512,3 +512,132 @@ def test_7_sync_service_supports_wb_ozon_and_all(monkeypatch: pytest.MonkeyPatch
     )
     assert inserted_settings and inserted_settings[0]["mp"] == "wb"
     assert any(item["dataset"] == "finance" and item["overlap_days"] == 7 for item in updated)
+
+
+def test_8_three_marketplace_tz13_parity_contracts() -> None:
+    """Verify WB & Ozon parity with YM TZ 1.3 contracts: status reasons, tax_status,
+    per-marketplace costs coverage, total nullification on missing COGS, and schema checks."""
+    from app.utils.data_quality import EXPECTED_SCHEMA
+
+    # 1. Schema-drift coverage for all three marketplaces' finance tables
+    for tbl in (
+        "raw_wb_sales_report",
+        "raw_ozon_finance_ops",
+        "raw_ozon_finance_balance",
+        "raw_ozon_cis_buyouts",
+        "raw_ozon_sku_ad_reports",
+        "raw_ym_finance",
+        "raw_ym_netting_bonuses",
+        "raw_ym_marketplace_services",
+    ):
+        assert tbl in EXPECTED_SCHEMA, f"{tbl} missing from data_quality.EXPECTED_SCHEMA"
+
+    # 2. Mixed WB + Ozon view: WB fallback (missing COGS), Ozon confirmed (with COGS)
+    d_day = date(2026, 11, 10)
+    ozon_op = {
+        "date": "2026-11-10",
+        "total_amount": 850.0,
+        "posting": {
+            "products": [
+                {
+                    "sku": "OZ100",
+                    "quantity": 1,
+                    "commission": {
+                        "sale_amount": 1000.0,
+                        "sale_price": 950.0,
+                        "commission": -150.0,
+                    },
+                    "delivery": {"total_accrued": 0.0, "services": []},
+                }
+            ]
+        },
+    }
+
+    class MixedParityCH:
+        def query_row_block_stream(self, sql: str, **_: Any) -> _StreamResult:
+            return _StreamResult([("oz1", json.dumps(ozon_op))])
+
+        def query(self, sql: str, parameters: dict[str, Any] | None = None) -> _Result:
+            if "FROM dim_account" in sql:
+                return _Result(rows=[("ozon", "oz1"), ("wb", "wb1")])
+            if "FROM dim_product" in sql:
+                return _Result(
+                    named=[
+                        {
+                            "marketplace": "ozon",
+                            "account_id": "oz1",
+                            "product_id": "OZ100",
+                            "offer_id": "OFF-OZ",
+                            "title": "Ozon Item",
+                            "image_url": None,
+                        },
+                        {
+                            "marketplace": "wb",
+                            "account_id": "wb1",
+                            "product_id": "WB200",
+                            "offer_id": "OFF-WB",
+                            "title": "WB Item",
+                            "image_url": None,
+                        },
+                    ]
+                )
+            if "FROM v_offer_cost" in sql:
+                # Only Ozon SKU has COGS; WB SKU is intentionally missing COGS
+                return _Result(rows=[("ozon", "oz1", "OZ100", 400.0)])
+            if "FROM stg_sales AS s" in sql:
+                return _Result(
+                    named=[
+                        {
+                            "day": d_day,
+                            "account_id": "wb1",
+                            "product_id": "WB200",
+                            "sales_qty": 2,
+                            "sales_rub": 4000,
+                            "buyer_sales_rub": 3600,
+                            "missing_buyer_sales": 0,
+                            "returns_qty": 0,
+                            "returns_rub": 0,
+                            "buyer_returns_rub": 0,
+                            "missing_buyer_returns": 0,
+                            "commission_pct": 15,
+                            "acquiring_rub": 20,
+                            "logistics_rub": 100,
+                        }
+                    ]
+                )
+            if "FROM mrt_finance_daily" in sql and "marketplace = 'ozon'" in sql:
+                return _Result(
+                    named=[
+                        {
+                            "account_id": "oz1",
+                            "total_net_accrued": 850.0,
+                            "fin_days": 1,
+                            "last_day": "2026-11-10",
+                        }
+                    ]
+                )
+            return _Result()
+
+    res = ArticleEconomicsService(MixedParityCH(), "default").build(  # type: ignore[arg-type]
+        d_day, d_day
+    )
+    assert res["tax_status"] == "disabled"
+    assert res["source_coverage"]["ozon"]["costs"] == "complete"
+    assert res["source_coverage"]["wb"]["costs"] == "partial"
+
+    wb_row = next(r for r in res["items"] if r["marketplace"] == "wb")
+    oz_row = next(r for r in res["items"] if r["marketplace"] == "ozon")
+    assert wb_row["is_estimated"] is True
+    assert wb_row["data_status_reason"] == "Оценка по продажам и тарифам WB"
+    assert "stats/orders" not in (wb_row["data_status_reason"] or "")
+    assert wb_row["profit"] is None
+    assert wb_row["abc_profit"] is None
+
+    assert oz_row["is_estimated"] is False
+    assert oz_row["data_status_reason"] is None
+    assert oz_row["profit"] is not None
+
+    # Total profit/operating/roi must be None when any SKU lacks profit
+    assert res["total"]["profit"] is None
+    assert res["total"]["operating"] is None
+    assert res["total"]["roi"] is None

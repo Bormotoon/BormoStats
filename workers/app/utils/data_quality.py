@@ -394,6 +394,81 @@ EXPECTED_SCHEMA: dict[str, frozenset[str]] = {
             "cost_before_netting",
         }
     ),
+    "raw_wb_sales_report": frozenset(
+        {
+            "account_id",
+            "rrd_id",
+            "day",
+            "nm_id",
+            "doc_type",
+            "oper_name",
+            "quantity",
+            "sales",
+            "returns",
+            "commission",
+            "acquiring",
+            "logistics",
+            "reverse_logistics",
+            "storage",
+            "acceptance",
+            "penalties",
+            "other",
+            "net_accrued",
+            "payload",
+        }
+    ),
+    "raw_ozon_finance_ops": frozenset(
+        {
+            "account_id",
+            "operation_id",
+            "operation_ts",
+            "type",
+            "amount",
+            "source",
+            "payload",
+        }
+    ),
+    "raw_ozon_finance_balance": frozenset(
+        {
+            "account_id",
+            "day",
+            "sales",
+            "returns",
+            "commission",
+            "acquiring",
+            "logistics",
+            "reverse_logistics",
+            "storage",
+            "acceptance",
+            "penalties",
+            "other",
+            "net_accrued",
+            "payouts",
+        }
+    ),
+    "raw_ozon_cis_buyouts": frozenset(
+        {
+            "account_id",
+            "day",
+            "posting_number",
+            "sku",
+            "offer_id",
+            "quantity",
+            "seller_price",
+            "amount",
+            "payout",
+            "payload",
+        }
+    ),
+    "raw_ozon_sku_ad_reports": frozenset(
+        {
+            "account_id",
+            "day",
+            "campaign_id",
+            "sku",
+            "cost",
+        }
+    ),
     "dim_review_settings": frozenset(
         {
             "organization_id",
