@@ -24,6 +24,20 @@ export const ECONOMICS_GROUPS = [
   {id:'profit',label:'Чистая Прибыль',columns:[c('profit_unit','На единицу'),c('profit','Сумма'),c('profit_pct','Маржинальность (прибыль / выручка), %','percent')]},
   {id:'roi',label:'',columns:[c('roi','ROI на себестоимость (прибыль / себестоимость), %','percent')]},
   {id:'abc',label:'ABC',columns:[c('abc','ABC','text')]},
+  {id:'v2_breakdown',label:'Расшифровка и статус',columns:[
+    c('direct_accruals_f','F (начисления МП)'),
+    c('recalculation_in_f','В т.ч. пересчёт'),
+    c('eaeu_net','E (ЕАЭС нетто)'),
+    c('ad_transferred','A (перенесённая реклама)'),
+    c('preliminary_profit','Предварительная прибыль'),
+    c('divisor_q','Делитель Q','number'),
+    c('completeness_status','Статус полноты','text'),
+    c('completeness_reasons_text','Причина неполноты','text'),
+    c('eaeu_mode_label','Режим ЕАЭС','text'),
+    c('ad_mode_label','Режим рекламы','text'),
+    c('tax_mode_label','Налоговый режим','text'),
+    c('updated_at_label','Дата обновления','text'),
+  ]},
 ];
 export const ALL_ECONOMICS_COLUMNS = ECONOMICS_GROUPS.flatMap(g=>g.columns.map(col=>({...col,group:g.id,groupLabel:g.label})));
 export const COMPACT_ECONOMICS_KEYS = ECONOMICS_GROUPS.flatMap(g=>

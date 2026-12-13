@@ -1,3 +1,14 @@
+export function roundHalfAwayFromZero(value, digits = 2) {
+  if (value === null || value === undefined || value === "") return null;
+  const num = Number(value);
+  if (!Number.isFinite(num)) return null;
+  const factor = 10 ** digits;
+  const sign = num < 0 ? -1 : 1;
+  // Add tiny epsilon to counteract binary float representation (e.g. 797.585 * 100 = 79758.49999999999)
+  const scaled = Math.abs(num) * factor + 1e-9;
+  return (sign * Math.floor(scaled + 0.5)) / factor;
+}
+
 export function numberFmt(value, digits = 0) {
   const num = Number(value || 0);
   return num.toLocaleString("ru-RU", {
