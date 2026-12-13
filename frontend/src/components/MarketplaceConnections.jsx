@@ -14,7 +14,7 @@ const MARKETS = {
     fields: ["OZON_CLIENT_ID", "OZON_API_KEY", "OZON_PERF_CLIENT_ID", "OZON_PERF_CLIENT_SECRET"],
   },
   ym: {
-    name: "Яндекс Маркет",
+    nameKey: "marketplace.ym",
     fields: ["YM_API_KEY", "YM_BUSINESS_ID", "YM_CAMPAIGN_ID", "YM_API_KEY_PRICING", "YM_API_KEY_REVIEWS"],
   },
 };
@@ -62,7 +62,7 @@ function ConnectionForm({ connection, onSaved }) {
   return (
     <details className="rounded-lg border border-[var(--color-outline-variant)]">
       <summary className="cursor-pointer px-3 py-2 text-sm font-medium">
-        {market.name} — {t(connection.manageable ? hasSecret ? "marketplaceConnections.configured" : "marketplaceConnections.notConfigured" : "marketplaceConnections.unavailable")}
+        {market.nameKey ? t(market.nameKey) : market.name} — {t(connection.manageable ? hasSecret ? "marketplaceConnections.configured" : "marketplaceConnections.notConfigured" : "marketplaceConnections.unavailable")}
       </summary>
       {!connection.manageable ? (
         <p className="px-3 pb-3 text-xs text-[var(--color-on-surface-variant)]">{t("marketplaceConnections.notOwned")}</p>

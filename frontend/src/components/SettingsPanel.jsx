@@ -76,9 +76,11 @@ export default function SettingsPanel({ onRestoreHelp }) {
     ...(hasConnectionsSection ? [{ id: "connections", label: t("settingsPage.tabs.connections") }] : []),
   ];
 
-  const showAccount = category === "all" || category === "account";
-  const showShop = (category === "all" || category === "shop") && hasShopSection;
-  const showConnections = (category === "all" || category === "connections") && hasConnectionsSection;
+  const activeCategory = categories.some((item) => item.id === category) ? category : "all";
+  const showAccount = activeCategory === "all" || activeCategory === "account";
+  const showShop = (activeCategory === "all" || activeCategory === "shop") && hasShopSection;
+  const showConnections = (activeCategory === "all" || activeCategory === "connections") && hasConnectionsSection;
+  const showTopGrid = showAccount || showShop;
 
   return (
     <div className="max-w-5xl mx-auto space-y-5">
@@ -88,10 +90,10 @@ export default function SettingsPanel({ onRestoreHelp }) {
             key={item.id}
             type="button"
             role="tab"
-            aria-selected={category === item.id}
+            aria-selected={activeCategory === item.id}
             onClick={() => setCategory(item.id)}
             className={`px-3.5 py-1.5 rounded-full text-sm font-medium transition-colors ${
-              category === item.id
+              activeCategory === item.id
                 ? "bg-[var(--color-primary)] text-white"
                 : "text-[var(--color-on-surface-variant)] hover:bg-[var(--color-surface-container)]"
             }`}
@@ -101,7 +103,11 @@ export default function SettingsPanel({ onRestoreHelp }) {
         ))}
       </div>
 
-      <div className="grid grid-cols-1 xl:grid-cols-2 gap-5 items-start">
+      <div
+        hidden={!showTopGrid}
+        aria-hidden={!showTopGrid}
+        className={showTopGrid ? `grid grid-cols-1 ${showAccount && showShop ? "xl:grid-cols-2" : ""} gap-5 items-start` : "hidden"}
+      >
         <section
           hidden={!showAccount}
           aria-hidden={!showAccount}
@@ -328,15 +334,22 @@ function LlamaCppReviewSettings() {
 function ShopName({ initial }) {
   const { t } = useI18n();
   const [name, setName] = useState(initial);
+  const [savedName, setSavedName] = useState(initial);
   const [message, setMessage] = useState("");
-  useEffect(() => setName(initial), [initial]);
+  useEffect(() => {
+    setName(initial);
+    setSavedName(initial);
+  }, [initial]);
 
   const submit = (event) => {
     event.preventDefault();
     request("/api/v1/users/me/organization", { method: "PUT", admin: true, body: { name } })
       .then((org) => {
+        const nextName = org?.name ?? name.trim();
+        setName(nextName);
+        setSavedName(nextName);
         setMessage(t("common.saved"));
-        window.dispatchEvent(new CustomEvent(SHOP_RENAMED_EVENT, { detail: org.name }));
+        window.dispatchEvent(new CustomEvent(SHOP_RENAMED_EVENT, { detail: nextName }));
       })
       .catch((err) => setMessage(err.message));
   };
@@ -349,7 +362,7 @@ function ShopName({ initial }) {
         </span>
         <input type="text" maxLength={255} value={name} onChange={(e) => setName(e.target.value)} className={inputClass} />
       </label>
-      <button type="submit" disabled={!name.trim() || name.trim() === initial} className="w-full sm:w-auto px-4 py-2 rounded-lg text-sm font-medium border border-[var(--color-outline-variant)] hover:bg-[var(--color-surface-container)] disabled:opacity-50">
+      <button type="submit" disabled={!name.trim() || name.trim() === savedName.trim()} className="w-full sm:w-auto px-4 py-2 rounded-lg text-sm font-medium border border-[var(--color-outline-variant)] hover:bg-[var(--color-surface-container)] disabled:opacity-50">
         {t("common.save")}
       </button>
       {message && <p className="text-xs text-[var(--color-on-surface-variant)]" role="status">{message}</p>}

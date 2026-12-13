@@ -48,8 +48,9 @@ export default function FreshnessBanner({ lang }) {
     return () => { cancelled = true; };
   }, [apiKey]);
 
-  if (pathname === "/settings" || !data) return null;
-  const scope = PAGE_SCOPE[pathname];
+  const currentPath = pathname.replace(/^\/+/, "").split("/")[0] || "dashboard";
+  if (currentPath === "settings" || !data) return null;
+  const scope = PAGE_SCOPE[`/${currentPath}`];
   const updatedAt = latest(data.marts || [], scope?.marts);
   const stale = !updatedAt || Date.now() - updatedAt > STALE_AFTER_MS;
   const errors = (data.source_errors_24h || []).reduce((sum, row) => sum + Number(row.failures || 0), 0);

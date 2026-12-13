@@ -64,14 +64,18 @@ function AppInner() {
   const location = useLocation();
   const currentPath = location.pathname.replace(/^\/+/, "").split("/")[0] || "dashboard";
   const [signedIn, setSignedIn] = useState(() => Boolean(getSettings().apiKey));
-  const [hasVisitedSettings, setHasVisitedSettings] = useState(() => currentPath === "settings");
+  const [hasVisitedSettings, setHasVisitedSettings] = useState(() => Boolean(getSettings().apiKey) && currentPath === "settings");
   const PageComponent = PAGES[currentPath];
   const [showHelp, setShowHelp] = useHelpPreference();
   const { t } = useI18n();
 
   useEffect(() => {
-    if (currentPath === "settings") setHasVisitedSettings(true);
-  }, [currentPath]);
+    if (!signedIn) {
+      setHasVisitedSettings(false);
+    } else if (currentPath === "settings") {
+      setHasVisitedSettings(true);
+    }
+  }, [signedIn, currentPath]);
 
   useEffect(() => {
     document.documentElement.dataset.theme = getTheme();

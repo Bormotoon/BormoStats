@@ -457,7 +457,11 @@ test("settings preserve unsaved values across navigation, close mobile drawer, a
     return json(route, 200, { name: body.name });
   });
   await page.route("**/marketplace-credentials", (route) =>
-    json(route, 200, [{ marketplace: "wb", manageable: true, revision: 1, configured: {}, source: "db" }]),
+    json(route, 200, [
+      { marketplace: "wb", manageable: true, revision: 1, configured: {}, source: "db" },
+      { marketplace: "ozon", manageable: true, revision: 1, configured: {}, source: "db" },
+      { marketplace: "ym", manageable: true, revision: 1, configured: {}, source: "db" },
+    ]),
   );
   await page.route("**/reviews/settings", (route) =>
     json(route, 200, { auto_enabled: false, llama_cpp_enabled: false, modes: {}, text_modes: {} }),
@@ -478,9 +482,25 @@ test("settings preserve unsaved values across navigation, close mobile drawer, a
   const settingsPage = page.locator('main [data-page="settings"]');
   await expect(settingsPage.getByText(/Подключение маркетплейсов|Marketplace connections/)).toBeVisible();
   await expect(settingsPage.getByText("BormoSklad ERP")).toBeVisible();
+  await expect(settingsPage.locator("summary", { hasText: /Wildberries/ })).toBeVisible();
+  await expect(settingsPage.locator("summary", { hasText: /Ozon/ })).toBeVisible();
+  await expect(settingsPage.locator("summary", { hasText: /Яндекс Маркет|Yandex Market/ })).toBeVisible();
 
   const shopInput = settingsPage.getByLabel(/Название магазина|Shop name/);
   await shopInput.fill("Draft Shop");
+
+  // Unsaved marketplace input across WB/Ozon/YM persists across category tabs and route switches.
+  const ymSummary = settingsPage.locator("summary", { hasText: /Яндекс Маркет|Yandex Market/ });
+  await ymSummary.click();
+  const ymKeyInput = settingsPage.getByLabel(/API-ключ Яндекс Маркета|Yandex Market API key/);
+  await ymKeyInput.fill("ym-draft-secret");
+
+  await settingsPage.getByRole("tab", { name: /Учётная запись и API|Account & API/ }).click();
+  await expect(shopInput).toBeHidden();
+  await expect(ymKeyInput).toBeHidden();
+  await settingsPage.getByRole("tab", { name: /Все разделы|All/ }).click();
+  await expect(shopInput).toHaveValue("Draft Shop");
+  await expect(ymKeyInput).toHaveValue("ym-draft-secret");
 
   await page.getByRole("link", { name: /^(Продажи|Sales)$/ }).click();
   await expect(page.locator('main [data-page="sales"]')).toBeVisible();
@@ -489,9 +509,23 @@ test("settings preserve unsaved values across navigation, close mobile drawer, a
   await openSettings(page);
   await expect(settingsPage).toBeVisible();
   await expect(shopInput).toHaveValue("Draft Shop");
+  await expect(ymKeyInput).toHaveValue("ym-draft-secret");
 
-  await settingsPage.locator("form").first().getByRole("button", { name: /Сохранить|Save/ }).click();
+  const saveShopBtn = settingsPage.locator("form").first().getByRole("button", { name: /Сохранить|Save/ });
+  await saveShopBtn.click();
   await expect(page.locator("header")).toContainText("Draft Shop");
+  await expect(saveShopBtn).toBeDisabled();
+  await shopInput.fill("Initial Shop");
+  await expect(saveShopBtn).toBeEnabled();
+
+  // Switch UI language to English and verify YM label localizes alongside WB and Ozon.
+  await page.locator("header").getByRole("button", { name: /Язык|Language/ }).click();
+  await expect(settingsPage.locator("summary", { hasText: "Yandex Market" })).toBeVisible();
+
+  // Trailing slash keeps FreshnessBanner hidden on /settings/.
+  await page.goto("#/settings/");
+  await expect(page.locator('[data-tour="freshness"]')).toHaveCount(0);
+
   expect(pageErrors).toEqual([]);
   expect(consoleErrors).toEqual([]);
 });
