@@ -74,7 +74,14 @@ export default function Economics() {
       return row.data_status_reason || 'Прибыль не определена';
     }
     if (colKey === 'bonus_accrued_rub') {
-      return 'Данные отчёта united-netting о начислении баллов не загружены';
+      return row.marketplace === 'ym'
+        ? 'Данные отчёта united-netting о начислении баллов не загружены'
+        : 'Неприменимо для данной площадки';
+    }
+    if (colKey === 'bonus_netted_rub') {
+      return row.marketplace === 'ym'
+        ? 'Данные о зачёте баллов за услуги ЯМ не загружены'
+        : 'Неприменимо для данной площадки';
     }
     return row.data_status_reason || undefined;
   };
@@ -129,11 +136,12 @@ export default function Economics() {
       deltaRow[0] = 'Неразобранная разница сверки';
       if (deltaRow.length > 1) deltaRow[1] = Number((data.unreconciled_delta || 0).toFixed(2));
       rowsToExport.push(deltaRow);
-    } else if (data.reconciliation_status === 'unavailable') {
-      const deltaRow = new Array(colCount).fill('');
-      deltaRow[0] = 'Неразобранная разница сверки';
-      if (deltaRow.length > 1) deltaRow[1] = data.reconciliation_message || 'Сверка недоступна — нет финансовых данных';
-      rowsToExport.push(deltaRow);
+    }
+    if (data.reconciliation_status === 'unavailable') {
+      const statusRow = new Array(colCount).fill('');
+      statusRow[0] = 'Статус сверки';
+      if (statusRow.length > 1) statusRow[1] = data.reconciliation_message || 'Сверка недоступна — нет финансовых данных';
+      rowsToExport.push(statusRow);
     }
     const exportHeaders = cols.map(c=>({label:c.groupLabel?`${c.groupLabel} · ${c.label}`:c.label,type:c.type==='image'?'text':c.type,width:c.type==='text'?24:18}));
     if (showDataStatus) {
@@ -196,9 +204,8 @@ export default function Economics() {
     </div>
     {data.errors?.length>0&&<p role="alert" className="rounded-lg bg-red-50 border border-red-300 p-3 text-sm text-red-800">Ошибка загрузки витрины: {data.errors.join(' ')}</p>}
     {data.finance_status&&data.finance_status!=='complete'&&<div role="status" className="rounded-lg bg-amber-50 border border-amber-300 p-3 text-sm text-amber-950 flex flex-wrap items-center gap-2"><span className="px-2 py-0.5 rounded-full text-xs font-semibold bg-amber-200 text-amber-950">Расчётная оценка</span><span>{data.finance_error_message||'Финансовый отчёт за период загружен не полностью. Суммы с «≈» рассчитаны по заказам и тарифам и не являются подтверждённым фактом.'}{data.last_finance_report_at?` Последний успешный отчёт: ${data.last_finance_report_at}.`:''}</span></div>}
-    {Math.abs(data.unreconciled_delta||0)>0.01
-      ? <p className="rounded-lg bg-amber-50 border border-amber-200 p-3 text-sm">Неразобранная разница сверки: {(data.unreconciled_delta||0).toLocaleString('ru-RU',{maximumFractionDigits:2})} ₽.</p>
-      : data.reconciliation_status==='unavailable' && <p className="rounded-lg bg-amber-50 border border-amber-200 p-3 text-sm">{data.reconciliation_message||'Сверка недоступна — нет финансовых данных'}.</p>}
+    {Math.abs(data.unreconciled_delta||0)>0.01&&<p className="rounded-lg bg-amber-50 border border-amber-200 p-3 text-sm">Неразобранная разница сверки: {(data.unreconciled_delta||0).toLocaleString('ru-RU',{maximumFractionDigits:2})} ₽.</p>}
+    {data.reconciliation_status==='unavailable'&&<p className="rounded-lg bg-amber-50 border border-amber-200 p-3 text-sm">{data.reconciliation_message||'Сверка недоступна — нет финансовых данных'}.</p>}
     {data.missing_costs?.length>0&&<p className="rounded-lg bg-amber-50 border border-amber-200 p-3 text-sm">Не задана себестоимость: {data.missing_costs.join(', ')}. Прибыль этих артикулов и общий итог прибыли не определены.</p>}
     {data.external_period_incomplete&&<p className="rounded-lg bg-amber-50 border border-amber-200 p-3 text-sm">Есть внешние расходы за целый месяц. Их сумма за выбранные дни не определена; прибыль без этих данных не рассчитывается.</p>}
     {hasOzon&&!data.cis_coverage_complete&&data.cis_missing_days?.length>0&&<p className="rounded-lg bg-amber-50 border border-amber-200 p-3 text-sm">Не загружены отчёты СНГ за {data.cis_missing_days.length} дн. выбранного периода. Итоги учитывают только имеющиеся данные. Сейчас обновлена последняя неделя; выберите её для полного расчёта.</p>}

@@ -641,3 +641,54 @@ def test_8_three_marketplace_tz13_parity_contracts() -> None:
     assert res["total"]["profit"] is None
     assert res["total"]["operating"] is None
     assert res["total"]["roi"] is None
+    # WB lacks finance mart in this mixed scenario -> reconciliation status must reflect it
+    assert res["reconciliation_status"] == "unavailable"
+    assert res["reconciliation_message"] == "Сверка недоступна — нет финансовых данных"
+
+
+def test_9_wb_and_ozon_reconciliation_unavailable_and_confirmed_zero_parity() -> None:
+    """WB and Ozon must match YM parity: missing finance -> reconciliation_status='unavailable',
+    while confirmed zero balance (fin_days > 0, net_accrued == 0) stays reconciled & available."""
+    d_day = date(2026, 11, 12)
+
+    class MissingOzonCH:
+        def query_row_block_stream(self, sql: str, **_: Any) -> _StreamResult:
+            return _StreamResult([])
+
+        def query(self, sql: str, parameters: dict[str, Any] | None = None) -> _Result:
+            if "FROM dim_account" in sql:
+                return _Result(rows=[("ozon", "oz1")])
+            if "FROM stg_sales FINAL" in sql:
+                return _Result(rows=[(5,)])
+            return _Result()
+
+    oz_missing = ArticleEconomicsService(MissingOzonCH(), "default").build(  # type: ignore[arg-type]
+        d_day, d_day, marketplace="ozon"
+    )
+    assert oz_missing["finance_status"] == "missing"
+    assert oz_missing["reconciliation_status"] == "unavailable"
+    assert oz_missing["reconciliation_message"] == "Сверка недоступна — нет финансовых данных"
+    assert abs(oz_missing["unreconciled_delta"]) <= 0.01
+
+    class ConfirmedZeroOzonCH(MissingOzonCH):
+        def query(self, sql: str, parameters: dict[str, Any] | None = None) -> _Result:
+            if "FROM mrt_finance_daily" in sql and "marketplace = 'ozon'" in sql:
+                return _Result(
+                    named=[
+                        {
+                            "account_id": "oz1",
+                            "total_net_accrued": 0.0,
+                            "fin_days": 1,
+                            "last_day": "2026-11-12",
+                        }
+                    ]
+                )
+            return super().query(sql, parameters)
+
+    oz_zero = ArticleEconomicsService(ConfirmedZeroOzonCH(), "default").build(  # type: ignore[arg-type]
+        d_day, d_day, marketplace="ozon"
+    )
+    assert oz_zero["finance_status"] == "complete"
+    assert oz_zero["reconciliation_status"] == "available"
+    assert oz_zero["reconciliation_message"] is None
+    assert abs(oz_zero["unreconciled_delta"]) <= 0.01

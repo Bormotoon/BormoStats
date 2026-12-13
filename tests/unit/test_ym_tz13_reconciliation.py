@@ -1730,3 +1730,211 @@ def test_ym_finance_python_and_sql_classification_parity() -> None:
             "other",
         )
         assert sql_cat == py_cat, f"SQL mismatch for {svc_name}: sql={sql_cat} py={py_cat}"
+
+
+def test_ym_boost_impressions_netted_bonuses_do_not_inflate_reconciliation_delta() -> None:
+    """Orderless boost_impressions netted_bonuses must be included in acc_bonus_netted
+    so money-contour reconciliation does not produce a false delta."""
+    d_day = date(2026, 11, 18)
+
+    ch = _MockYmCh(
+        accounts=[("ym", "ym1")],
+        catalogue=[
+            {
+                "marketplace": "ym",
+                "account_id": "ym1",
+                "product_id": "SKU1",
+                "offer_id": "SKU1",
+                "title": "Item 1",
+                "image_url": "",
+            }
+        ],
+        costs={"SKU1": 300.0},
+        ym_sales=[
+            {
+                "account_id": "ym1",
+                "day": d_day,
+                "order_id": "1001",
+                "product_id": "SKU1",
+                "offer_id": "SKU1",
+                "qty": 1,
+                "price_gross": 1000.0,
+                "is_return": 0,
+                "os_buyer_price": 800.0,
+                "o_buyer_price": 800.0,
+                "os_fee": 0.0,
+                "os_acquiring": 0.0,
+                "os_logistics": 0.0,
+                "os_comm_arr": "[]",
+                "commission_pct": 0.0,
+                "acquiring_rub": 0.0,
+                "logistics_rub": 0.0,
+            }
+        ],
+        ym_services=[
+            {
+                "account_id": "ym1",
+                "service_sheet": "placement",
+                "service_category": "commission",
+                "event_date": d_day,
+                "order_id": 1001,
+                "offer_id": "SKU1",
+                "campaign_id": "ym1",
+                "cost_after_netting": 10.0,
+                "netted_bonuses": 90.0,
+                "promo_bonuses": 0.0,
+                "cost_before_netting": 100.0,
+                "record_type": "order",
+            },
+            {
+                "account_id": "ym1",
+                "service_sheet": "boost_impressions",
+                "service_category": "marketing",
+                "event_date": d_day,
+                "order_id": None,
+                "offer_id": "",
+                "campaign_id": "ym1",
+                "cost_after_netting": 2.0,
+                "netted_bonuses": 197.18,
+                "promo_bonuses": 0.0,
+                "cost_before_netting": 199.18,
+                "record_type": "campaign",
+            },
+        ],
+        ym_bonuses=[
+            {
+                "account_id": "ym1",
+                "event_date": d_day,
+                "order_id": 1001,
+                "offer_id": "SKU1",
+                "transaction_type": "Начисление",
+                "transaction_source": "Баллы за скидку Маркета",
+                "payment_status": "Справочно: пополнен баланс",
+                "bonus_status": "confirmed_accrual",
+                "service_name": "Товар",
+                "amount": 200.0,
+            }
+        ],
+        ym_finance=[
+            {
+                "account_id": "ym1",
+                "transaction_id": "tx1",
+                "event_date": d_day,
+                "order_id": 1001,
+                "offer_id": "SKU1",
+                "transaction_type": "Начисление",
+                "service_type": "Платёж покупателя",
+                "transaction_source": "Платёж покупателя",
+                "payment_status": "Будет переведён по графику выплат",
+                "service_name": "Товар",
+                "amount": 800.0,
+                "payout": 0.0,
+            },
+            {
+                "account_id": "ym1",
+                "transaction_id": "tx2",
+                "event_date": d_day,
+                "order_id": 1001,
+                "offer_id": "SKU1",
+                "transaction_type": "Удержание",
+                "service_type": "Оплата услуг Маркета",
+                "transaction_source": "Оплата услуг Маркета",
+                "payment_status": "Будет удержан из платежей покупателей",
+                "service_name": "Размещение товарных предложений",
+                "amount": -10.0,
+                "payout": 0.0,
+            },
+            {
+                "account_id": "ym1",
+                "transaction_id": "tx3",
+                "event_date": d_day,
+                "order_id": None,
+                "offer_id": "",
+                "transaction_type": "Удержание",
+                "service_type": "Оплата услуг Маркета",
+                "transaction_source": "Оплата услуг Маркета",
+                "payment_status": "Будет удержан из платежей покупателей",
+                "service_name": "Буст продаж, оплата за показы",
+                "amount": -2.0,
+                "payout": 0.0,
+            },
+        ],
+        ym_fin_daily=[
+            {
+                "account_id": "ym1",
+                "total_net_accrued": 788.0,
+                "fin_days": 1,
+                "last_day": d_day,
+            }
+        ],
+    )
+
+    res = ArticleEconomicsService(ch, "default").build(d_day, d_day, marketplace="ym")  # type: ignore[arg-type]
+    assert res["reconciliation_status"] == "available"
+    assert abs(res["unreconciled_delta"]) <= 0.01
+    assert res["total"]["commission_rf"] == pytest.approx(res["total"]["commission"], abs=0.01)
+
+
+def test_ym_cancelled_or_premia_only_finance_rows_keep_reconciliation_unavailable() -> None:
+    """Cancelled/Premia rows in raw_ym_finance alone do not constitute a money-contour base,
+    and missing services+bonuses must report bonus_netted_rub=None (not 0)."""
+    d_day = date(2026, 11, 30)
+    ch = _MockYmCh(
+        accounts=[("ym", "ym1")],
+        catalogue=[
+            {
+                "marketplace": "ym",
+                "account_id": "ym1",
+                "product_id": "SKU2",
+                "offer_id": "SKU2",
+                "title": "Item 2",
+                "image_url": "",
+            }
+        ],
+        costs={"SKU2": 200.0},
+        ym_sales=[
+            {
+                "account_id": "ym1",
+                "day": d_day,
+                "order_id": "2001",
+                "product_id": "SKU2",
+                "offer_id": "SKU2",
+                "qty": 1,
+                "price_gross": 500.0,
+                "is_return": 0,
+                "os_buyer_price": 500.0,
+                "o_buyer_price": 500.0,
+                "os_fee": 50.0,
+                "os_acquiring": 10.0,
+                "os_logistics": 40.0,
+                "os_comm_arr": "[]",
+                "commission_pct": 10.0,
+                "acquiring_rub": 10.0,
+                "logistics_rub": 40.0,
+            }
+        ],
+        ym_services=[],
+        ym_bonuses=[],
+        ym_finance=[
+            {
+                "account_id": "ym1",
+                "transaction_id": "premia1",
+                "event_date": d_day,
+                "order_id": None,
+                "offer_id": "",
+                "transaction_type": "Начисление",
+                "service_type": "Премия",
+                "transaction_source": "Премия",
+                "payment_status": "Будет переведён по графику выплат",
+                "service_name": "Денежная премия за участие в совместных акциях",
+                "amount": 6048.55,
+                "payout": 0.0,
+            }
+        ],
+        ym_fin_daily=[],
+    )
+    res = ArticleEconomicsService(ch, "default").build(d_day, d_day, marketplace="ym")  # type: ignore[arg-type]
+    assert res["reconciliation_status"] == "unavailable"
+    assert res["reconciliation_message"] == "Сверка недоступна — нет финансовых данных"
+    assert res["total"]["bonus_accrued_rub"] is None
+    assert res["total"]["bonus_netted_rub"] is None

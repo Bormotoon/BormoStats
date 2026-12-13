@@ -231,6 +231,7 @@ class ArticleEconomicsService:
         total_req_days = max(1, (date_to - date_from).days + 1)
         unreconciled_delta_total = ZERO
         unreconciled_breakdown: dict[str, float] = {}
+        reconciliation_unavailable_accounts: list[str] = []
         unattributed_ops: dict[tuple[str, str], dict[str, Decimal]] = defaultdict(
             lambda: defaultdict(lambda: ZERO)
         )
@@ -541,8 +542,9 @@ class ArticleEconomicsService:
                     else ZERO
                 )
                 raw_fin_rows = ozon_finance_rows_by_acc.get(aid_val, 0)
-                if raw_fin_rows == 0 and (fin_days == 0 or target_net == ZERO):
+                if raw_fin_rows == 0 and fin_days == 0:
                     if eng.raw_total != ZERO or ozon_sales_loaded:
+                        reconciliation_unavailable_accounts.append(f"ozon:{aid_val}")
                         if ozon_finance_status == "complete":
                             ozon_finance_status = "missing"
                         if not ozon_finance_error_msg:
@@ -815,8 +817,9 @@ class ArticleEconomicsService:
                 )
                 covered_days_count = len(wb_report_days.get(aid_val, set()))
                 # Rule 1: Missing realization report -> never reconcile against 0
-                if covered_days_count == 0 and (fin_days == 0 or target_net == ZERO):
+                if covered_days_count == 0 and fin_days == 0:
                     if eng.raw_total != ZERO or wb_sales_loaded:
+                        reconciliation_unavailable_accounts.append(f"wb:{aid_val}")
                         if wb_finance_status == "complete":
                             wb_finance_status = "missing"
                         if not wb_finance_error_msg:
@@ -923,10 +926,10 @@ class ArticleEconomicsService:
         )
         ym_sku_bonus_accrued: dict[tuple[str, str], Decimal] = defaultdict(lambda: ZERO)
         ym_sku_bonus_netted: dict[tuple[str, str], Decimal] = defaultdict(lambda: ZERO)
+        ym_unalloc_bonus_netted: dict[str, Decimal] = defaultdict(lambda: ZERO)
         ym_bonuses_loaded_by_acc: set[str] = set()
+        ym_services_loaded_by_acc: set[str] = set()
         ym_period_money_net: dict[str, Decimal] = defaultdict(lambda: ZERO)
-        ym_reconciliation_status = "available"
-        ym_reconciliation_message: str | None = None
         ym_sku_estimated: dict[tuple[str, str], bool] = defaultdict(bool)
         ym_sku_status_reason: dict[tuple[str, str], str] = {}
         ym_sku_has_netting_coverage: dict[tuple[str, str], bool] = defaultdict(bool)
@@ -1332,6 +1335,7 @@ class ArticleEconomicsService:
                 for r in self.ch.query(ym_svc_sql, parameters=ym_params).named_results():
                     ym_services_loaded = True
                     aid_val = str(r["account_id"])
+                    ym_services_loaded_by_acc.add(aid_val)
                     sheet = str(r["service_sheet"])
                     svc_cat = str(r["service_category"])
                     oid_raw = r.get("order_id")
@@ -1430,10 +1434,14 @@ class ArticleEconomicsService:
                             engines[("ym", aid_val)].rows[sku_k]["marketing"] += tot_cost
                             engines[("ym", aid_val)].raw_total -= tot_cost
                             ym_fin_sku_marketing[aid_val] += tot_cost
+                            if netted != ZERO:
+                                ym_sku_bonus_netted[(aid_val, sku_k)] += netted
                         else:
                             engines[("ym", aid_val)].rows["unallocated"]["marketing"] += tot_cost
                             engines[("ym", aid_val)].raw_total -= tot_cost
                             ym_fin_unalloc_marketing[aid_val] += tot_cost
+                            if netted != ZERO:
+                                ym_unalloc_bonus_netted[aid_val] += netted
                             if sheet == "boost_impressions":
                                 ym_boost_impressions_from_services.add(aid_val)
             except Exception:
@@ -1547,9 +1555,6 @@ class ArticleEconomicsService:
                     ev_d = r["event_date"]
                     if isinstance(ev_d, str):
                         ev_d = date.fromisoformat(ev_d[:10])
-                    if date_from <= ev_d <= date_to:
-                        ym_finance_days[aid_val].add(ev_d)
-                        ym_finance_rows_by_acc[aid_val] += 1
 
                     tx_type = str(r.get("transaction_type") or "")
                     svc_type = str(r.get("service_type") or "")
@@ -1563,6 +1568,10 @@ class ArticleEconomicsService:
                         continue
                     if tx_src.strip().lower() == "премия" or svc_type.strip().lower() == "премия":
                         continue
+
+                    if date_from <= ev_d <= date_to:
+                        ym_finance_days[aid_val].add(ev_d)
+                        ym_finance_rows_by_acc[aid_val] += 1
 
                     cat = classify_ym_finance(tx_type, svc_full)
                     if cat == "payouts":
@@ -1644,6 +1653,10 @@ class ArticleEconomicsService:
                             engines[("ym", aid_val)].rows["unallocated"][exp_field] += (
                                 signed_expense
                             )
+                            if exp_field == "commission":
+                                engines[("ym", aid_val)].rows["unallocated"]["commission_rf"] += (
+                                    signed_expense
+                                )
                             engines[("ym", aid_val)].raw_total += amt
                     else:
                         if not (date_from <= ev_d <= date_to):
@@ -1668,6 +1681,10 @@ class ArticleEconomicsService:
                             engines[("ym", aid_val)].rows["unallocated"][exp_field] += (
                                 signed_expense
                             )
+                            if exp_field == "commission":
+                                engines[("ym", aid_val)].rows["unallocated"]["commission_rf"] += (
+                                    signed_expense
+                                )
                             engines[("ym", aid_val)].raw_total += amt
                             if exp_field == "marketing":
                                 ym_fin_unalloc_marketing[aid_val] += signed_expense
@@ -1955,9 +1972,12 @@ class ArticleEconomicsService:
                 # Presence of united-marketplace-services alone does NOT populate
                 # raw_ym_finance / mrt_finance_daily, so reconciliation must stay unavailable.
                 if raw_fin_rows == 0 and fin_days == 0:
-                    if eng.raw_total != ZERO or ym_orders_loaded or ym_services_loaded:
-                        ym_reconciliation_status = "unavailable"
-                        ym_reconciliation_message = "Сверка недоступна — нет финансовых данных"
+                    if (
+                        eng.raw_total != ZERO
+                        or ym_orders_loaded
+                        or aid_val in ym_services_loaded_by_acc
+                    ):
+                        reconciliation_unavailable_accounts.append(f"ym:{aid_val}")
                         if not ym_services_loaded:
                             if ym_finance_status == "complete":
                                 ym_finance_status = "missing"
@@ -1988,9 +2008,12 @@ class ArticleEconomicsService:
                     (v for (a_k, _), v in ym_sku_bonus_accrued.items() if a_k == aid_val),
                     ZERO,
                 )
-                acc_bonus_netted = sum(
-                    (v for (a_k, _), v in ym_sku_bonus_netted.items() if a_k == aid_val),
-                    ZERO,
+                acc_bonus_netted = (
+                    sum(
+                        (v for (a_k, _), v in ym_sku_bonus_netted.items() if a_k == aid_val),
+                        ZERO,
+                    )
+                    + ym_unalloc_bonus_netted[aid_val]
                 )
                 eng_money_total = eng.raw_total - acc_bonus_accrued + acc_bonus_netted
                 money_target = ym_period_money_net[aid_val] if raw_fin_rows > 0 else target_net
@@ -2336,9 +2359,13 @@ class ArticleEconomicsService:
                         if mp == "ym" and aid in ym_bonuses_loaded_by_acc and sku != "unallocated"
                         else None
                     ),
-                    bonus_netted_rub=ym_sku_bonus_netted.get((aid, sku), ZERO)
-                    if mp == "ym"
-                    else None,
+                    bonus_netted_rub=(
+                        ym_sku_bonus_netted.get((aid, sku), ZERO)
+                        if mp == "ym"
+                        and (aid in ym_services_loaded_by_acc or aid in ym_bonuses_loaded_by_acc)
+                        and sku != "unallocated"
+                        else None
+                    ),
                 )
                 if mp == "ozon" and not cis_complete:
                     for key in ("revenue_cis", "buyer_cis", "commission_cis", "sales_cis"):
@@ -2458,7 +2485,10 @@ class ArticleEconomicsService:
                     (r["bonus_netted_rub"] for r in items if r.get("bonus_netted_rub") is not None),
                     ZERO,
                 )
-                if any(r.get("marketplace") == "ym" for r in items)
+                if any(
+                    r.get("marketplace") == "ym" and r.get("bonus_netted_rub") is not None
+                    for r in items
+                )
                 else None
             ),
         )
@@ -2532,17 +2562,11 @@ class ArticleEconomicsService:
             "unreconciled_delta": float(unreconciled_delta_total),
             "unreconciled_breakdown": unreconciled_breakdown,
             "reconciliation_status": (
-                ym_reconciliation_status
-                if "ym" in marketplaces
-                and ym_reconciliation_status == "unavailable"
-                and abs(unreconciled_delta_total) <= Decimal("0.01")
-                else "available"
+                "unavailable" if reconciliation_unavailable_accounts else "available"
             ),
             "reconciliation_message": (
-                ym_reconciliation_message
-                if "ym" in marketplaces
-                and ym_reconciliation_status == "unavailable"
-                and abs(unreconciled_delta_total) <= Decimal("0.01")
+                "Сверка недоступна — нет финансовых данных"
+                if reconciliation_unavailable_accounts
                 else None
             ),
             "unattributed_breakdown": unattributed_op_breakdown,
