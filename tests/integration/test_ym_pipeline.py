@@ -213,8 +213,8 @@ def test_ym_pnl_and_payout_reconciliation_without_double_ad_deduction(
         assert fin == (2000.0, -100.0, -150.0, 1750.0, -1000.0)
 
         pnl = ch.query(
-            "SELECT revenue_rub, other_costs_rub, net_accrued_rub, cogs_rub, gross_profit_rub, "
-            "ad_cost_rub, operating_profit_rub "
+            "SELECT sum(revenue_rub), sum(other_costs_rub), sum(net_accrued_rub), "
+            "sum(cogs_rub), sum(gross_profit_rub), sum(ad_cost_rub), sum(operating_profit_rub) "
             "FROM mrt_pnl_monthly FINAL WHERE marketplace='ym' AND account_id='777'"
         ).first_row
         # Boost (150) is already deducted in other_costs_rub/net_accrued_rub, so ad_cost_rub is 0

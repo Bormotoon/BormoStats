@@ -485,6 +485,7 @@ def test_pipeline_smoke_bootstrap_ingest_transform_marts_api(
             "marketplace": "wb",
             "account_id": "default",
             "product_id": "111",
+            "fulfillment_model": "FBW",
             "title": None,  # no catalogue in the smoke stack
             "offer_id": None,
             "image_url": None,
@@ -709,10 +710,21 @@ def test_finance_block_reconciles(
         rows = {
             (row[0], row[1]): row[2:]
             for row in client.query("""
-                SELECT marketplace, day, sales, returns, commission, acquiring, logistics,
-                       storage, other, net_accrued, payouts, closing_balance, for_withdraw
+                SELECT marketplace, day,
+                       sum(sales), sum(returns), sum(commission), sum(acquiring),
+                       sum(logistics), sum(storage), sum(other), sum(net_accrued),
+                       if(countIf(payouts IS NOT NULL) > 0,
+                          sumIf(payouts, payouts IS NOT NULL),
+                          CAST(NULL, 'Nullable(Float64)')),
+                       if(countIf(closing_balance IS NOT NULL) > 0,
+                          anyIf(closing_balance, closing_balance IS NOT NULL),
+                          CAST(NULL, 'Nullable(Float64)')),
+                       if(countIf(for_withdraw IS NOT NULL) > 0,
+                          anyIf(for_withdraw, for_withdraw IS NOT NULL),
+                          CAST(NULL, 'Nullable(Float64)'))
                 FROM mrt_finance_daily FINAL
-                WHERE net_accrued != 0 OR closing_balance IS NOT NULL
+                GROUP BY marketplace, day
+                HAVING sum(net_accrued) != 0 OR countIf(closing_balance IS NOT NULL) > 0
                 """).result_rows
         }
         pnl = client.query("""
