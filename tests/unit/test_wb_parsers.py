@@ -206,15 +206,16 @@ def test_parse_stocks_maps_wb_warehouses_report_rows() -> None:
         snapshot_ts=datetime(2026, 9, 29, 12, 0, 0),
     )
 
-    by_chrt = {row["chrt_id"]: row for row in rows}
-    assert set(by_chrt) == {222, 333}
-    # the aggregated "Склад WB" id is negative and not a real warehouse
-    assert by_chrt[222]["warehouse_id"] is None
-    assert by_chrt[222]["amount"] == 7
-    assert by_chrt[222]["nm_id"] == 111
-    # one row per size: warehouses are summed and the warehouse becomes ambiguous
-    assert by_chrt[333]["amount"] == 7
-    assert by_chrt[333]["warehouse_id"] is None
+    by_key = {(row["chrt_id"], row["warehouse_id"]): row for row in rows}
+    assert set(by_key) == {(222, -999999), (333, 507), (333, 686)}
+    assert by_key[(222, -999999)]["amount"] == 7
+    assert by_key[(222, -999999)]["nm_id"] == 111
+    assert by_key[(222, -999999)]["fulfillment_model"] == "FBW"
+    # each warehouse is preserved as a separate row instead of collapsing to NULL
+    assert by_key[(333, 507)]["amount"] == 2
+    assert by_key[(333, 507)]["fulfillment_model"] == "FBW"
+    assert by_key[(333, 686)]["amount"] == 5
+    assert by_key[(333, 686)]["fulfillment_model"] == "FBW"
 
 
 def test_parse_wb_campaigns_extracts_cpm_fallbacks() -> None:

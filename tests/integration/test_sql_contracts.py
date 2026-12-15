@@ -202,6 +202,7 @@ def test_stocks_sql_multi_warehouse_reorder_and_days_until_stockout(
                 "account_id": "wb-multiwh",
                 "organization_id": "default",
                 "include_costs": 0,
+                "fulfillment_model": "",
                 "limit": 50,
                 "offset": 0,
             },
