@@ -100,7 +100,7 @@
 
 | Пункт ограничения | Источник в документации | Поведение API | Поведение UI |
 | --- | --- | --- | --- |
-| Иерархия бизнес/кампании | [ym_partner_api.md](ym_partner_api.md#основы) | `GET /v2/campaigns` отдаёт `businessId`, `campaignId`, модель работы | Разделение по магазину/кабинету в интерфейсе |
+| Иерархия бизнес/кампании | [ym_partner_api.md](ym_partner_api.md#основы) | `GET /v2/campaigns` отдаёт `businessId`, `campaignId`, модель работы | Одновременная поддержка 1..N `campaignId` (FBY + FBS + DBS + Express) одного `businessId` (`1 campaignId = 1 account_id`), группировка и сводка в `AccountSwitcher` |
 | Лимит 420 | [ym_partner_api.md](ym_partner_api.md#основы) | При превышении лимита возвращает HTTP 420 (не 429) | Обрабатывается ретраем в `JsonHttpClient` |
 | Заказы: быстрые vs статистика | [ym_partner_api.md](ym_partner_api.md#методы-которые-нам-нужны) | `POST /v1/businesses/{businessId}/orders` быстро, `POST /v2/campaigns/{campaignId}/stats/orders` с задержкой до 40 минут | Для оперативных заказов и для финансовой отчётности используются соответствующие витрины |
 | Цены: onlyDefaultPrice | [ym_partner_api.md](ym_partner_api.md#основы) | Настройка кабинета определяет, можно ли задавать цены на уровне магазина | Если `onlyDefaultPrice=true`, цены задаются на уровне бизнеса |

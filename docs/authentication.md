@@ -68,7 +68,7 @@ Redis mutex; inspect the database and writer state before operator intervention.
 
 The organization owner manages marketplace credentials in Settings. Each
 marketplace has one seller account per installation under the current collector
-model. Ozon seller and Yandex business/campaign identifiers are fixed once bound;
+model. Ozon seller (`OZON_CLIENT_ID`) and Yandex business (`YM_BUSINESS_ID`) identifiers are fixed once bound; `YM_CAMPAIGN_ID` supports one or multiple comma-separated Campaign IDs (FBY, FBS, DBS, Express) belonging to that bound `YM_BUSINESS_ID`.
 rotate credentials for the same seller only (including WB). UI-managed secrets
 are encrypted with AES-GCM using a domain-separated key derived from
 `WEBHOOK_SECRET_KEY`. Back up this key securely along with the database.

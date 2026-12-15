@@ -26,6 +26,8 @@
 | Price change | Ozon | `POST api-seller.ozon.ru/v1/product/import/prices` (`price`, `old_price` scaled with it, `min_price` = `price`) | `OZON_CLIENT_ID` / `OZON_API_KEY` |
 | Stock update | WB | `PUT marketplace-api.wildberries.ru/api/v3/stocks/{warehouseId}` (`chrtId`, `amount`) | `WB_TOKEN_MARKETPLACE` |
 | Stock update | Ozon | `POST api-seller.ozon.ru/v2/products/stocks` (≤100 items per call) | `OZON_CLIENT_ID` / `OZON_API_KEY` |
+| Price change | YM | `POST /v2/campaigns/{campaignId}/offer-prices/updates` (routes each rule's `account_id` to its exact `campaignId` for FBY/FBS/DBS/Express) | `YM_API_KEY_PRICING` or `YM_API_KEY` |
+| Stock update | YM | `POST /api/v1/integrations/stock/update` (FBS/DBS/Express only; FBY is rejected, explicit `account_id` required when multiple non-FBY campaigns exist) | `YM_API_KEY` |
 
 Ozon Performance (ad bid) changes are not integrated yet and are recorded as
 `unsupported`. A WB bid rule needs `product_id` (nm_id) and `placement`

@@ -196,7 +196,7 @@ make init ENV=dev        # или ENV=stage / ENV=prod
 | `WB_TOKEN_STATISTICS`, `WB_TOKEN_ANALYTICS` | Кабинет WB → Настройки → Доступ к API (категории «Статистика», «Аналитика») |
 | `OZON_CLIENT_ID`, `OZON_API_KEY` | Ozon Seller → Настройки → API-ключи |
 | `OZON_PERF_CLIENT_ID`, `OZON_PERF_CLIENT_SECRET` | Рекламный кабинет Ozon → Настройки → API *(необязательно, для рекламы и поартикульных отчётов)* |
-| `YM_API_KEY`, `YM_BUSINESS_ID`, `YM_CAMPAIGN_ID` | Кабинет продавца Яндекс Маркета → Настройки → Модули и API *(необязательно, для Я.Маркета)* |
+| `YM_API_KEY`, `YM_BUSINESS_ID`, `YM_CAMPAIGN_ID` | Кабинет продавца Яндекс Маркета → Настройки → Модули и API *(необязательно; в `YM_CAMPAIGN_ID` можно указать несколько Campaign ID через запятую — FBY, FBS, DBS, Express одного кабинета)* |
 
 Для первого запуска достаточно Docker и Docker Compose (Python, `.venv` и Node.js на хосте не требуются):
 
