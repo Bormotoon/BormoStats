@@ -126,7 +126,7 @@ const ru = {
     rank: "№", image_url: "Фото", title: "Название", offer_id: "Артикул продавца",
     marketplace: "Площадка", account_id: "Кабинет", product_id: "Артикул площадки",
     day: "Дата", qty: "Продано, шт", revenue: "Выручка", returns_qty: "Возвраты, шт", payout: "К выплате",
-    warehouse_id: "ID склада", warehouse_name: "Склад", stock_end: "Остаток, шт",
+    warehouse_id: "ID склада", warehouse_name: "Склад", fulfillment_model: "Модель", stock_end: "Остаток, шт",
     avg_daily_sales_14d: "Средние продажи в день (14д)",
     days_until_stockout: "Запас (дней до 0)",
     reorder_qty: "Рекомендуемая поставка, шт.",
@@ -229,6 +229,7 @@ const ru = {
     currentStocks: "Текущие остатки", asOf: "на", products: "товаров", units: "Остаток",
     byWarehouse: "Остатки по складам", productsInStock: "Товаров в наличии",
     lowHighlight: "Подсвечены товары с остатком 5 шт и меньше на площадке",
+    filterAll: "Все модели", filterFbo: "Склад МП (FBO/FBW/FBY)", filterFbs: "Склад продавца (FBS)", filterDbs: "DBS / rFBS",
     empty: "Нет данных по остаткам",
   },
   funnel: {
@@ -454,7 +455,7 @@ const en = {
     rank: "#", image_url: "Photo", title: "Name", offer_id: "Seller SKU",
     marketplace: "Marketplace", account_id: "Account", product_id: "Marketplace ID",
     day: "Date", qty: "Sold, pcs", revenue: "Revenue", returns_qty: "Returns, pcs", payout: "Payout",
-    warehouse_id: "Warehouse ID", warehouse_name: "Warehouse", stock_end: "Stock, pcs",
+    warehouse_id: "Warehouse ID", warehouse_name: "Warehouse", fulfillment_model: "Model", stock_end: "Stock, pcs",
     avg_daily_sales_14d: "Avg daily sales (14d)",
     days_until_stockout: "Days until stockout",
     reorder_qty: "Recommended reorder, pcs",
@@ -557,6 +558,7 @@ const en = {
     currentStocks: "Current Stocks", asOf: "as of", products: "products", units: "Stock",
     byWarehouse: "Stock by warehouse", productsInStock: "Products in stock",
     lowHighlight: "Highlighted: 5 units or fewer on the marketplace",
+    filterAll: "All models", filterFbo: "MP warehouse (FBO/FBW/FBY)", filterFbs: "Seller warehouse (FBS)", filterDbs: "DBS / rFBS",
     empty: "No stock data available",
   },
   funnel: {

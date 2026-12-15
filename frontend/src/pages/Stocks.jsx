@@ -11,6 +11,31 @@ import { Spinner, EmptyState } from "../components/StatusChip.jsx";
 // a product with this many units or fewer on a marketplace is highlighted
 export const LOW_STOCK_UNITS = 5;
 
+const MODEL_BADGE_STYLES = {
+  FBW: "bg-indigo-500/15 text-indigo-700 border-indigo-500/30",
+  FBO: "bg-indigo-500/15 text-indigo-700 border-indigo-500/30",
+  FBY: "bg-indigo-500/15 text-indigo-700 border-indigo-500/30",
+  FBS: "bg-emerald-500/15 text-emerald-700 border-emerald-500/30",
+  RFBS: "bg-amber-500/15 text-amber-800 border-amber-500/30",
+  DBS: "bg-amber-500/15 text-amber-800 border-amber-500/30",
+  DBW: "bg-amber-500/15 text-amber-800 border-amber-500/30",
+  EXPRESS: "bg-amber-500/15 text-amber-800 border-amber-500/30",
+  PICKUP: "bg-amber-500/15 text-amber-800 border-amber-500/30",
+  EDBS: "bg-amber-500/15 text-amber-800 border-amber-500/30",
+};
+
+function FulfillmentModelBadge({ model }) {
+  const code = String(model || "").toUpperCase();
+  if (!code) return <span>—</span>;
+  const label = code === "RFBS" ? "rFBS" : code;
+  const cls = MODEL_BADGE_STYLES[code] || "bg-[var(--color-surface-container)] text-[var(--color-on-surface-variant)] border-[var(--color-outline-variant)]";
+  return (
+    <span className={`inline-flex items-center px-2 py-0.5 rounded-full text-[11px] font-semibold border whitespace-nowrap ${cls}`}>
+      {label}
+    </span>
+  );
+}
+
 export default function Stocks() {
   const { t } = useI18n();
   const [searchParams] = useSearchParams();
@@ -19,17 +44,19 @@ export default function Stocks() {
   const [error, setError] = useState("");
   const [draftNotice, setDraftNotice] = useState("");
   const [draftBusy, setDraftBusy] = useState(false);
+  const [fulfillmentModel, setFulfillmentModel] = useState("");
 
   useEffect(() => {
     let cancelled = false;
     setLoading(true);
     setError("");
     const query = { marketplace: searchParams.get("marketplace") || "", account_id: searchParams.get("accountId") || "" };
+    if (fulfillmentModel) query.fulfillment_model = fulfillmentModel;
     requestAll("/api/v1/stocks/current", { query })
       .then((res) => { if (!cancelled) { setData(res); setLoading(false); } })
       .catch((err) => { if (!cancelled) { setError(err.message); setLoading(false); } });
     return () => { cancelled = true; };
-  }, [searchParams]);
+  }, [searchParams, fulfillmentModel]);
 
   const rows = data?.items || [];
 
@@ -48,8 +75,14 @@ export default function Stocks() {
   const warehouses = useMemo(() => {
     const byWarehouse = new Map();
     for (const r of rows) {
-      const key = `${r.marketplace}|${r.warehouse_name || r.warehouse_id || ""}`;
-      const cur = byWarehouse.get(key) || { marketplace: r.marketplace, warehouse_name: r.warehouse_name || String(r.warehouse_id ?? "—"), units: 0, products: new Set() };
+      const key = `${r.marketplace}|${r.warehouse_id ?? r.warehouse_name ?? ""}|${r.fulfillment_model || ""}`;
+      const cur = byWarehouse.get(key) || {
+        marketplace: r.marketplace,
+        warehouse_name: r.warehouse_name || String(r.warehouse_id ?? "—"),
+        fulfillment_model: r.fulfillment_model || "",
+        units: 0,
+        products: new Set(),
+      };
       cur.units += Number(r.stock_end || 0);
       if (Number(r.stock_end || 0) > 0) cur.products.add(r.product_id);
       byWarehouse.set(key, cur);
@@ -59,9 +92,37 @@ export default function Stocks() {
       .sort((a, b) => b.units - a.units);
   }, [rows]);
 
-  if (loading) return <Spinner />;
-  if (error) return <div className="rounded-xl border border-[var(--color-error)]/30 bg-[var(--color-error-container)] p-4 text-sm text-[var(--color-error)]">{error}</div>;
-  if (!rows.length) return <EmptyState message={t("stocks.empty")} />;
+  const filterBar = (
+    <div className="flex flex-wrap items-center gap-1.5" role="group" aria-label={t("columns.fulfillment_model")}>
+      {[
+        { key: "", label: t("stocks.filterAll") },
+        { key: "fbo", label: t("stocks.filterFbo") },
+        { key: "fbs", label: t("stocks.filterFbs") },
+        { key: "dbs", label: t("stocks.filterDbs") },
+      ].map((opt) => {
+        const active = fulfillmentModel === opt.key;
+        return (
+          <button
+            key={opt.key || "all"}
+            type="button"
+            onClick={() => setFulfillmentModel(opt.key)}
+            aria-pressed={active}
+            className={`px-3 py-1 rounded-full text-xs font-medium border transition-colors active:scale-[0.96] ${
+              active
+                ? "bg-[var(--color-primary)] text-white border-[var(--color-primary)]"
+                : "bg-[var(--color-surface)] text-[var(--color-on-surface-variant)] border-[var(--color-outline-variant)] hover:bg-[var(--color-surface-container)]"
+            }`}
+          >
+            {opt.label}
+          </button>
+        );
+      })}
+    </div>
+  );
+
+  if (loading) return <div className="space-y-4">{filterBar}<Spinner /></div>;
+  if (error) return <div className="space-y-4">{filterBar}<div className="rounded-xl border border-[var(--color-error)]/30 bg-[var(--color-error-container)] p-4 text-sm text-[var(--color-error)]">{error}</div></div>;
+  if (!rows.length) return <div className="space-y-4">{filterBar}<EmptyState message={t("stocks.empty")} /></div>;
 
   const isLow = (row) => (productTotals.get(`${row.marketplace}|${row.product_id}`)?.units ?? 0) <= LOW_STOCK_UNITS;
   const lowProducts = [...productTotals.values()].filter((p) => p.units <= LOW_STOCK_UNITS).length;
@@ -95,6 +156,7 @@ export default function Stocks() {
 
   return (
     <div className="space-y-4">
+      {filterBar}
       {draftNotice && (
         <div className="rounded-xl border border-emerald-500/30 bg-emerald-500/10 p-3 text-sm text-emerald-800">
           {draftNotice}
@@ -136,6 +198,11 @@ export default function Stocks() {
           columns={[
             { key: "marketplace", label: t("columns.marketplace") },
             { key: "warehouse_name", label: t("columns.warehouse_name") },
+            {
+              key: "fulfillment_model",
+              label: t("columns.fulfillment_model"),
+              render: (row) => <FulfillmentModelBadge model={row.fulfillment_model} />,
+            },
             { key: "units", label: t("columns.stock_end"), type: "number" },
             { key: "products", label: t("stocks.productsInStock"), type: "number" },
           ]}
@@ -160,6 +227,11 @@ export default function Stocks() {
             "marketplace",
             "product_id",
             "warehouse_name",
+            {
+              key: "fulfillment_model",
+              label: t("columns.fulfillment_model"),
+              render: (row) => <FulfillmentModelBadge model={row.fulfillment_model} />,
+            },
             "stock_end",
             "avg_daily_sales_14d",
             "days_until_stockout",

@@ -204,6 +204,55 @@ export default function Integrations() {
               }
               return null;
             })()}
+            {(marketplace === "wb" || marketplace === "ozon") && (() => {
+              const allWarehouses =
+                marketplace === "wb"
+                  ? stockConfig?.wb_warehouses || []
+                  : stockConfig?.ozon_warehouses || [];
+              const scopedWarehouses = accountId
+                ? allWarehouses.filter((w) => w.account_id === accountId)
+                : allWarehouses;
+              if (stockConfig && scopedWarehouses.length === 0) {
+                return (
+                  <p role="alert" className="rounded-lg border border-amber-300 bg-amber-50 px-3 py-2 text-xs text-amber-900">
+                    Склады продавца {marketplace === "wb" ? "WB" : "Ozon"} не синхронизированы. Сначала выполните синхронизацию остатков; загрузка остатков на склады маркетплейса ({marketplace === "wb" ? "FBW" : "FBO"}) заблокирована.
+                  </p>
+                );
+              }
+              if (scopedWarehouses.length === 0) return null;
+              return (
+                <div className="space-y-1.5">
+                  <p className="text-xs font-medium text-[var(--color-on-surface-variant)]">
+                    Доступные склады продавца ({marketplace === "wb" ? "WB" : "Ozon"}):
+                  </p>
+                  <div className="flex flex-wrap gap-1.5">
+                    {scopedWarehouses.map((w) => {
+                      const modelLabel = w.fulfillment_model === "RFBS" ? "rFBS" : (w.fulfillment_model || "FBS");
+                      const selected = warehouseInput === String(w.warehouse_id);
+                      return (
+                        <button
+                          key={`${w.account_id}:${w.warehouse_id}`}
+                          type="button"
+                          disabled={!w.stock_push_supported}
+                          onClick={() => setWarehouseInput(String(w.warehouse_id))}
+                          className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs border transition-colors active:scale-[0.96] disabled:opacity-50 ${
+                            selected
+                              ? "bg-[var(--color-primary-container)] text-[var(--color-on-primary-container)] border-[var(--color-primary)]"
+                              : "bg-[var(--color-surface)] text-[var(--color-on-surface)] border-[var(--color-outline-variant)] hover:bg-[var(--color-surface-container)]"
+                          }`}
+                        >
+                          <span className="font-mono">{w.warehouse_id}</span>
+                          <span>{w.name || "—"}</span>
+                          <span className="px-1.5 py-0.2 rounded-full text-[10px] font-semibold bg-emerald-500/15 text-emerald-700">
+                            {modelLabel}
+                          </span>
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+              );
+            })()}
             <p className="text-xs text-[var(--color-on-surface-variant)]">
               Формат: <code>sku, количество</code>{marketplace === "ym" ? (stockConfig?.ym_stock_mode === "partner" ? ", partner warehouse id" : "; адресат: настроенная кампания и группа складов") : ", warehouse_id"}
             </p>
@@ -224,7 +273,7 @@ export default function Integrations() {
                 className="w-32 px-2 py-1 rounded border border-[var(--color-outline)] bg-[var(--color-surface)] text-sm"
                 value={warehouseInput}
                 onChange={(e) => setWarehouseInput(e.target.value)}
-                placeholder={marketplace === "ym" ? "ID склада Я.Маркета" : "ID склада WB"}
+                placeholder={marketplace === "ym" ? "ID склада Я.Маркета" : marketplace === "ozon" ? "ID склада Ozon" : "ID склада WB"}
               />
             </div>}
             <div>
