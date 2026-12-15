@@ -154,6 +154,10 @@ const ru = {
     save: "Сохранить ключи", saved: "Настройки сохранены", disconnect: "Отключить маркетплейс",
     disconnectConfirm: "API-ключи будут отключены, данные и идентификаторы магазина сохранятся. Уже начатые задачи могут завершиться со старым ключом.",
     disconnected: "Маркетплейс отключён", cancel: "Отмена", reload: "Обновить", loading: "Загрузка настроек…",
+    ymCampaignsHint: "Можно указать несколько Campaign ID через запятую (например, FBY, FBS, DBS, Express одного Business ID).",
+    discoverCampaigns: "Найти магазины (FBY/FBS)",
+    discovering: "Поиск…",
+    discoveredCount: "Найдено магазинов:",
     fields: {
       WB_TOKEN_STATISTICS: "Статистика WB", WB_TOKEN_ANALYTICS: "Аналитика WB", WB_TOKEN_FINANCE: "Финансы WB",
       WB_TOKEN_CONTENT: "Контент WB", WB_TOKEN_FEEDBACKS: "Отзывы WB", WB_TOKEN_MARKETPLACE: "Маркетплейс WB (остатки)",
@@ -478,6 +482,10 @@ const en = {
     save: "Save keys", saved: "Settings saved", disconnect: "Disconnect marketplace",
     disconnectConfirm: "API keys will be disconnected; shop identifiers and data are kept. Running tasks may finish with the old key.",
     disconnected: "Marketplace disconnected", cancel: "Cancel", reload: "Reload", loading: "Loading settings…",
+    ymCampaignsHint: "You can enter multiple Campaign IDs separated by commas (e.g. FBY, FBS, DBS, Express of the same Business ID).",
+    discoverCampaigns: "Find shops (FBY/FBS)",
+    discovering: "Searching…",
+    discoveredCount: "Shops found:",
     fields: {
       WB_TOKEN_STATISTICS: "WB statistics", WB_TOKEN_ANALYTICS: "WB analytics", WB_TOKEN_FINANCE: "WB finance",
       WB_TOKEN_CONTENT: "WB content", WB_TOKEN_FEEDBACKS: "WB reviews", WB_TOKEN_MARKETPLACE: "WB marketplace (stock)",

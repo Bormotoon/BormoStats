@@ -152,7 +152,15 @@ export default function Economics() {
     setDrillLoading(true);
     setDrillOps([]);
     request('/api/v1/economics/operations', {
-      query: { ...query, sku: row.sku, bucket, eaeu_mode: eaeuMode, ad_mode: adMode },
+      query: {
+        ...query,
+        marketplace: row.marketplace || query.marketplace,
+        account_id: row.account_id || query.account_id,
+        sku: row.sku,
+        bucket,
+        eaeu_mode: eaeuMode,
+        ad_mode: adMode,
+      },
     })
       .then((res) => setDrillOps(res?.operations || []))
       .catch(() => setDrillOps([]))
@@ -270,6 +278,15 @@ export default function Economics() {
       rowsToExport
     );
   };
+  const multiAccountMarketplaces = useMemo(() => {
+    const byMp = {};
+    for (const r of data?.items || []) {
+      if (!r.marketplace || !r.account_id) continue;
+      if (!byMp[r.marketplace]) byMp[r.marketplace] = new Set();
+      byMp[r.marketplace].add(r.account_id);
+    }
+    return new Set(Object.keys(byMp).filter((mp) => byMp[mp].size > 1));
+  }, [data]);
   const sticky=(c)=>c.key==='image_url'?{position:'sticky',left:0,zIndex:2,minWidth:56,width:56}:c.key==='offer_id'?{position:'sticky',left:keys.includes('image_url')?56:0,zIndex:2,minWidth:200,maxWidth:200}:{};
   const cell=(row,col)=>{
     if(col.type==='image')return typeof row.image_url === 'string' && /^https?:\/\//i.test(row.image_url)?<img src={row.image_url} alt="" className="h-12 w-10 object-contain mx-auto" loading="lazy" referrerPolicy="no-referrer"/>:null;
@@ -278,8 +295,10 @@ export default function Economics() {
     if(col.key==='offer_id'&&row.sku!=='unallocated'&&row.sku!=='total'){
       const rowMp=row.marketplace||marketplace||'ozon';
       const badgeText=row.marketplace?(row.marketplace==='wb'?'WB':row.marketplace==='ym'?'YM':'Ozon'):'';
+      const showAcctBadge = row.account_id && multiAccountMarketplaces.has(rowMp);
       return <span className="inline-flex items-center gap-1.5">
         {!marketplace&&badgeText&&<span className="px-1.5 py-0.5 rounded text-[10px] font-semibold bg-[var(--color-surface-container-high)] text-[var(--color-on-surface-variant)] uppercase tracking-wider">{badgeText}</span>}
+        {showAcctBadge&&<span className="px-1.5 py-0.5 rounded text-[10px] font-medium bg-[var(--color-surface-container-low)] border border-[var(--color-outline-variant)] text-[var(--color-on-surface-variant)] tabular-nums">{row.account_id}</span>}
         <BuyerCardLink marketplace={rowMp} productId={row.sku}>{row.offer_id||row.sku}</BuyerCardLink>
       </span>;
     }

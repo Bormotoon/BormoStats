@@ -64,7 +64,21 @@ export default function Sales() {
 
       <section className="md3-card-elevated p-4">
         <h3 data-tour="daily" className="text-sm font-semibold text-[var(--color-on-surface)] mb-3">{t("sales.salesDaily")} {period}</h3>
-        <DataTable rows={rows} preferredColumns={SALES_COLUMNS} exportName={`Продажи ${periodLabel(dateFrom, dateTo)}`} />
+        <DataTable
+          rows={rows}
+          preferredColumns={(() => {
+            const byMp = {};
+            for (const r of rows) {
+              if (!r.marketplace || !r.account_id) continue;
+              (byMp[r.marketplace] ??= new Set()).add(r.account_id);
+            }
+            const multi = Object.values(byMp).some((s) => s.size > 1);
+            return multi
+              ? ["day", "image_url", "offer_id", "title", "marketplace", "account_id", "product_id", "qty", "revenue", "returns_qty", "payout"]
+              : SALES_COLUMNS;
+          })()}
+          exportName={`Продажи ${periodLabel(dateFrom, dateTo)}`}
+        />
       </section>
     </div>
   );

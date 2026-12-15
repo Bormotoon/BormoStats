@@ -338,7 +338,7 @@ function ImportResult({ result, what, onlyLoaded, setOnlyLoaded }) {
 }
 
 /** Desired prices of one marketplace: a template, an upload and whether they are kept live. */
-function TargetsPanel({ marketplace, rows, onImported, actionsEnabled, onlyLoaded, setOnlyLoaded }) {
+function TargetsPanel({ marketplace, accountId = "", rows, onImported, actionsEnabled, onlyLoaded, setOnlyLoaded }) {
   const label = MARKETPLACES.find((m) => m.id === marketplace)?.label || marketplace;
   const [busy, setBusy] = useState(false);
   const [result, setResult] = useState(null);
@@ -362,7 +362,8 @@ function TargetsPanel({ marketplace, rows, onImported, actionsEnabled, onlyLoade
 
   const upload = async (text) => {
     setBusy(true);
-    const res = await safeCall(() => request("/api/v1/pricing/targets/import", { method: "POST", admin: true, body: { marketplace, text } }));
+    const body = accountId ? { marketplace, account_id: accountId, text } : { marketplace, text };
+    const res = await safeCall(() => request("/api/v1/pricing/targets/import", { method: "POST", admin: true, body }));
     setBusy(false);
     setResult(res.ok ? res.data : { imported: 0, errors: [res.error] });
     onImported(res.ok ? res.data.updated : []);
@@ -370,7 +371,8 @@ function TargetsPanel({ marketplace, rows, onImported, actionsEnabled, onlyLoade
 
   const keep = async (value) => {
     setBusy(true);
-    const res = await safeCall(() => request("/api/v1/pricing/targets/keep", { method: "POST", admin: true, body: { marketplace, keep: value } }));
+    const body = accountId ? { marketplace, account_id: accountId, keep: value } : { marketplace, keep: value };
+    const res = await safeCall(() => request("/api/v1/pricing/targets/keep", { method: "POST", admin: true, body }));
     setBusy(false);
     if (!res.ok) {
       setMessage(res.error.includes("403") ? "Нет права менять цены на площадке (нужна роль администратора с правом execute_marketplace)" : res.error);
@@ -518,8 +520,12 @@ function rowKeyOf(row) {
 
 function Breakdown({ rows, setRows, onError, onReload, actionsEnabled, params, setParam }) {
   // the marketplace, search and selected row live in the address bar: a reload keeps them
-  const marketplace = params.get("mp");
-  const mp = MARKETPLACES.find((m) => m.id === marketplace);
+  const urlMarketplace = params.get("marketplace") || "";
+  const rawAccountId = params.get("accountId") || "";
+  const marketplace = params.get("mp") || urlMarketplace || "wb";
+  const accountId =
+    rawAccountId && (!urlMarketplace || urlMarketplace === marketplace) ? rawAccountId : "";
+  const mp = MARKETPLACES.find((m) => m.id === marketplace) || MARKETPLACES[0];
   const query = params.get("q") || "";
   const selected = params.get("offer") || undefined;
   const setQuery = (q) => setParam({ q });
@@ -547,6 +553,11 @@ function Breakdown({ rows, setRows, onError, onReload, actionsEnabled, params, s
     setOnlyLoaded(false);
     onReload();
   };
+
+  const multiAccounts = useMemo(
+    () => new Set(visible.map((r) => r.account_id).filter(Boolean)).size > 1,
+    [visible]
+  );
 
   const seenAt = visible[0]?.price_seen_at;
 
@@ -616,7 +627,9 @@ function Breakdown({ rows, setRows, onError, onReload, actionsEnabled, params, s
           <span className="text-xl font-bold leading-none">{mp.name}</span>
           <button data-tour="change"
             type="button"
-            onClick={() => setParam({ mp: null, offer: null, q: null })}
+            onClick={() =>
+              setParam({ mp: null, marketplace: null, accountId: null, offer: null, q: null })
+            }
             className="ml-2 flex items-center gap-1 rounded-full bg-white/20 px-3 py-1 text-xs font-medium hover:bg-white/30 focus:outline-none focus-visible:ring-2 focus-visible:ring-white"
           >
             <ArrowsLeftRight size={14} aria-hidden="true" /> Сменить площадку
@@ -635,6 +648,7 @@ function Breakdown({ rows, setRows, onError, onReload, actionsEnabled, params, s
 
       <TargetsPanel
         marketplace={marketplace}
+        accountId={accountId}
         rows={rows.filter((r) => r.marketplace === marketplace)}
         onImported={onImported}
         actionsEnabled={actionsEnabled}
@@ -679,7 +693,14 @@ function Breakdown({ rows, setRows, onError, onReload, actionsEnabled, params, s
               width: 24,
               render: (row) => (
                 <div className="min-w-0">
-                  <BuyerCardLink marketplace={row.marketplace} productId={row.product_id}>{row.offer_id}</BuyerCardLink>
+                  <div className="flex items-center gap-1.5">
+                    {multiAccounts && row.account_id && (
+                      <span className="px-1.5 py-0.5 rounded text-[10px] font-medium bg-[var(--color-surface-container-low)] border border-[var(--color-outline-variant)] text-[var(--color-on-surface-variant)] tabular-nums shrink-0">
+                        {row.account_id}
+                      </span>
+                    )}
+                    <BuyerCardLink marketplace={row.marketplace} productId={row.product_id}>{row.offer_id}</BuyerCardLink>
+                  </div>
                   {row.title && <div className="text-xs text-[var(--color-on-surface-variant)] truncate max-w-[220px]">{row.title}</div>}
                 </div>
               ),
@@ -983,10 +1004,19 @@ export default function Pricing() {
   const [error, setError] = useState("");
   const [actionsEnabled, setActionsEnabled] = useState(true);
 
-  const load = () =>
-    Promise.all([
-      safeCall(() => request("/api/v1/pricing/breakdown", { admin: true })),
-      safeCall(() => request("/api/v1/pricing/compare", { admin: true })),
+  const urlMarketplace = params.get("marketplace") || "";
+  const accountId = params.get("accountId") || "";
+  const selectedMp = params.get("mp") || urlMarketplace;
+  const hasMarketplace = MARKETPLACES.some((m) => m.id === selectedMp);
+  const effectiveAccountId =
+    accountId && (!urlMarketplace || !hasMarketplace || urlMarketplace === selectedMp)
+      ? accountId
+      : "";
+  const load = () => {
+    const query = effectiveAccountId ? { account_id: effectiveAccountId } : undefined;
+    return Promise.all([
+      safeCall(() => request("/api/v1/pricing/breakdown", { admin: true, query })),
+      safeCall(() => request("/api/v1/pricing/compare", { admin: true, query })),
       safeCall(() => request("/api/v1/pricing/status", { admin: true })),
     ]).then(([bRes, cRes, sRes]) => {
       setBreakdown(bRes.ok ? bRes.data : []);
@@ -995,10 +1025,11 @@ export default function Pricing() {
       setError(bRes.ok ? "" : bRes.error);
       setLoading(false);
     });
+  };
 
   useEffect(() => {
     load();
-  }, []);
+  }, [effectiveAccountId]);
 
   if (loading) return <Spinner />;
 
@@ -1016,10 +1047,20 @@ export default function Pricing() {
           </TabButton>
         ))}
       </div>
-      {tab === "breakdown" && !MARKETPLACES.some((m) => m.id === params.get("mp")) && (
-        <MarketplaceChoice rows={breakdown} onChoose={(mp) => setParam({ mp, offer: null })} />
+      {tab === "breakdown" && !hasMarketplace && (
+        <MarketplaceChoice
+          rows={breakdown}
+          onChoose={(mp) =>
+            setParam({
+              mp,
+              marketplace: mp,
+              accountId: urlMarketplace === mp && accountId ? accountId : null,
+              offer: null,
+            })
+          }
+        />
       )}
-      {tab === "breakdown" && MARKETPLACES.some((m) => m.id === params.get("mp")) && (
+      {tab === "breakdown" && hasMarketplace && (
         <Breakdown
           rows={breakdown}
           setRows={setBreakdown}

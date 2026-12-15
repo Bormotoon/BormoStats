@@ -83,6 +83,7 @@ export default function Integrations() {
     });
     if (items.length === 0) return;
     const params = { marketplace };
+    if (accountId) params.account_id = accountId;
     const results = await run(() => request("/api/v1/integrations/stock/update", {
       method: "POST",
       body: items,
@@ -184,6 +185,25 @@ export default function Integrations() {
             <h3 data-tour="stocks" className="text-sm font-semibold text-[var(--color-on-surface)]">
               Отправить остатки на маркетплейсы
             </h3>
+            {marketplace === "ym" && (() => {
+              const ymAccounts = stockConfig?.ym_accounts || [];
+              const selectedYm = ymAccounts.find((a) => a.account_id === accountId);
+              if (selectedYm && !selectedYm.stock_push_supported) {
+                return (
+                  <p role="alert" className="rounded-lg border border-amber-300 bg-amber-50 px-3 py-2 text-xs text-amber-900">
+                    Выбрана кампания FBY ({selectedYm.campaign_id}): остатки FBY управляются складами Яндекс Маркета. Выберите кампанию FBS/DBS/Express в переключателе кабинетов.
+                  </p>
+                );
+              }
+              if (ymAccounts.length > 1 && !accountId) {
+                return (
+                  <p className="rounded-lg border border-amber-300 bg-amber-50 px-3 py-2 text-xs text-amber-900">
+                    Подключено несколько кампаний Яндекс Маркета ({ymAccounts.map((a) => `${a.placement_type || "YM"} ${a.campaign_id}`).join(", ")}). Выберите нужный магазин (FBS/DBS/Express) в переключателе кабинетов вверху.
+                  </p>
+                );
+              }
+              return null;
+            })()}
             <p className="text-xs text-[var(--color-on-surface-variant)]">
               Формат: <code>sku, количество</code>{marketplace === "ym" ? (stockConfig?.ym_stock_mode === "partner" ? ", partner warehouse id" : "; адресат: настроенная кампания и группа складов") : ", warehouse_id"}
             </p>

@@ -23,6 +23,7 @@ const STATUS_BADGE = {
 export default function SyncPanel() {
   const [searchParams] = useSearchParams();
   const initialMp = searchParams.get("marketplace");
+  const accountId = searchParams.get("accountId") || "";
   const [marketplace, setMarketplace] = useState(
     ["ym", "wb", "ozon"].includes(initialMp) ? initialMp : "ym"
   );
@@ -36,8 +37,9 @@ export default function SyncPanel() {
   const [error, setError] = useState("");
 
   const load = async (mp = marketplace, resetSelection = false) => {
+    const acctQuery = accountId ? `&account_id=${encodeURIComponent(accountId)}` : "";
     const [stRes, cfgRes] = await Promise.all([
-      safeCall(() => request(`/api/v1/sync/status?marketplace=${encodeURIComponent(mp)}`)),
+      safeCall(() => request(`/api/v1/sync/status?marketplace=${encodeURIComponent(mp)}${acctQuery}`)),
       safeCall(() => request(`/api/v1/sync/settings?marketplace=${encodeURIComponent(mp)}`)),
     ]);
     if (stRes.ok) {
@@ -53,7 +55,7 @@ export default function SyncPanel() {
     setError("");
     setNotice("");
     load(marketplace, true);
-  }, [marketplace]);
+  }, [marketplace, accountId]);
 
   const toggleDataset = (ds) => {
     setSelected((old) => (old.includes(ds) ? old.filter((k) => k !== ds) : [...old, ds]));
@@ -71,7 +73,13 @@ export default function SyncPanel() {
     const res = await safeCall(() =>
       request("/api/v1/sync/run", {
         method: "POST",
-        body: { marketplace, datasets: selected, date_from: dateFrom, date_to: dateTo },
+        body: {
+          marketplace,
+          ...(accountId ? { account_id: accountId } : {}),
+          datasets: selected,
+          date_from: dateFrom,
+          date_to: dateTo,
+        },
       })
     );
     setBusy(false);
@@ -239,6 +247,19 @@ export default function SyncPanel() {
                     <span className={`px-2 py-0.5 rounded-full font-semibold ${STATUS_BADGE[ds.status] || STATUS_BADGE.not_run}`}>
                       {ds.status_label}
                     </span>
+                    {Array.isArray(ds.accounts) && ds.accounts.length > 1 && (
+                      <div className="mt-1 flex flex-wrap gap-1">
+                        {ds.accounts.map((acc) => (
+                          <span
+                            key={acc.account_id}
+                            className={`px-1.5 py-0.5 rounded text-[10px] font-medium tabular-nums ${STATUS_BADGE[acc.status] || STATUS_BADGE.not_run}`}
+                            title={acc.error_message || acc.status_label}
+                          >
+                            {acc.account_id}: {acc.status_label}
+                          </span>
+                        ))}
+                      </div>
+                    )}
                   </td>
                   <td className="py-2 pr-3 font-mono">{ds.rows_ingested ?? 0}</td>
                   <td className="py-2 pr-3 font-mono">{ds.last_success_at ? String(ds.last_success_at).slice(0, 16) : "—"}</td>

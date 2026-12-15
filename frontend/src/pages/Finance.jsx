@@ -185,7 +185,17 @@ export default function Finance() {
           exportName={`Финансы по дням ${periodLabel(dateFrom, dateTo)}`}
           minWidth={1100}
           columns={[
-            "day", "marketplace", "sales", "returns", "commission", "acquiring", "logistics", "reverse_logistics", "storage",
+            "day",
+            "marketplace",
+            ...((() => {
+              const byMp = {};
+              for (const r of daily) {
+                if (!r.marketplace || !r.account_id) continue;
+                (byMp[r.marketplace] ??= new Set()).add(r.account_id);
+              }
+              return Object.values(byMp).some((s) => s.size > 1) ? ["account_id"] : [];
+            })()),
+            "sales", "returns", "commission", "acquiring", "logistics", "reverse_logistics", "storage",
             "acceptance", "penalties", "other", "net_accrued",
             // stored as a withdrawal (negative); shown as the amount paid out, as in the cards
             { key: "payouts", type: "money", value: (r) => (r.payouts === null || r.payouts === undefined ? null : -r.payouts) },

@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 import { useI18n } from "../utils/i18n.jsx";
 import { request } from "../utils/api.js";
+import { ACCOUNTS_CHANGED_EVENT } from "./AccountSwitcher.jsx";
 
 const MARKETS = {
   wb: {
@@ -18,8 +19,9 @@ const MARKETS = {
     fields: ["YM_API_KEY", "YM_BUSINESS_ID", "YM_CAMPAIGN_ID", "YM_API_KEY_PRICING", "YM_API_KEY_REVIEWS"],
   },
 };
-const IDENTITY_FIELDS = new Set(["OZON_CLIENT_ID", "YM_BUSINESS_ID", "YM_CAMPAIGN_ID"]);
-const ID_FIELDS = new Set([...IDENTITY_FIELDS, "OZON_PERF_CLIENT_ID"]);
+const IDENTITY_FIELDS = new Set(["OZON_CLIENT_ID", "YM_BUSINESS_ID"]);
+const NON_SECRET_FIELDS = new Set([...IDENTITY_FIELDS, "YM_CAMPAIGN_ID"]);
+const ID_FIELDS = new Set([...NON_SECRET_FIELDS, "OZON_PERF_CLIENT_ID"]);
 
 const fieldClass = "w-full px-3 py-2 rounded-lg bg-[var(--color-surface-container)] border border-[var(--color-outline-variant)] text-sm text-[var(--color-on-surface)] focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--color-primary)] disabled:opacity-60";
 const buttonClass = "px-3 py-2 rounded-lg border border-[var(--color-outline-variant)] text-sm font-medium disabled:opacity-60 focus-visible:ring-2 focus-visible:ring-[var(--color-primary)]";
@@ -31,9 +33,11 @@ function ConnectionForm({ connection, onSaved }) {
   const [message, setMessage] = useState("");
   const [error, setError] = useState("");
   const [confirmDisconnect, setConfirmDisconnect] = useState(false);
+  const [discovering, setDiscovering] = useState(false);
   const market = MARKETS[connection.marketplace];
   const configured = connection.configured || {};
-  const hasSecret = market.fields.some((key) => !IDENTITY_FIELDS.has(key) && configured[key]);
+  const hasSecret = market.fields.some((key) => !NON_SECRET_FIELDS.has(key) && configured[key]);
+  const currentCampaignsText = (connection.campaign_ids || []).join(", ");
 
   const save = async (disconnect = false) => {
     setBusy(true);
@@ -52,10 +56,37 @@ function ConnectionForm({ connection, onSaved }) {
       setConfirmDisconnect(false);
       setMessage(t(disconnect ? "marketplaceConnections.disconnected" : "marketplaceConnections.saved"));
       onSaved(saved);
+      window.dispatchEvent(new CustomEvent(ACCOUNTS_CHANGED_EVENT));
     } catch (err) {
       setError(err.message);
     } finally {
       setBusy(false);
+    }
+  };
+
+  const discoverCampaigns = async () => {
+    setDiscovering(true);
+    setError("");
+    try {
+      const body = {};
+      if (changes.YM_API_KEY) body.api_key = changes.YM_API_KEY;
+      if (changes.YM_BUSINESS_ID) body.business_id = changes.YM_BUSINESS_ID;
+      const res = await request("/api/v1/marketplace-credentials/ym/discover-campaigns", {
+        method: "POST",
+        body,
+      });
+      const list = Array.isArray(res?.campaigns) ? res.campaigns : [];
+      if (list.length > 0) {
+        const ids = list.map((c) => c.campaign_id).join(", ");
+        setChanges((prev) => ({ ...prev, YM_CAMPAIGN_ID: ids }));
+        setMessage(`${t("marketplaceConnections.discoveredCount")} ${list.map((c) => `${c.placement_type || "YM"} ${c.campaign_id}`).join(", ")}`);
+      } else {
+        setMessage(`${t("marketplaceConnections.discoveredCount")} 0`);
+      }
+    } catch (err) {
+      setError(err.message);
+    } finally {
+      setDiscovering(false);
     }
   };
 
@@ -74,6 +105,12 @@ function ConnectionForm({ connection, onSaved }) {
           {market.fields.map((key) => {
             const locked = IDENTITY_FIELDS.has(key) && configured[key];
             const changed = Object.hasOwn(changes, key);
+            const isCampaignsField = key === "YM_CAMPAIGN_ID";
+            const inputValue = changed
+              ? changes[key]
+              : isCampaignsField
+                ? currentCampaignsText
+                : "";
             return (
               <div key={key} className="space-y-1">
                 <label className="block space-y-1 text-xs font-medium">
@@ -85,19 +122,53 @@ function ConnectionForm({ connection, onSaved }) {
                     spellCheck={false}
                     maxLength={8192}
                     disabled={busy || locked}
-                    value={changes[key] ?? ""}
+                    value={inputValue}
                     placeholder={t(configured[key] ? "marketplaceConnections.hidden" : "marketplaceConnections.empty")}
                     onChange={(e) => {
                       const value = e.target.value;
                       setChanges((previous) => {
                         const next = { ...previous };
-                        if (value) next[key] = value;
-                        else delete next[key];
+                        if (isCampaignsField) {
+                          if (value !== currentCampaignsText) next[key] = value;
+                          else delete next[key];
+                        } else if (value) {
+                          next[key] = value;
+                        } else {
+                          delete next[key];
+                        }
                         return next;
                       });
                     }}
                   />
                 </label>
+                {isCampaignsField && (
+                  <div className="space-y-1">
+                    <p className="text-[11px] text-[var(--color-on-surface-variant)]">
+                      {t("marketplaceConnections.ymCampaignsHint")}
+                    </p>
+                    {Array.isArray(connection.campaigns) && connection.campaigns.length > 0 && (
+                      <div className="flex flex-wrap gap-1.5">
+                        {connection.campaigns.map((camp) => (
+                          <span
+                            key={camp.campaign_id}
+                            className="inline-flex items-center gap-1 rounded-md border border-[var(--color-outline-variant)] bg-[var(--color-surface-container-low)] px-2 py-0.5 text-[11px] tabular-nums"
+                          >
+                            {camp.placement_type ? <strong className="font-semibold">{camp.placement_type}</strong> : null}
+                            <span>{camp.campaign_id}</span>
+                          </span>
+                        ))}
+                      </div>
+                    )}
+                    <button
+                      type="button"
+                      disabled={busy || discovering}
+                      className="text-xs underline text-[var(--color-primary)] disabled:opacity-60"
+                      onClick={discoverCampaigns}
+                    >
+                      {discovering ? t("marketplaceConnections.discovering") : t("marketplaceConnections.discoverCampaigns")}
+                    </button>
+                  </div>
+                )}
                 {!locked && (configured[key] || changed) && (
                   <div className="flex flex-wrap gap-2 items-center text-xs">
                     {configured[key] && !changed && <button type="button" disabled={busy} className="underline" onClick={() => setChanges((old) => ({ ...old, [key]: "" }))}>{t("marketplaceConnections.clearField")}</button>}
