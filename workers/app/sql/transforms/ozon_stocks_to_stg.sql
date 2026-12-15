@@ -14,7 +14,8 @@ INSERT INTO stg_stocks
   reserved,
   present,
   meta_json,
-  ingested_at
+  ingested_at,
+  fulfillment_model
 )
 SELECT
   toDateTime(toString(snapshot_ts), 'UTC') AS snapshot_ts,
@@ -29,7 +30,12 @@ SELECT
   reserved,
   present,
   payload AS meta_json,
-  ingested_at
+  ingested_at,
+  if(
+    fulfillment_model != '',
+    fulfillment_model,
+    if(JSONExtractString(payload, 1, 'type') = 'fbo', 'FBO', 'FBS')
+  ) AS fulfillment_model
 FROM raw_ozon_stocks FINAL
 WHERE snapshot_ts >= now() - toIntervalDay(%(days)s + 2)
   AND toDate(toDateTime(toString(snapshot_ts), 'UTC'), 'Europe/Moscow')

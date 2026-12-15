@@ -15,25 +15,34 @@ INSERT INTO stg_stocks
   reserved,
   present,
   meta_json,
-  ingested_at
+  ingested_at,
+  fulfillment_model
 )
 SELECT
-  toDateTime(toString(snapshot_ts), 'UTC') AS snapshot_ts,
+  toDateTime(toString(s.snapshot_ts), 'UTC') AS snapshot_ts,
   'wb' AS marketplace,
-  account_id,
-  toString(nm_id) AS product_id,
-  nm_id,
+  s.account_id,
+  toString(s.nm_id) AS product_id,
+  s.nm_id,
   NULL AS ozon_product_id,
-  any(sku) AS offer_id,
-  toInt64OrNull(toString(warehouse_id)) AS warehouse_id,
-  toInt32(sum(amount)) AS amount,
+  any(s.sku) AS offer_id,
+  toInt64OrNull(toString(s.warehouse_id)) AS warehouse_id,
+  toInt32(sum(s.amount)) AS amount,
   NULL AS reserved,
   NULL AS present,
-  concat('[', arrayStringConcat(groupArray(payload), ','), ']') AS meta_json,
-  max(ingested_at) AS ingested_at
-FROM raw_wb_stocks FINAL
-WHERE snapshot_ts >= now() - toIntervalDay(%(days)s + 2)
-  AND nm_id IS NOT NULL
-  AND toDate(toDateTime(toString(snapshot_ts), 'UTC'), 'Europe/Moscow')
+  concat('[', arrayStringConcat(groupArray(s.payload), ','), ']') AS meta_json,
+  max(s.ingested_at) AS ingested_at,
+  if(
+    any(s.fulfillment_model) != '',
+    any(s.fulfillment_model),
+    if(any(w.fulfillment_model) != '', any(w.fulfillment_model), 'FBW')
+  ) AS fulfillment_model
+FROM raw_wb_stocks AS s FINAL
+LEFT JOIN raw_wb_warehouses AS w FINAL
+  ON w.account_id = s.account_id
+  AND w.warehouse_id = toInt64OrZero(toString(s.warehouse_id))
+WHERE s.snapshot_ts >= now() - toIntervalDay(%(days)s + 2)
+  AND s.nm_id IS NOT NULL
+  AND toDate(toDateTime(toString(s.snapshot_ts), 'UTC'), 'Europe/Moscow')
       >= toDate(now(), 'Europe/Moscow') - %(days)s
-GROUP BY snapshot_ts, account_id, nm_id, warehouse_id
+GROUP BY s.snapshot_ts, s.account_id, s.nm_id, s.warehouse_id

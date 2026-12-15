@@ -379,6 +379,48 @@ WITH
     FROM ozon_sales
     GROUP BY account_id
   ),
+  ozon_posting_scheme AS
+  (
+    SELECT
+      i.account_id AS account_id,
+      coalesce(nullIf(i.offer_id, ''), '') AS offer_id,
+      countIf(
+        upperUTF8(JSONExtractString(p.payload, 'delivery_schema')) IN ('FBS', 'RFBS')
+        OR JSONExtractUInt(p.payload, 'delivery_method', 'warehouse_id') > 0
+        OR upperUTF8(JSONExtractString(p.payload, 'analytics_data', 'delivery_type')) IN ('FBS', 'RFBS')
+      ) AS fbs_cnt,
+      countIf(
+        upperUTF8(JSONExtractString(p.payload, 'delivery_schema')) = 'FBO'
+        OR (
+          JSONExtractUInt(p.payload, 'delivery_method', 'warehouse_id') = 0
+          AND upperUTF8(JSONExtractString(p.payload, 'analytics_data', 'delivery_type')) NOT IN ('FBS', 'RFBS')
+          AND JSONExtractUInt(p.payload, 'analytics_data', 'warehouse_id') > 0
+        )
+      ) AS fbo_cnt
+    FROM raw_ozon_posting_items AS i FINAL
+    INNER JOIN raw_ozon_postings AS p FINAL
+      ON p.account_id = i.account_id AND p.posting_number = i.posting_number
+    WHERE p.created_at >= now() - toIntervalDay(60)
+      AND coalesce(i.offer_id, '') != ''
+    GROUP BY i.account_id, offer_id
+  ),
+  ozon_stock_scheme AS
+  (
+    SELECT
+      s.account_id AS account_id,
+      coalesce(nullIf(s.offer_id, ''), '') AS offer_id,
+      sumIf(greatest(s.amount, 0), upperUTF8(s.fulfillment_model) IN ('FBS', 'RFBS')) AS fbs_stock,
+      sumIf(greatest(s.amount, 0), upperUTF8(s.fulfillment_model) = 'FBO') AS fbo_stock
+    FROM stg_stocks AS s FINAL
+    INNER JOIN (
+      SELECT account_id, max(snapshot_ts) AS last_ts
+      FROM stg_stocks FINAL
+      WHERE marketplace = 'ozon' AND day >= toDate(now(), 'Europe/Moscow') - 7
+      GROUP BY account_id
+    ) AS l ON l.account_id = s.account_id AND l.last_ts = s.snapshot_ts
+    WHERE s.marketplace = 'ozon' AND coalesce(s.offer_id, '') != ''
+    GROUP BY s.account_id, offer_id
+  ),
   costs AS
   (
     SELECT a.marketplace AS marketplace, a.account_id AS account_id, c.offer_id AS offer_id,
@@ -449,11 +491,31 @@ WITH
       if(d.samples > 0, d.discount_pct, NULL) AS mp_discount_pct,
       if(d.samples > 0, 'product', '') AS mp_discount_scope,
       toUInt32(ifNull(d.samples, 0)) AS mp_discount_samples,
-      if(ifNull(oa.is_fbs, 0), c.pct_fbs, c.pct_fbo) AS commission_pct,
+      if(
+        multiIf(
+          ifNull(ps.fbs_cnt, 0) > ifNull(ps.fbo_cnt, 0), 1,
+          ifNull(ps.fbo_cnt, 0) > 0, 0,
+          ifNull(ss.fbs_stock, 0) > 0 AND ifNull(ss.fbo_stock, 0) = 0, 1,
+          ifNull(ss.fbo_stock, 0) > 0 AND ifNull(ss.fbs_stock, 0) = 0, 0,
+          ifNull(oa.is_fbs, 0)
+        ) = 1,
+        c.pct_fbs,
+        c.pct_fbo
+      ) AS commission_pct,
       c.acquiring_rub AS acquiring_rub,
       if(d.delivery_units > 0, d.delivery_sum / d.delivery_units,
         if(oa.delivery_units > 0, oa.delivery_sum / oa.delivery_units,
-          if(ifNull(oa.is_fbs, 0), c.tariff_logistics_fbs, c.tariff_logistics_fbo)))
+          if(
+            multiIf(
+              ifNull(ps.fbs_cnt, 0) > ifNull(ps.fbo_cnt, 0), 1,
+              ifNull(ps.fbo_cnt, 0) > 0, 0,
+              ifNull(ss.fbs_stock, 0) > 0 AND ifNull(ss.fbo_stock, 0) = 0, 1,
+              ifNull(ss.fbo_stock, 0) > 0 AND ifNull(ss.fbs_stock, 0) = 0, 0,
+              ifNull(oa.is_fbs, 0)
+            ) = 1,
+            c.tariff_logistics_fbs,
+            c.tariff_logistics_fbo
+          )))
         AS logistics_rub,
       CAST(c.min_price, 'Nullable(Float64)') AS min_price,
       CAST(c.auto_actions_enabled, 'Nullable(UInt8)') AS auto_actions_enabled,
@@ -462,6 +524,8 @@ WITH
     FROM ozon_cards AS c
     LEFT JOIN ozon_discount AS d ON d.account_id = c.account_id AND d.product_id = c.product_id
     LEFT JOIN ozon_account AS oa ON oa.account_id = c.account_id
+    LEFT JOIN ozon_posting_scheme AS ps ON ps.account_id = c.account_id AND ps.offer_id = c.offer_id
+    LEFT JOIN ozon_stock_scheme AS ss ON ss.account_id = c.account_id AND ss.offer_id = c.offer_id
 
     UNION ALL
 
