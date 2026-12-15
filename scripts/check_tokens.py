@@ -23,6 +23,7 @@ from common.env_validation import (  # noqa: E402
     collect_bootstrap_issues,
     collect_marketplace_issues,
     configured_credential,
+    parse_ym_campaign_ids,
 )
 from common.file_secrets import load_file_secrets  # noqa: E402
 
@@ -244,12 +245,21 @@ def _check_ozon_perf(timeout_seconds: float) -> CheckResult:
 def _check_yandex_market(timeout_seconds: float) -> CheckResult:
     api_key = configured_credential(os.getenv("YM_API_KEY"))
     business_id = configured_credential(os.getenv("YM_BUSINESS_ID"))
+    raw_cids = configured_credential(os.getenv("YM_CAMPAIGN_ID")) or configured_credential(
+        os.getenv("YM_CAMPAIGN_IDS")
+    )
     if not api_key and not business_id:
         return CheckResult("yandex_market", True, "not configured; skipped", warning=True)
     if not api_key or not business_id:
         return CheckResult(
             "yandex_market", False, "YM_API_KEY and YM_BUSINESS_ID must be configured together"
         )
+    try:
+        cids = parse_ym_campaign_ids(raw_cids)
+    except ValueError as exc:
+        return CheckResult("yandex_market", False, str(exc))
+    if not cids:
+        return CheckResult("yandex_market", False, "YM_CAMPAIGN_ID is required")
     try:
         status, _ = _request_json(
             "POST",
@@ -258,7 +268,52 @@ def _check_yandex_market(timeout_seconds: float) -> CheckResult:
             headers={"Api-Key": api_key},
             json_body={"offerIds": [], "limit": 1},
         )
-        return CheckResult("yandex_market", True, f"status={status}")
+        found_models: dict[str, str] = {}
+        saw_campaigns_list = False
+        page = 1
+        while True:
+            _, camp_payload = _request_json(
+                "GET",
+                "https://api.partner.market.yandex.ru/v2/campaigns",
+                timeout_seconds=timeout_seconds,
+                headers={"Api-Key": api_key},
+                params={"page": page, "pageSize": 50},
+            )
+            if isinstance(camp_payload, dict) and "campaigns" in camp_payload:
+                saw_campaigns_list = True
+            campaigns = (
+                camp_payload.get("campaigns") if isinstance(camp_payload, dict) else None
+            ) or []
+            for camp in campaigns:
+                if not isinstance(camp, dict):
+                    continue
+                biz = camp.get("business")
+                if (
+                    isinstance(biz, dict)
+                    and biz.get("id") is not None
+                    and str(biz.get("id")) != business_id
+                ):
+                    continue
+                cid = str(camp.get("id") or "").strip()
+                if cid:
+                    found_models[cid] = str(camp.get("placementType") or "UNKNOWN")
+            pager = camp_payload.get("pager") if isinstance(camp_payload, dict) else None
+            pages_count = int(pager.get("pagesCount") or 1) if isinstance(pager, dict) else 1
+            if page >= pages_count or not campaigns:
+                break
+            page += 1
+
+        if not saw_campaigns_list:
+            return CheckResult("yandex_market", True, f"status={status}")
+        missing = [cid for cid in cids if cid not in found_models]
+        if missing:
+            return CheckResult(
+                "yandex_market",
+                False,
+                f"campaigns not found in business {business_id}: {', '.join(missing)}",
+            )
+        summary = ", ".join(f"{cid}:{found_models[cid]}" for cid in cids)
+        return CheckResult("yandex_market", True, f"status={status} ({summary})")
     except Exception as exc:
         return CheckResult("yandex_market", False, _as_error_detail(exc))
 
@@ -306,7 +361,9 @@ def main() -> int:
         )
     if configured("OZON_PERF_CLIENT_ID", "OZON_PERF_CLIENT_SECRET"):
         results.append(_check_ozon_perf(args.timeout_seconds))
-    if configured("YM_API_KEY", "YM_BUSINESS_ID", "YM_CAMPAIGN_ID"):
+    if configured("YM_API_KEY", "YM_BUSINESS_ID") and (
+        configured("YM_CAMPAIGN_ID") or configured("YM_CAMPAIGN_IDS")
+    ):
         results.append(_check_yandex_market(args.timeout_seconds))
     if not results and not marketplace_issues:
         print("No supported marketplace API smoke checks configured; skipped.")

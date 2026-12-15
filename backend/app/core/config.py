@@ -11,6 +11,7 @@ from common.env_validation import (
     STRICT_ENVIRONMENTS,
     collect_backend_startup_issues,
     configured_credential,
+    parse_ym_campaign_ids,
     raise_for_issues,
 )
 from common.file_secrets import load_file_secrets
@@ -115,6 +116,7 @@ class Settings(BaseSettings):
     ym_api_key_reviews: str = Field(default="", alias="YM_API_KEY_REVIEWS")
     ym_business_id: str = Field(default="", alias="YM_BUSINESS_ID")
     ym_campaign_id: str = Field(default="", alias="YM_CAMPAIGN_ID")
+    ym_campaign_ids_raw: str = Field(default="", alias="YM_CAMPAIGN_IDS")
     ym_account_id: str = Field(default="", alias="YM_ACCOUNT_ID")
     ym_stock_mode: str = Field(
         default="grouped", alias="YM_STOCK_MODE", pattern="^(grouped|partner)$"
@@ -158,6 +160,7 @@ class Settings(BaseSettings):
         "ym_api_key_reviews",
         "ym_business_id",
         "ym_campaign_id",
+        "ym_campaign_ids_raw",
         mode="before",
     )
     @classmethod
@@ -167,6 +170,14 @@ class Settings(BaseSettings):
     @property
     def is_strict_env(self) -> bool:
         return self.app_env.strip().casefold() in STRICT_ENVIRONMENTS
+
+    @property
+    def ym_campaign_ids(self) -> tuple[str, ...]:
+        raw = self.ym_campaign_id or self.ym_campaign_ids_raw
+        try:
+            return parse_ym_campaign_ids(raw)
+        except ValueError:
+            return ()
 
     @property
     def authenticated_redis_url(self) -> str:

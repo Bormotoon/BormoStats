@@ -15,6 +15,7 @@ from app.models.organization import (
     ShopAccountCreate,
     ShopAccountUpdate,
 )
+from app.services.marketplace_credentials import connections as load_marketplace_connections
 from app.services.organization_service import OrganizationService
 from fastapi import APIRouter, Depends, HTTPException, status
 from redis import Redis
@@ -184,6 +185,17 @@ def create_shop_account(
             ).result_rows
             if managed and str(managed[0][0]) != org_id:
                 raise HTTPException(status_code=409, detail="managed account cannot be reassigned")
+            if getattr(settings, "webhook_secret_key", ""):
+                conn = load_marketplace_connections(ch, settings).get(body.marketplace)
+                if (
+                    conn is not None
+                    and conn.source == "managed"
+                    and body.account_id in conn.account_ids
+                    and conn.organization_id != org_id
+                ):
+                    raise HTTPException(
+                        status_code=409, detail="managed account cannot be reassigned"
+                    )
             account = _svc(ch).create_shop_account(body, organization_id=org_id)
         finally:
             try:

@@ -95,7 +95,10 @@ def _has_env_credentials(marketplace: str) -> bool:
         return bool(
             configured_credential(os.getenv("YM_API_KEY"))
             and configured_credential(os.getenv("YM_BUSINESS_ID"))
-            and configured_credential(os.getenv("YM_CAMPAIGN_ID"))
+            and (
+                configured_credential(os.getenv("YM_CAMPAIGN_ID"))
+                or configured_credential(os.getenv("YM_CAMPAIGN_IDS"))
+            )
         )
     return False
 

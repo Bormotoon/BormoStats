@@ -2,8 +2,12 @@
 
 from __future__ import annotations
 
+import re
 from collections.abc import Mapping, Sequence
 from typing import Any
+
+MAX_YM_CAMPAIGNS = 20
+_YM_SPLIT_RE = re.compile(r"[,;\s]+")
 
 PLACEHOLDER_VALUES = frozenset(
     {
@@ -69,6 +73,47 @@ def configured_credential(value: str | None) -> str:
     return "" if is_placeholder(value) else _normalized(value)
 
 
+def parse_ym_campaign_ids(raw: str | None) -> tuple[str, ...]:
+    """Parse 1..20 positive numeric Yandex Market campaign IDs, preserving order."""
+    text = (raw or "").strip()
+    if not text:
+        return ()
+    tokens = [part for part in _YM_SPLIT_RE.split(text) if part]
+    deduped: list[str] = []
+    seen: set[str] = set()
+    for token in tokens:
+        if not token.isascii() or not token.isdigit() or int(token) <= 0:
+            raise ValueError("YM_CAMPAIGN_ID entries must be positive numeric identifiers")
+        if token not in seen:
+            seen.add(token)
+            deduped.append(token)
+    if len(deduped) > MAX_YM_CAMPAIGNS:
+        raise ValueError(f"YM_CAMPAIGN_ID supports at most {MAX_YM_CAMPAIGNS} campaigns")
+    return tuple(deduped)
+
+
+def normalize_ym_campaign_ids(raw: str | None) -> str:
+    """Return canonical comma-separated Yandex Market campaign IDs."""
+    return ",".join(parse_ym_campaign_ids(raw))
+
+
+def _ym_campaign_raw(env: Mapping[str, str | None]) -> str:
+    return configured_credential(env.get("YM_CAMPAIGN_ID")) or configured_credential(
+        env.get("YM_CAMPAIGN_IDS")
+    )
+
+
+def _ym_campaign_validation_issue(env: Mapping[str, str | None]) -> str | None:
+    raw = _ym_campaign_raw(env)
+    if not raw:
+        return None
+    try:
+        parse_ym_campaign_ids(raw)
+    except ValueError as exc:
+        return str(exc)
+    return None
+
+
 MARKETPLACE_SOURCE_LABELS = {
     "ozon_seller": ("ozon", "Ozon Seller"),
     "ozon_performance": ("ozon", "Ozon Performance"),
@@ -79,8 +124,14 @@ MARKETPLACE_SOURCE_LABELS = {
 def collect_marketplace_warnings(env: Mapping[str, str | None]) -> list[dict[str, Any]]:
     """Return structured warnings for partially configured marketplace integrations."""
     warnings: list[dict[str, Any]] = []
+    effective_env = dict(env)
+    if not configured_credential(effective_env.get("YM_CAMPAIGN_ID")):
+        fallback_cids = configured_credential(effective_env.get("YM_CAMPAIGN_IDS"))
+        if fallback_cids:
+            effective_env["YM_CAMPAIGN_ID"] = fallback_cids
+
     for name, keys in MARKETPLACE_CREDENTIAL_GROUPS.items():
-        present = [key for key in keys if configured_credential(env.get(key))]
+        present = [key for key in keys if configured_credential(effective_env.get(key))]
         if present and len(present) != len(keys):
             missing = [key for key in keys if key not in present]
             source, label = MARKETPLACE_SOURCE_LABELS.get(name, (name, name))
@@ -90,9 +141,14 @@ def collect_marketplace_warnings(env: Mapping[str, str | None]) -> list[dict[str
                 msg = f"{label} ({source}): не заданы обязательные параметры {', '.join(missing)}"
             warnings.append({"source": source, "group": name, "missing": missing, "message": msg})
     # Secondary YM keys (pricing / reviews) require base YM business & campaign IDs.
-    if any(configured_credential(env.get(k)) for k in ("YM_API_KEY_PRICING", "YM_API_KEY_REVIEWS")):
+    if any(
+        configured_credential(effective_env.get(k))
+        for k in ("YM_API_KEY_PRICING", "YM_API_KEY_REVIEWS")
+    ):
         missing_ym = [
-            k for k in ("YM_BUSINESS_ID", "YM_CAMPAIGN_ID") if not configured_credential(env.get(k))
+            k
+            for k in ("YM_BUSINESS_ID", "YM_CAMPAIGN_ID")
+            if not configured_credential(effective_env.get(k))
         ]
         if missing_ym:
             warnings.append(
@@ -106,6 +162,16 @@ def collect_marketplace_warnings(env: Mapping[str, str | None]) -> list[dict[str
                     ),
                 }
             )
+    ym_issue = _ym_campaign_validation_issue(effective_env)
+    if ym_issue:
+        warnings.append(
+            {
+                "source": "ym",
+                "group": "yandex_market",
+                "missing": ["YM_CAMPAIGN_ID"],
+                "message": f"Яндекс Маркет (ym): {ym_issue}",
+            }
+        )
     return warnings
 
 
@@ -171,6 +237,10 @@ def collect_backend_startup_issues(env: Mapping[str, str | None]) -> list[str]:
     if is_placeholder(env.get("ADMIN_API_KEY")):
         issues.append("ADMIN_API_KEY must be set to a strong non-placeholder value")
 
+    ym_issue = _ym_campaign_validation_issue(env)
+    if ym_issue:
+        issues.append(ym_issue)
+
     return issues
 
 
@@ -180,6 +250,10 @@ def collect_worker_startup_issues(env: Mapping[str, str | None]) -> list[str]:
 
     if (env.get("YM_STOCK_MODE") or "grouped") not in {"grouped", "partner"}:
         issues.append("YM_STOCK_MODE must be grouped or partner")
+
+    ym_issue = _ym_campaign_validation_issue(env)
+    if ym_issue:
+        issues.append(ym_issue)
 
     return issues
 
@@ -206,6 +280,10 @@ def collect_bootstrap_issues(env: Mapping[str, str | None]) -> list[str]:
     issues.extend(_collect_shared_secret_issues(env))
     if (env.get("YM_STOCK_MODE") or "grouped") not in {"grouped", "partner"}:
         issues.append("YM_STOCK_MODE must be grouped or partner")
+
+    ym_issue = _ym_campaign_validation_issue(env)
+    if ym_issue:
+        issues.append(ym_issue)
 
     return issues
 
