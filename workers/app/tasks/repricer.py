@@ -46,6 +46,7 @@ from __future__ import annotations
 
 from collections import Counter
 from collections.abc import Callable
+from contextlib import ExitStack
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Any
@@ -487,7 +488,7 @@ def ozon_old_price(snap: PriceSnapshot, new_price: float) -> float:
 def price_executor(
     wb: WbActionsClient,
     ozon: OzonActionsClient,
-    ym: YmActionsClient,
+    ym: YmActionsClient | None,
     rule: PriceRule,
     snap: PriceSnapshot,
     action: PlannedAction,
@@ -515,7 +516,12 @@ def price_executor(
             old_price=ozon_old_price(snap, price),
             min_price=action.after_value,
         )
-    if rule.marketplace == "ym" and ym.configured and action.target_type == TARGET_PRICE:
+    if (
+        rule.marketplace == "ym"
+        and ym is not None
+        and ym.configured
+        and action.target_type == TARGET_PRICE
+    ):
         return lambda: ym.set_prices([(rule.product_id, action.after_value)])
     return None
 
@@ -528,19 +534,40 @@ def repricer_evaluate_rules() -> dict[str, object]:
     client = get_ch_client()
     stats: Counter[str] = Counter()
     try:
-        with (
-            lock_scope(get_redis_client(), source="repricer", account_id="all", ttl_seconds=900),
-            WbActionsClient(prices_token=credentials.value("WB_TOKEN_PRICES")) as wb,
-            OzonActionsClient(
-                client_id=credentials.value("OZON_CLIENT_ID"),
-                api_key=credentials.value("OZON_API_KEY"),
-            ) as ozon,
-            YmActionsClient(
-                api_key=credentials.value("YM_API_KEY_PRICING") or credentials.value("YM_API_KEY"),
-                business_id=credentials.value("YM_BUSINESS_ID"),
-                campaign_id=credentials.value("YM_CAMPAIGN_ID"),
-            ) as ym,
-        ):
+        with ExitStack() as stack:
+            stack.enter_context(
+                lock_scope(get_redis_client(), source="repricer", account_id="all", ttl_seconds=900)
+            )
+            wb = stack.enter_context(
+                WbActionsClient(prices_token=credentials.value("WB_TOKEN_PRICES"))
+            )
+            ozon = stack.enter_context(
+                OzonActionsClient(
+                    client_id=credentials.value("OZON_CLIENT_ID"),
+                    api_key=credentials.value("OZON_API_KEY"),
+                )
+            )
+            ym_api_key = credentials.value("YM_API_KEY_PRICING") or credentials.value("YM_API_KEY")
+            ym_business_id = credentials.value("YM_BUSINESS_ID")
+            ym_clients: dict[str, YmActionsClient] = {}
+
+            def _ym_for_account(account_id: str) -> YmActionsClient | None:
+                try:
+                    target_cid = credentials.campaign_id_for("ym", account_id)
+                except KeyError:
+                    return None
+                if not target_cid:
+                    return None
+                if target_cid not in ym_clients:
+                    ym_clients[target_cid] = stack.enter_context(
+                        YmActionsClient(
+                            api_key=ym_api_key,
+                            business_id=ym_business_id,
+                            campaign_id=target_cid,
+                        )
+                    )
+                return ym_clients[target_cid]
+
             budget = max_actions_per_run()
             for rule in fetch_active_rules(client):
                 if not credentials.permits(rule.marketplace, rule.account_id, rule.organization_id):
@@ -573,7 +600,10 @@ def repricer_evaluate_rules() -> dict[str, object]:
                     if not action.dry_run and budget <= 0:
                         stats["deferred"] += 1
                         continue
-                    executor = price_executor(wb, ozon, ym, rule, snap, action)
+                    ym_client = (
+                        _ym_for_account(rule.account_id) if rule.marketplace == "ym" else None
+                    )
+                    executor = price_executor(wb, ozon, ym_client, rule, snap, action)
                     status = execute_action(client, action, executor)
                     stats[status] += 1
                     if status in (STATUS_APPLIED, STATUS_FAILED):

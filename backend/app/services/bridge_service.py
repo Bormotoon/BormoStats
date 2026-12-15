@@ -1056,6 +1056,7 @@ class BridgeService:
         items: list[dict[str, Any]],
         *,
         marketplace: str | None = None,
+        account_id: str | None = None,
         transport: httpx.BaseTransport | None = None,
     ) -> dict[str, Any]:
         _, peer_url, secrets_dict = self._require_active_peer()
@@ -1065,7 +1066,7 @@ class BridgeService:
             for mp in targets:
                 entry: dict[str, Any] = {
                     "marketplace": mp,
-                    "account_id": str(item.get("account_id") or "default"),
+                    "account_id": str(item.get("account_id") or account_id or "default"),
                     "offer_id": str(item["sku"]),
                     "target_qty": int(item["stock"]),
                 }

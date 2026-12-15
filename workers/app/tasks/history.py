@@ -38,7 +38,7 @@ LOGGER = logging.getLogger(__name__)
 
 WB_ACCOUNT_ID = os.getenv("WB_ACCOUNT_ID", "default")
 OZON_ACCOUNT_ID = os.getenv("OZON_ACCOUNT_ID", "default")
-YM_ACCOUNT_ID = os.getenv("YM_ACCOUNT_ID") or os.getenv("YM_CAMPAIGN_ID") or "default"
+YM_ACCOUNT_ID = os.getenv("YM_ACCOUNT_ID") or "default"
 PRODUCT_IGNORE_ENV = "HISTORY_PRODUCT_IGNORE_PATHS"
 # a token without the catalogue scope answers 401/403; that must not fail the whole snapshot
 _WB_SCOPE_STATUSES = {401, 403}
@@ -176,44 +176,62 @@ def ozon_catalog_snapshot(account_id: str = OZON_ACCOUNT_ID) -> dict[str, Any]:
 
 @shared_task(name="tasks.history.ym_catalog_snapshot")
 @credentials.marketplace_task("ym")
-def ym_catalog_snapshot(account_id: str = YM_ACCOUNT_ID) -> dict[str, Any]:
+def ym_catalog_snapshot(account_id: str | None = None) -> dict[str, Any]:
     api_key = credentials.value("YM_API_KEY")
     business_id = credentials.value("YM_BUSINESS_ID")
     if not api_key or not business_id:
         return {"status": "skipped", "reason": "missing Yandex Market credentials"}
 
-    def build() -> tuple[dict[str, dict[str, Any]], tuple[str, ...]]:
-        with YmClient(api_key) as ym:
-            mappings = ym.offer_mappings(business_id)
-            prices = (
-                ym.offer_prices(credentials.value("YM_CAMPAIGN_ID"))
-                if credentials.value("YM_CAMPAIGN_ID")
-                else []
-            )
-        docs: dict[str, dict[str, Any]] = {}
-        price_by_offer = {str(row.get("offerId") or ""): row for row in prices}
-        for row in mappings:
-            mapping = row.get("mapping") if isinstance(row.get("mapping"), dict) else row
-            mapping = mapping if isinstance(mapping, dict) else {}
-            offer = row.get("offer") or mapping.get("offer")
-            offer = offer if isinstance(offer, dict) else {}
-            key = str(offer.get("offerId") or row.get("offerId") or "")
-            if not key:
-                continue
-            docs[key] = {
-                "offer": offer,
-                "market": mapping.get("market", mapping),
-                "price": price_by_offer.get(key),
-            }
-        return docs, ()
+    targets = credentials.ym_targets(account_id=account_id)
+    if not targets:
+        aid = account_id or credentials.primary_account_id("ym", YM_ACCOUNT_ID)
+        targets = [("", aid)]
 
-    return _commit_catalogue(
-        task_name="tasks.history.ym_catalog_snapshot",
-        source="ym_catalog",
-        marketplace="ym",
-        account_id=account_id,
-        build=build,
+    shared_mappings: list[dict[str, Any]] | None = None
+
+    def run_target(cid: str, aid: str) -> dict[str, Any]:
+        def build() -> tuple[dict[str, dict[str, Any]], tuple[str, ...]]:
+            nonlocal shared_mappings
+            with YmClient(api_key) as ym:
+                if shared_mappings is None:
+                    shared_mappings = ym.offer_mappings(business_id)
+                mappings = shared_mappings
+                prices = ym.offer_prices(cid) if cid else []
+            docs: dict[str, dict[str, Any]] = {}
+            price_by_offer = {str(row.get("offerId") or ""): row for row in prices}
+            for row in mappings:
+                mapping = row.get("mapping") if isinstance(row.get("mapping"), dict) else row
+                mapping = mapping if isinstance(mapping, dict) else {}
+                offer = row.get("offer") or mapping.get("offer")
+                offer = offer if isinstance(offer, dict) else {}
+                key = str(offer.get("offerId") or row.get("offerId") or "")
+                if not key:
+                    continue
+                docs[key] = {
+                    "offer": offer,
+                    "market": mapping.get("market", mapping),
+                    "price": price_by_offer.get(key),
+                }
+            return docs, ()
+
+        return _commit_catalogue(
+            task_name="tasks.history.ym_catalog_snapshot",
+            source="ym_catalog",
+            marketplace="ym",
+            account_id=aid,
+            build=build,
+        )
+
+    if len(targets) == 1:
+        return run_target(targets[0][0], targets[0][1])
+    results = {aid: run_target(cid, aid) for cid, aid in targets}
+    statuses = {str(r.get("status") or "failed") for r in results.values()}
+    overall = (
+        "success"
+        if statuses == {"success"}
+        else ("skipped" if statuses == {"skipped"} else "partial")
     )
+    return {"status": overall, "accounts": results}
 
 
 @shared_task(name="tasks.history.backfill_raw_archive")

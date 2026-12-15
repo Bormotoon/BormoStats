@@ -19,7 +19,7 @@ from app.models.integrations import (
     WebhookSubscriptionUpdate,
     WebhookSubscriptionWithSecret,
 )
-from app.services.marketplace_credentials import scoped_settings
+from app.services.marketplace_credentials import connections, scoped_settings
 from app.services.task_queue import send_task
 from clickhouse_connect.driver import Client
 
@@ -66,7 +66,10 @@ class IntegrationsService:
     # -- Stock Update ------------------------------------------------------------
 
     def push_stock(
-        self, items: list[StockUpdateItem], marketplace: str | None = None
+        self,
+        items: list[StockUpdateItem],
+        marketplace: str | None = None,
+        account_id: str | None = None,
     ) -> list[StockUpdateResult]:
         from app.services.bridge_service import BridgeService, _parse_sync_options
 
@@ -82,6 +85,7 @@ class IntegrationsService:
                     bridge.delegate_fbs_stock_to_sklad(
                         [item.model_dump() for item in items],
                         marketplace=marketplace,
+                        account_id=account_id,
                     )
                     delegated_results = [
                         StockUpdateResult(marketplace=mp, success=True) for mp in targets
@@ -102,7 +106,7 @@ class IntegrationsService:
                 )
                 return delegated_results
 
-        cfg, _ = scoped_settings(self._ch, self._settings, self._org)
+        cfg, snapshots = scoped_settings(self._ch, self._settings, self._org)
         # Keep the original cached settings untouched; this service is per request.
         resolved = IntegrationsService(self._ch, cfg, self._org)
         results: list[StockUpdateResult] = []
@@ -119,7 +123,9 @@ class IntegrationsService:
         if marketplace is None or marketplace == "ozon":
             results.append(resolved._push_ozon_stock(items))
         if marketplace is None or marketplace == "ym":
-            results.append(resolved._push_ym_stock(items))
+            results.append(
+                resolved._push_ym_stock(items, account_id=account_id, ym_conn=snapshots.get("ym"))
+            )
         self.emit_event(
             "stock.update.completed",
             {
@@ -189,7 +195,12 @@ class IntegrationsService:
             )
         return StockUpdateResult(marketplace="ozon", success=True)
 
-    def _push_ym_stock(self, items: list[StockUpdateItem]) -> StockUpdateResult:
+    def _push_ym_stock(
+        self,
+        items: list[StockUpdateItem],
+        account_id: str | None = None,
+        ym_conn: Any = None,
+    ) -> StockUpdateResult:
         settings = self._settings
         if not settings.marketplace_actions_enabled:
             return StockUpdateResult(
@@ -197,11 +208,82 @@ class IntegrationsService:
                 success=False,
                 errors=["Отправка на маркетплейсы отключена на сервере"],
             )
-        account_id = settings.ym_account_id or settings.ym_campaign_id or "default"
+        if ym_conn is None:
+            try:
+                ym_conn = connections(self._ch, settings).get("ym")
+            except Exception:
+                ym_conn = None
+
+        if (
+            not settings.ym_api_key
+            or not settings.ym_business_id
+            or not (settings.ym_campaign_id or (ym_conn is not None and ym_conn.campaign_ids))
+        ):
+            return StockUpdateResult(
+                marketplace="ym",
+                success=False,
+                errors=["YM_API_KEY or YM_CAMPAIGN_ID not configured"],
+            )
+
+        conn_accounts = (
+            list(ym_conn.account_ids) if ym_conn is not None and ym_conn.account_ids else []
+        )
+        if not conn_accounts:
+            fallback_aid = settings.ym_account_id or settings.ym_campaign_id or "default"
+            conn_accounts = [fallback_aid]
+
+        placement_by_aid: dict[str, str] = {}
+        try:
+            for aid, ctype in self._ch.query(
+                "SELECT account_id, campaign_type FROM raw_ym_campaigns FINAL"
+                " WHERE account_id IN {aids:Array(String)}",
+                parameters={"aids": conn_accounts},
+            ).result_rows:
+                if aid and ctype:
+                    placement_by_aid[str(aid)] = str(ctype).upper()
+        except Exception:
+            pass
+
+        if account_id:
+            if ym_conn is not None and not ym_conn.permits(account_id, self._org):
+                return StockUpdateResult(
+                    marketplace="ym",
+                    success=False,
+                    errors=["Yandex account is not available to this organization"],
+                )
+            resolved_aid = account_id
+        elif len(conn_accounts) == 1:
+            resolved_aid = conn_accounts[0]
+        else:
+            non_fby = [
+                aid for aid in conn_accounts if placement_by_aid.get(aid, "").upper() != "FBY"
+            ]
+            if len(non_fby) == 1:
+                resolved_aid = non_fby[0]
+            else:
+                return StockUpdateResult(
+                    marketplace="ym",
+                    success=False,
+                    errors=[
+                        "Подключено несколько кампаний Яндекс Маркета; выберите конкретный "
+                        "магазин (account_id) для обновления остатков"
+                    ],
+                )
+
+        if placement_by_aid.get(resolved_aid, "").upper() == "FBY":
+            return StockUpdateResult(
+                marketplace="ym",
+                success=False,
+                errors=[
+                    "Остатки FBY управляются складами Яндекс Маркета; выберите "
+                    "кампанию FBS/DBS/Express"
+                ],
+            )
+
         accounts = self._ch.query(
             "SELECT count() FROM dim_account FINAL WHERE marketplace = 'ym' "
             "AND account_id = {aid:String} AND organization_id = {oid:String}",
-            parameters={"aid": account_id, "oid": self._org},
+            parameters={"aid": resolved_aid, "oid": self._org},
         )
         if not accounts.result_rows or not accounts.result_rows[0][0]:
             return StockUpdateResult(
@@ -209,19 +291,25 @@ class IntegrationsService:
                 success=False,
                 errors=["Yandex account is not available to this organization"],
             )
-        if not settings.ym_api_key or not settings.ym_business_id or not settings.ym_campaign_id:
-            return StockUpdateResult(
-                marketplace="ym",
-                success=False,
-                errors=["YM_API_KEY or YM_CAMPAIGN_ID not configured"],
-            )
+
+        target_cid = settings.ym_campaign_id
+        if ym_conn is not None and ym_conn.campaign_ids:
+            try:
+                target_cid = ym_conn.campaign_id_for(resolved_aid)
+            except KeyError:
+                return StockUpdateResult(
+                    marketplace="ym",
+                    success=False,
+                    errors=["Yandex account is not available to this organization"],
+                )
+
         errors: list[str] = []
         stock_mode = getattr(settings, "ym_stock_mode", "grouped")
         if stock_mode == "partner":
             warehouses = self._ch.query(
                 "SELECT DISTINCT warehouse_id FROM raw_ym_stocks FINAL"
                 " WHERE account_id = {aid:String}",
-                parameters={"aid": account_id},
+                parameters={"aid": resolved_aid},
             ).result_rows
             owned_warehouse_ids = {int(row[0]) for row in warehouses}
             by_warehouse: dict[int, list[tuple[str, int]]] = defaultdict(list)
@@ -239,7 +327,7 @@ class IntegrationsService:
             with YmActionsClient(
                 api_key=settings.ym_api_key,
                 business_id=settings.ym_business_id,
-                campaign_id=settings.ym_campaign_id,
+                campaign_id=target_cid,
                 stock_mode=stock_mode,
             ) as client:
                 for warehouse_id, stocks in by_warehouse.items():
@@ -277,7 +365,7 @@ class IntegrationsService:
             with YmActionsClient(
                 api_key=settings.ym_api_key,
                 business_id=settings.ym_business_id,
-                campaign_id=settings.ym_campaign_id,
+                campaign_id=target_cid,
                 stock_mode=stock_mode,
             ) as client:
                 result = client.set_stocks(0, stocks_all)

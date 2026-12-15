@@ -167,14 +167,25 @@ def _fill_ym_names(ch: Any, account_id: str, rows: list[dict[str, Any]]) -> None
     )
     if not ids or not hasattr(ch, "query"):
         return
+    ym_accounts = list(credentials.account_ids("ym")) if credentials.campaign_ids("ym") else []
+    aids = list(dict.fromkeys([*ym_accounts, account_id]))
     try:
-        found = ch.query(
-            "SELECT product_id, anyLast(offer_id), anyLast(title) FROM dim_product FINAL"
-            " WHERE marketplace = 'ym' AND account_id = {aid:String}"
-            " AND (product_id IN {ids:Array(String)} OR offer_id IN {ids:Array(String)})"
-            " GROUP BY product_id",
-            parameters={"aid": account_id, "ids": ids},
-        ).result_rows
+        if len(aids) == 1:
+            found = ch.query(
+                "SELECT product_id, anyLast(offer_id), anyLast(title) FROM dim_product FINAL"
+                " WHERE marketplace = 'ym' AND account_id = {aid:String}"
+                " AND (product_id IN {ids:Array(String)} OR offer_id IN {ids:Array(String)})"
+                " GROUP BY product_id",
+                parameters={"aid": aids[0], "ids": ids},
+            ).result_rows
+        else:
+            found = ch.query(
+                "SELECT product_id, anyLast(offer_id), anyLast(title) FROM dim_product FINAL"
+                " WHERE marketplace = 'ym' AND account_id IN {aids:Array(String)}"
+                " AND (product_id IN {ids:Array(String)} OR offer_id IN {ids:Array(String)})"
+                " GROUP BY product_id",
+                parameters={"aids": aids, "ids": ids},
+            ).result_rows
     except Exception:
         return
     by_product = {str(pid): (str(offer or ""), str(title or "")) for pid, offer, title in found}
@@ -355,12 +366,7 @@ def sync_reviews() -> dict[str, object]:
                 ("ozon", credentials.account_id("ozon", OZON_ACCOUNT_ID), collect_ozon),
                 (
                     "ym",
-                    credentials.account_id(
-                        "ym",
-                        credentials.value("YM_ACCOUNT_ID")
-                        or credentials.value("YM_CAMPAIGN_ID")
-                        or "default",
-                    ),
+                    credentials.primary_account_id("ym"),
                     collect_ym,
                 ),
             ):

@@ -6,7 +6,7 @@ import hashlib
 import json
 from collections import defaultdict
 from datetime import UTC, date, datetime
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation
 from typing import Any
 from zoneinfo import ZoneInfo
 
@@ -888,6 +888,23 @@ _SERVICE_SHEET_SPEC: dict[str, tuple[str, str]] = {
 }
 
 
+def _normalize_report_cid(val: Any) -> str:
+    s = str(val or "").strip()
+    if not s:
+        return ""
+    if s.isdigit():
+        return s
+    try:
+        dec = Decimal(s)
+        if dec.is_finite() and dec == dec.to_integral_value():
+            return str(int(dec))
+    except InvalidOperation, ValueError:
+        pass
+    if s.endswith(".0") and s[:-2].isdigit():
+        return s[:-2]
+    return s
+
+
 def parse_united_marketplace_services(
     sheets: dict[str, list[dict[str, Any]]], run_id: str, account_id: str
 ) -> list[dict[str, Any]]:
@@ -909,7 +926,17 @@ def parse_united_marketplace_services(
             order_raw = _first(rec, "orderId", "Номер заказа или отгрузки", "Номер заказа")
             order_id = _int(order_raw) or None
             offer_id = str(_first(rec, "offerId", "shopSku", "Ваш SKU", "SKU") or "").strip()
-            campaign_id = str(_first(rec, "campaignId", "Номер кампании") or "").strip()
+            raw_cid = _first(
+                rec,
+                "campaignId",
+                "partnerId",
+                "saleCampaignId",
+                "SALE_CAMPAIGN_ID",
+                "Номер кампании",
+                "ID магазина",
+                "ID магазинов",
+            )
+            campaign_id = _normalize_report_cid(raw_cid)
             rec_type = str(_first(rec, "recordType", "Тип записи") or "Начисление").strip()
             day_raw = _first(
                 rec,

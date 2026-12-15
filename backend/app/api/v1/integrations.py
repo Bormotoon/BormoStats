@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from typing import Annotated
+from typing import Annotated, Any
 
 from app.api.errors import API_ERROR_RESPONSES
 from app.core.auth import AdminAuth, AuthContext, ManagerAuth, MarketplaceExecuteAuth, ViewerAuth
@@ -42,24 +42,60 @@ def stock_update(
     settings: SettingsDependency,
     auth: MarketplaceExecuteAuth,
     marketplace: str | None = Query(default=None, pattern=r"^(wb|ozon|ym)$"),
+    account_id: str | None = Query(default=None, max_length=64),
 ) -> list[StockUpdateResult]:
     if not settings.marketplace_actions_enabled:
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
             detail="marketplace actions are disabled",
         )
-    return _svc(ch, settings, auth).push_stock(body, marketplace)
+    return _svc(ch, settings, auth).push_stock(body, marketplace, account_id=account_id)
 
 
 @router.get("/stock/config")
 def stock_config(
     ch: ChClientDependency, settings: SettingsDependency, auth: ManagerAuth
-) -> dict[str, str]:
-    settings, _ = scoped_settings(ch, settings, auth.organization_id)
+) -> dict[str, Any]:
+    resolved_settings, snapshots = scoped_settings(ch, settings, auth.organization_id)
+    ym_conn = snapshots.get("ym")
+    ym_accounts: list[dict[str, Any]] = []
+    if (
+        ym_conn is not None
+        and ym_conn.available
+        and ym_conn.account_ids
+        and ym_conn.permits(ym_conn.account_ids[0], auth.organization_id)
+    ):
+        placement_by_aid: dict[str, str] = {}
+        try:
+            for aid, ctype in ch.query(
+                "SELECT account_id, campaign_type FROM raw_ym_campaigns FINAL"
+                " WHERE account_id IN {aids:Array(String)}",
+                parameters={"aids": list(ym_conn.account_ids)},
+            ).result_rows:
+                if aid and ctype:
+                    placement_by_aid[str(aid)] = str(ctype).upper()
+        except Exception:
+            pass
+        for cid in ym_conn.campaign_ids:
+            aid = ym_conn.account_id_for(cid)
+            ptype = placement_by_aid.get(aid, "")
+            ym_accounts.append(
+                {
+                    "account_id": aid,
+                    "campaign_id": cid,
+                    "placement_type": ptype,
+                    "stock_push_supported": ptype != "FBY",
+                }
+            )
     return {
-        "ym_stock_mode": settings.ym_stock_mode,
-        "ym_campaign_id": settings.ym_campaign_id,
-        "ym_account_id": settings.ym_account_id or settings.ym_campaign_id or "default",
+        "ym_stock_mode": resolved_settings.ym_stock_mode,
+        "ym_campaign_id": resolved_settings.ym_campaign_id,
+        "ym_account_id": (
+            resolved_settings.ym_account_id
+            or (ym_conn.account_id if ym_conn and ym_conn.available else "")
+            or "default"
+        ),
+        "ym_accounts": ym_accounts,
     }
 
 

@@ -18,7 +18,7 @@ from app.models.reviews import (
     ReviewTemplate,
     ReviewTemplateCreate,
 )
-from app.services.marketplace_credentials import scoped_settings
+from app.services.marketplace_credentials import connections, scoped_settings
 from app.services.tenancy import account_scope_sql
 from clickhouse_connect.driver import Client
 
@@ -112,8 +112,26 @@ class ReviewService:
             where.append("r.marketplace = {mp:String}")
             params["mp"] = marketplace
         if account_id:
-            where.append("r.account_id = {aid:String}")
-            params["aid"] = account_id
+            if marketplace == "ym":
+                try:
+                    ym_conn = connections(self._ch, self._settings).get("ym")
+                except Exception:
+                    ym_conn = None
+                if (
+                    ym_conn is not None
+                    and ym_conn.available
+                    and ym_conn.permits(account_id, self._org)
+                    and ym_conn.account_ids
+                    and account_id != ym_conn.account_ids[0]
+                ):
+                    where.append("r.account_id IN {aids:Array(String)}")
+                    params["aids"] = [account_id, ym_conn.account_ids[0]]
+                else:
+                    where.append("r.account_id = {aid:String}")
+                    params["aid"] = account_id
+            else:
+                where.append("r.account_id = {aid:String}")
+                params["aid"] = account_id
         if status == "unanswered":
             where.append(f"NOT {_ANSWERED}")
         elif status == "answered":
