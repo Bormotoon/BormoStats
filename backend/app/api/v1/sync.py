@@ -18,6 +18,7 @@ router = APIRouter(prefix="/sync", tags=["sync"], responses=API_ERROR_RESPONSES)
 
 class SyncRunRequest(BaseModel):
     marketplace: str = "ym"
+    account_id: str | None = None
     datasets: list[str] = Field(default_factory=list)
     date_from: date | None = None
     date_to: date | None = None
@@ -51,10 +52,11 @@ def sync_status(
     auth: ViewerAuth,
     request: Request,
     marketplace: str = "ym",
+    account_id: str | None = None,
 ) -> dict[str, Any]:
     return SyncService(
         ch, settings, auth.organization_id, _redis_from_request(request, settings)
-    ).status(marketplace=marketplace)
+    ).status(marketplace=marketplace, account_id=account_id)
 
 
 @router.post("/run")
@@ -69,6 +71,7 @@ def run_sync(
         ch, settings, auth.organization_id, _redis_from_request(request, settings)
     ).run_sync(
         marketplace=payload.marketplace,
+        account_id=payload.account_id,
         datasets=payload.datasets,
         date_from=payload.date_from,
         date_to=payload.date_to,

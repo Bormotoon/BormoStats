@@ -320,7 +320,7 @@ class ArticleEconomicsService:
         ozon_accounts = [aid for mp, aid in accounts if mp == "ozon"]
         ozon_finance_days: dict[str, set[date]] = defaultdict(set)
         ozon_finance_rows_by_acc: dict[str, int] = defaultdict(int)
-        ozon_sales_loaded = False
+        ozon_sales_loaded_by_acc: set[str] = set()
         ozon_ads_loaded = False
         if ozon_accounts:
             ozon_params = {**params, "ozon_accounts": ozon_accounts}
@@ -606,16 +606,30 @@ class ArticleEconomicsService:
 
             # Check Ozon sales presence (for missing finance diagnostics)
             try:
-                ozon_sales_cnt = self.ch.query(
-                    "SELECT count() FROM stg_sales FINAL"
-                    " WHERE marketplace = 'ozon' AND account_id IN {ozon_accounts:Array(String)}"
-                    " AND day BETWEEN {start:Date} AND {stop:Date}",
-                    parameters=ozon_params,
-                ).result_rows
-                if ozon_sales_cnt and int(ozon_sales_cnt[0][0] or 0) > 0:
-                    ozon_sales_loaded = True
+                if len(ozon_accounts) == 1:
+                    ozon_sales_cnt = self.ch.query(
+                        "SELECT count() FROM stg_sales FINAL"
+                        " WHERE marketplace = 'ozon'"
+                        " AND account_id IN {ozon_accounts:Array(String)}"
+                        " AND day BETWEEN {start:Date} AND {stop:Date}",
+                        parameters=ozon_params,
+                    ).result_rows
+                    if ozon_sales_cnt and int(ozon_sales_cnt[0][0] or 0) > 0:
+                        ozon_sales_loaded_by_acc.add(ozon_accounts[0])
+                else:
+                    ozon_sales_rows = self.ch.query(
+                        "SELECT DISTINCT account_id FROM stg_sales FINAL"
+                        " WHERE marketplace = 'ozon'"
+                        " AND account_id IN {ozon_accounts:Array(String)}"
+                        " AND day BETWEEN {start:Date} AND {stop:Date}",
+                        parameters=ozon_params,
+                    ).result_rows
+                    for row in ozon_sales_rows:
+                        if row and row[0]:
+                            ozon_sales_loaded_by_acc.add(str(row[0]))
             except Exception:
                 pass
+            ozon_sales_loaded = bool(ozon_sales_loaded_by_acc)
 
             # Reconcile Ozon with mrt_finance_daily & check completeness
             ozon_finance_status = "complete"
@@ -666,7 +680,7 @@ class ArticleEconomicsService:
                 )
                 raw_fin_rows = ozon_finance_rows_by_acc.get(aid_val, 0)
                 if raw_fin_rows == 0 and fin_days == 0:
-                    if eng.raw_total != ZERO or ozon_sales_loaded:
+                    if eng.raw_total != ZERO or aid_val in ozon_sales_loaded_by_acc:
                         reconciliation_unavailable_accounts.append(f"ozon:{aid_val}")
                         if ozon_finance_status == "complete":
                             ozon_finance_status = "missing"
@@ -713,7 +727,7 @@ class ArticleEconomicsService:
             wb_params = {**params, "wb_accounts": wb_accounts}
             wb_report_days: dict[str, set[date]] = defaultdict(set)
             wb_fallback_net_by_acc: dict[str, Decimal] = defaultdict(lambda: ZERO)
-            wb_sales_loaded = False
+            wb_sales_loaded_by_acc: set[str] = set()
             wb_ads_loaded = False
 
             wb_sql = (
@@ -808,8 +822,8 @@ class ArticleEconomicsService:
                         wb_sales_sql,
                         parameters={**wb_params, "missing_days": missing_wb_days},
                     ).named_results():
-                        wb_sales_loaded = True
                         aid_val = str(r["account_id"])
+                        wb_sales_loaded_by_acc.add(aid_val)
                         day_val = r["day"]
                         if isinstance(day_val, str):
                             day_val = date.fromisoformat(day_val[:10])
@@ -949,7 +963,7 @@ class ArticleEconomicsService:
                 covered_days_count = len(wb_report_days.get(aid_val, set()))
                 # Rule 1: Missing realization report -> never reconcile against 0
                 if covered_days_count == 0 and fin_days == 0:
-                    if eng.raw_total != ZERO or wb_sales_loaded:
+                    if eng.raw_total != ZERO or aid_val in wb_sales_loaded_by_acc:
                         reconciliation_unavailable_accounts.append(f"wb:{aid_val}")
                         if wb_finance_status == "complete":
                             wb_finance_status = "missing"
@@ -1080,7 +1094,7 @@ class ArticleEconomicsService:
 
             for aid in wb_accounts:
                 linked_ads_by_key[("wb", aid)] = wb_ads_linked_by_acc[aid]
-            wb_orders_loaded = wb_sales_loaded or any(wb_report_days.values())
+            wb_orders_loaded = bool(wb_sales_loaded_by_acc) or any(wb_report_days.values())
             source_coverage["wb"] = {
                 "orders": "loaded" if wb_orders_loaded else "missing",
                 "finance": wb_finance_status,
@@ -1094,6 +1108,7 @@ class ArticleEconomicsService:
         ym_finance_error_msg: str | None = None
         ym_ads_loaded = False
         ym_orders_loaded = False
+        ym_orders_loaded_by_acc: set[str] = set()
         ym_unattributed_ops: dict[str, dict[str, Decimal]] = defaultdict(
             lambda: defaultdict(lambda: ZERO)
         )
@@ -1413,8 +1428,8 @@ class ArticleEconomicsService:
             ym_period_order_ids: set[str] = set()
             try:
                 for r in self.ch.query(ym_sales_sql, parameters=ym_params).named_results():
-                    ym_orders_loaded = True
                     aid_val = str(r["account_id"])
+                    ym_orders_loaded_by_acc.add(aid_val)
                     oid_val = str(r.get("order_id") or "").strip()
                     off_val = str(r.get("offer_id") or "").strip()
                     pid_val = str(r.get("product_id") or "").strip()
@@ -1461,6 +1476,7 @@ class ArticleEconomicsService:
                         "article_economics_ym_order_items_unavailable", accounts=ym_accounts
                     )
 
+            ym_orders_loaded = bool(ym_orders_loaded_by_acc)
             ym_params["period_order_ids"] = (
                 sorted(ym_period_order_ids) if ym_period_order_ids else [""]
             )
@@ -2241,7 +2257,7 @@ class ArticleEconomicsService:
                 if raw_fin_rows == 0 and fin_days == 0:
                     if (
                         eng.raw_total != ZERO
-                        or ym_orders_loaded
+                        or aid_val in ym_orders_loaded_by_acc
                         or aid_val in ym_services_loaded_by_acc
                     ):
                         reconciliation_unavailable_accounts.append(f"ym:{aid_val}")

@@ -5,7 +5,9 @@ from __future__ import annotations
 import contextlib
 import json
 import uuid
+from collections import defaultdict
 from datetime import UTC, date, datetime
+from types import MappingProxyType
 from typing import Any
 
 import structlog
@@ -213,6 +215,18 @@ class SyncService:
         self._org = organization_id
         self._redis = redis_client
 
+    _STATUS_SEVERITY: MappingProxyType[str, int] = MappingProxyType(
+        {
+            "failed": 5,
+            "rate_limited": 4,
+            "partial": 3,
+            "running": 2,
+            "queued": 2,
+            "not_run": 1,
+            "completed": 0,
+        }
+    )
+
     def _build_marketplace_status(
         self,
         marketplace: str,
@@ -220,11 +234,17 @@ class SyncService:
         last_success_by_task: dict[str, str],
         *,
         finance_empty_with_orders: bool = False,
+        runs_by_task_account: dict[tuple[str, str], dict[str, Any]] | None = None,
+        mp_accounts: list[str] | None = None,
+        account_id: str | None = None,
     ) -> dict[str, Any]:
         catalog = DATASETS_BY_MARKETPLACE[marketplace]
         datasets_out: list[dict[str, Any]] = []
         mandatory_statuses: list[str] = []
         all_statuses: list[str] = []
+        accounts_list = [account_id] if account_id else (mp_accounts or [])
+        by_acc_map = runs_by_task_account or {}
+
         for ds_key, cfg in catalog.items():
             task_name = cfg["task"]
             candidates = [
@@ -234,17 +254,81 @@ class SyncService:
                 task_name.replace("_backfill_days", "_roll"),
                 task_name.replace("_backfill_days", ""),
             ]
+            per_acc_runs: list[tuple[str, dict[str, Any]]] = []
+            if len(accounts_list) > 1 and not account_id:
+                for aid in accounts_list:
+                    acc_latest = next(
+                        (by_acc_map[(c, aid)] for c in candidates if (c, aid) in by_acc_map),
+                        None,
+                    )
+                    if acc_latest is not None:
+                        per_acc_runs.append((aid, acc_latest))
+                    else:
+                        per_acc_runs.append(
+                            (
+                                aid,
+                                {
+                                    "run_id": None,
+                                    "status": "not_run",
+                                    "started_at": None,
+                                    "finished_at": None,
+                                    "rows_ingested": 0,
+                                    "message": "",
+                                    "meta": {},
+                                },
+                            )
+                        )
+
             latest = next((runs_by_task[c] for c in candidates if c in runs_by_task), None)
             last_ok = next(
                 (last_success_by_task[c] for c in candidates if last_success_by_task.get(c)),
                 None,
             )
-            st = latest["status"] if latest else "not_run"
-            meta = latest["meta"] if latest else {}
-            rows_ingested = latest["rows_ingested"] if latest else 0
-            err_msg = (
-                latest["message"] if latest and st in {"failed", "rate_limited", "partial"} else ""
-            )
+            latest_for_dates: dict[str, Any] | None
+            if len(per_acc_runs) > 1:
+                worst_aid, worst_run = max(
+                    per_acc_runs,
+                    key=lambda item: self._STATUS_SEVERITY.get(str(item[1]["status"]), 1),
+                )
+                st = worst_run["status"]
+                meta = worst_run["meta"]
+                seen_run_ids: set[str] = set()
+                rows_ingested = 0
+                for _, r in per_acc_runs:
+                    rid = str(r.get("run_id") or "")
+                    if rid:
+                        if rid in seen_run_ids:
+                            continue
+                        seen_run_ids.add(rid)
+                    rows_ingested += int(r["rows_ingested"])
+                err_msg = (
+                    f"{worst_aid}: {worst_run['message']}"
+                    if st in {"failed", "rate_limited", "partial"} and worst_run.get("message")
+                    else ""
+                )
+                latest_for_dates = worst_run
+            else:
+                st = latest["status"] if latest else "not_run"
+                meta = latest["meta"] if latest else {}
+                rows_ingested = latest["rows_ingested"] if latest else 0
+                err_msg = (
+                    latest["message"]
+                    if latest and st in {"failed", "rate_limited", "partial"}
+                    else ""
+                )
+                latest_for_dates = latest
+
+            if isinstance(meta.get("accounts"), dict) and not account_id:
+                for sub_aid, sub_info in meta["accounts"].items():
+                    if not isinstance(sub_info, dict):
+                        continue
+                    sub_st = _map_task_status(str(sub_info.get("status") or ""))
+                    if self._STATUS_SEVERITY.get(sub_st, 1) > self._STATUS_SEVERITY.get(st, 1):
+                        st = sub_st
+                        if sub_info.get("error") or sub_info.get("reason"):
+                            detail = sub_info.get("error") or sub_info.get("reason")
+                            err_msg = f"{sub_aid}: {detail}"
+
             st_label = STATUS_LABELS_RU.get(st, st)
             if (
                 ds_key == "finance"
@@ -260,23 +344,36 @@ class SyncService:
             all_statuses.append(st)
             if cfg["mandatory"]:
                 mandatory_statuses.append(st)
-            datasets_out.append(
-                {
-                    "dataset": ds_key,
-                    "label": cfg["label"],
-                    "status": st,
-                    "status_label": st_label,
-                    "period_from": meta.get("completed_from") or meta.get("from"),
-                    "period_to": meta.get("completed_to") or meta.get("to"),
-                    "started_at": latest["started_at"] if latest else None,
-                    "finished_at": latest["finished_at"] if latest else None,
-                    "rows_ingested": rows_ingested,
-                    "last_success_at": last_ok,
-                    "next_retry_at": meta.get("next_retry_at"),
-                    "error_message": err_msg,
-                    "run_id": latest["run_id"] if latest else None,
-                }
-            )
+            ds_entry: dict[str, Any] = {
+                "dataset": ds_key,
+                "label": cfg["label"],
+                "status": st,
+                "status_label": st_label,
+                "period_from": meta.get("completed_from") or meta.get("from"),
+                "period_to": meta.get("completed_to") or meta.get("to"),
+                "started_at": latest_for_dates["started_at"] if latest_for_dates else None,
+                "finished_at": latest_for_dates["finished_at"] if latest_for_dates else None,
+                "rows_ingested": rows_ingested,
+                "last_success_at": last_ok,
+                "next_retry_at": meta.get("next_retry_at"),
+                "error_message": err_msg,
+                "run_id": latest_for_dates["run_id"] if latest_for_dates else None,
+            }
+            if per_acc_runs:
+                ds_entry["accounts"] = [
+                    {
+                        "account_id": aid,
+                        "status": r["status"],
+                        "status_label": STATUS_LABELS_RU.get(r["status"], r["status"]),
+                        "rows_ingested": r["rows_ingested"],
+                        "finished_at": r["finished_at"],
+                        "error_message": r["message"]
+                        if r["status"] in {"failed", "rate_limited", "partial"}
+                        else "",
+                    }
+                    for aid, r in per_acc_runs
+                ]
+            datasets_out.append(ds_entry)
 
         incomplete_datasets = [
             d["label"] for d in datasets_out if d["status"] in {"rate_limited", "partial", "failed"}
@@ -302,18 +399,28 @@ class SyncService:
             "datasets": datasets_out,
         }
 
-    def status(self, marketplace: str = "ym") -> dict[str, Any]:
+    def status(self, marketplace: str = "ym", account_id: str | None = None) -> dict[str, Any]:
         if marketplace not in DATASETS_BY_MARKETPLACE:
             raise ValueError(f"Неподдерживаемый маркетплейс: {marketplace}")
         org_account_ids: set[str] = set()
+        mp_accounts_map: dict[str, list[str]] = defaultdict(list)
         with contextlib.suppress(Exception):
             acc_rows = self._ch.query(
-                "SELECT account_id FROM dim_account FINAL WHERE organization_id = {oid:String}",
+                "SELECT marketplace, account_id FROM dim_account FINAL"
+                " WHERE organization_id = {oid:String}",
                 parameters={"oid": self._org},
             ).result_rows
-            org_account_ids = {str(r[0]) for r in acc_rows}
+            for row in acc_rows:
+                if len(row) >= 2:
+                    mp_val, aid_val = str(row[0]), str(row[1])
+                    org_account_ids.add(aid_val)
+                    if aid_val not in mp_accounts_map[mp_val]:
+                        mp_accounts_map[mp_val].append(aid_val)
+                elif len(row) == 1:
+                    org_account_ids.add(str(row[0]))
 
         runs_by_task: dict[str, dict[str, Any]] = {}
+        runs_by_task_account: dict[tuple[str, str], dict[str, Any]] = {}
         last_success_by_task: dict[str, str] = {}
         try:
             rows = self._ch.query(
@@ -337,19 +444,38 @@ class SyncService:
                 meta_aid = (
                     str(meta.get("account_id") or "").strip() if isinstance(meta, dict) else ""
                 )
-                if meta_aid and meta_aid not in org_account_ids:
+                meta_aids: list[str] = []
+                if isinstance(meta, dict):
+                    if isinstance(meta.get("account_ids"), list):
+                        meta_aids.extend(
+                            str(a).strip() for a in meta["account_ids"] if str(a).strip()
+                        )
+                    if isinstance(meta.get("accounts"), dict):
+                        meta_aids.extend(str(a).strip() for a in meta["accounts"] if str(a).strip())
+                if meta_aid and meta_aid not in meta_aids:
+                    meta_aids.insert(0, meta_aid)
+                if meta_aids and not any(a in org_account_ids for a in meta_aids):
+                    continue
+                if account_id and meta_aids and account_id not in meta_aids:
                     continue
                 tname_s = str(tname)
+                entry = {
+                    "run_id": str(rid),
+                    "status": _map_task_status(str(st)),
+                    "started_at": str(st_at) if st_at else None,
+                    "finished_at": str(fin_at) if fin_at else None,
+                    "rows_ingested": int(r_cnt or 0),
+                    "message": _sanitize_error(str(msg or "")),
+                    "meta": meta,
+                }
                 if tname_s not in runs_by_task:
-                    runs_by_task[tname_s] = {
-                        "run_id": str(rid),
-                        "status": _map_task_status(str(st)),
-                        "started_at": str(st_at) if st_at else None,
-                        "finished_at": str(fin_at) if fin_at else None,
-                        "rows_ingested": int(r_cnt or 0),
-                        "message": _sanitize_error(str(msg or "")),
-                        "meta": meta,
-                    }
+                    runs_by_task[tname_s] = entry
+                for aid_key in meta_aids:
+                    if (
+                        aid_key in org_account_ids
+                        and (tname_s, aid_key) not in runs_by_task_account
+                    ):
+                        runs_by_task_account[(tname_s, aid_key)] = entry
                 if str(st) in {"success", "completed"} and tname_s not in last_success_by_task:
                     last_success_by_task[tname_s] = str(fin_at) if fin_at else ""
         except Exception:
@@ -391,7 +517,11 @@ class SyncService:
             runs_by_task,
             last_success_by_task,
             finance_empty_with_orders=finance_empty_by_mp.get(marketplace, False),
+            runs_by_task_account=runs_by_task_account,
+            mp_accounts=mp_accounts_map.get(marketplace, []),
+            account_id=account_id,
         )
+        selected_status["accounts"] = mp_accounts_map.get(marketplace, [])
         summary = {}
         for mp_code in DATASETS_BY_MARKETPLACE:
             mp_res = (
@@ -402,6 +532,8 @@ class SyncService:
                     runs_by_task,
                     last_success_by_task,
                     finance_empty_with_orders=finance_empty_by_mp.get(mp_code, False),
+                    runs_by_task_account=runs_by_task_account,
+                    mp_accounts=mp_accounts_map.get(mp_code, []),
                 )
             )
             summary[mp_code] = {
@@ -433,6 +565,7 @@ class SyncService:
         self,
         *,
         marketplace: str,
+        account_id: str | None = None,
         datasets: list[str],
         date_from: date | None = None,
         date_to: date | None = None,
@@ -469,7 +602,9 @@ class SyncService:
                 cfg = catalog[ds]
                 if cfg["backfill"]:
                     any_backfill_selected = True
-                lock_key = f"sync:run:{self._org}:{mp_code}:{ds}:{resolved_days}"
+                lock_key = (
+                    f"sync:run:{self._org}:{mp_code}:{account_id or 'all'}:{ds}:{resolved_days}"
+                )
                 existing_run_id = None
                 if self._redis is not None:
                     try:
@@ -498,6 +633,8 @@ class SyncService:
                     continue
 
                 task_kwargs: dict[str, Any] = {"days": resolved_days} if cfg["backfill"] else {}
+                if account_id:
+                    task_kwargs["account_id"] = account_id
                 if cfg["backfill"] and date_from is not None:
                     task_kwargs["date_from"] = date_from.isoformat()
                 if cfg["backfill"] and date_to is not None:

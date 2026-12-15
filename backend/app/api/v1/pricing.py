@@ -80,7 +80,10 @@ def import_targets(
     auth: AdminAuth,
 ) -> TargetPriceImportResult:
     """Desired buyer prices of one marketplace from ``article;price`` lines of a spreadsheet."""
-    return _svc(ch, auth).import_targets(body.marketplace, body.text)
+    svc = _svc(ch, auth)
+    if body.account_id is not None:
+        return svc.import_targets(body.marketplace, body.text, account_id=body.account_id)
+    return svc.import_targets(body.marketplace, body.text)
 
 
 @router.get("/status")
@@ -104,7 +107,12 @@ def keep_prices(
                 detail="marketplace actions are disabled; rule must remain dry-run",
             )
         ensure_scope(auth, Scope.execute_marketplace, "disable dry-run")
-    rules = _svc(ch, auth).keep_prices(body.marketplace, body.keep)
+    svc = _svc(ch, auth)
+    rules = (
+        svc.keep_prices(body.marketplace, body.keep, account_id=body.account_id)
+        if body.account_id is not None
+        else svc.keep_prices(body.marketplace, body.keep)
+    )
     return KeepPricesResult(
         rules=rules, marketplace_actions_enabled=settings.marketplace_actions_enabled
     )

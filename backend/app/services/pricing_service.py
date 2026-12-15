@@ -94,7 +94,7 @@ class PricingService:
             " ON r.marketplace = p.marketplace AND r.account_id = p.account_id"
             " AND r.product_id = p.offer_id"
             f"{clause}"
-            " ORDER BY p.offer_id, p.marketplace LIMIT 20000",
+            " ORDER BY p.offer_id, p.marketplace, p.account_id LIMIT 20000",
             params,
             settings={"join_use_nulls": 1},
         )
@@ -107,12 +107,12 @@ class PricingService:
             "SELECT p.offer_id AS offer_id,"
             " anyIf(p.title, p.title IS NOT NULL) AS title,"
             " anyIf(p.image_url, p.image_url IS NOT NULL) AS image_url,"
-            " anyIf(p.seller_price, p.marketplace = 'wb') AS wb_seller_price,"
-            " anyIf(p.buyer_price, p.marketplace = 'wb') AS wb_buyer_price,"
-            " anyIf(p.seller_price, p.marketplace = 'ozon') AS ozon_seller_price,"
-            " anyIf(p.buyer_price, p.marketplace = 'ozon') AS ozon_buyer_price,"
-            " anyIf(p.seller_price, p.marketplace = 'ym') AS ym_seller_price,"
-            " anyIf(p.buyer_price, p.marketplace = 'ym') AS ym_buyer_price,"
+            " argMinIf(p.seller_price, p.account_id, p.marketplace = 'wb') AS wb_seller_price,"
+            " argMinIf(p.buyer_price, p.account_id, p.marketplace = 'wb') AS wb_buyer_price,"
+            " argMinIf(p.seller_price, p.account_id, p.marketplace = 'ozon') AS ozon_seller_price,"
+            " argMinIf(p.buyer_price, p.account_id, p.marketplace = 'ozon') AS ozon_buyer_price,"
+            " argMinIf(p.seller_price, p.account_id, p.marketplace = 'ym') AS ym_seller_price,"
+            " argMinIf(p.buyer_price, p.account_id, p.marketplace = 'ym') AS ym_buyer_price,"
             " uniqExactIf(p.account_id, p.marketplace = 'wb') AS on_wb,"
             " uniqExactIf(p.account_id, p.marketplace = 'ozon') AS on_ozon,"
             " uniqExactIf(p.account_id, p.marketplace = 'ym') AS on_ym"
@@ -228,9 +228,11 @@ class PricingService:
         ).result_rows
         return str(rows[0][0]) if rows else None
 
-    def _latest_rules(self, marketplace: str) -> dict[tuple[str, str], PriceRule]:
+    def _latest_rules(
+        self, marketplace: str, account_id: str | None = None
+    ) -> dict[tuple[str, str], PriceRule]:
         """The newest rule of each card (account, article) of the marketplace."""
-        clause, params = self._scope("r", marketplace, None)
+        clause, params = self._scope("r", marketplace, account_id)
         rows = query_dicts(self._ch, f"{_LATEST_RULES}{clause} ORDER BY r.updated_at", params)
         latest: dict[tuple[str, str], PriceRule] = {}
         for r in rows:
@@ -240,16 +242,20 @@ class PricingService:
             latest[(rule.account_id, rule.product_id)] = rule
         return latest
 
-    def import_targets(self, marketplace: str, text: str) -> TargetPriceImportResult:
+    def import_targets(
+        self, marketplace: str, text: str, account_id: str | None = None
+    ) -> TargetPriceImportResult:
         """Desired buyer prices of one marketplace from ``article;price`` lines.
 
         A card's latest rule is updated (it keeps its live / simulation state); a card without
         one gets a new rule in simulation. Articles with no card on the marketplace are listed.
         """
+        if account_id:
+            ensure_account_access(self._ch, self._org, marketplace, account_id)
         prices, errors = parse_article_table(text, "цена")
         if not prices:
             return TargetPriceImportResult(imported=0, errors=errors)
-        clause, params = self._scope("p", marketplace, None)
+        clause, params = self._scope("p", marketplace, account_id)
         cards = query_dicts(
             self._ch,
             "SELECT DISTINCT p.account_id AS account_id, p.offer_id AS offer_id"
@@ -257,7 +263,7 @@ class PricingService:
             " AND p.offer_id IN {offers:Array(String)}",
             {**params, "offers": list(prices)},
         )
-        existing = self._latest_rules(marketplace)
+        existing = self._latest_rules(marketplace, account_id=account_id)
         now = utc_now()
         rules: list[PriceRule] = []
         for card in cards:
@@ -301,12 +307,14 @@ class PricingService:
             updated=sorted(found),
         )
 
-    def keep_prices(self, marketplace: str, keep: bool) -> int:
+    def keep_prices(self, marketplace: str, keep: bool, account_id: str | None = None) -> int:
         """Switch every desired-price rule of the marketplace live (``keep``) or to simulation."""
+        if account_id:
+            ensure_account_access(self._ch, self._org, marketplace, account_id)
         now = utc_now()
         rules = [
             rule.model_copy(update={"dry_run": not keep, "is_active": True, "updated_at": now})
-            for rule in self._latest_rules(marketplace).values()
+            for rule in self._latest_rules(marketplace, account_id=account_id).values()
             if rule.mode == "buyer_price" and rule.target_price > 0
         ]
         RepricerService(self._ch, self._org).write_rules(rules)

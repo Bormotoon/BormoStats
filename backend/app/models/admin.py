@@ -68,6 +68,7 @@ class BackfillRequest(BaseModel):
     marketplace: BackfillMarketplace
     dataset: BackfillDataset
     days: int = Field(default=14, ge=1, le=730)
+    account_id: str | None = Field(default=None, max_length=64)
 
     @model_validator(mode="after")
     def validate_target(self) -> BackfillRequest:

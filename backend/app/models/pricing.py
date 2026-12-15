@@ -127,6 +127,7 @@ class TargetPriceImport(BaseModel):
     """Rows ``article;desired price`` of one marketplace, from a spreadsheet."""
 
     marketplace: str = Field(pattern=r"^(wb|ozon|ym)$")
+    account_id: str | None = Field(default=None, pattern=ACCOUNT_ID_PATTERN)
     text: str = Field(min_length=1, max_length=2_000_000)
 
 
@@ -145,6 +146,7 @@ class KeepPrices(BaseModel):
     """Keep the desired prices of a marketplace live (``keep``) or only simulate them."""
 
     marketplace: str = Field(pattern=r"^(wb|ozon|ym)$")
+    account_id: str | None = Field(default=None, pattern=ACCOUNT_ID_PATTERN)
     keep: bool
 
 

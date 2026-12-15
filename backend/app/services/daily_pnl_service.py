@@ -258,10 +258,17 @@ class DailyPnlService:
         total_sales_revenue = Decimal(0)
         total_returns_amount = Decimal(0)
         total_payout_after_comm = Decimal(0)
+        sales_keys: set[tuple[str, str, str]] = set()
         for r in self.ch.query(sql, parameters=params).named_results():
             day_str = str(r["day"])
             mp_str = str(r["marketplace"])
             aid_str = str(r["account_id"])
+            if start.isoformat() <= day_str <= stop.isoformat() and (
+                Decimal(str(r.get("qty") or 0)) != Decimal(0)
+                or Decimal(str(r.get("sales_revenue") or 0)) != Decimal(0)
+                or Decimal(str(r.get("returns_amount") or 0)) != Decimal(0)
+            ):
+                sales_keys.add((day_str, mp_str, aid_str))
             target = rows[(day_str, mp_str, aid_str)]
             for k in ("qty", "cogs"):
                 target[k] += Decimal(str(r[k]))
@@ -551,6 +558,7 @@ class DailyPnlService:
         ]
         covered_in_period = sorted(d for d in requested_day_strs if d in fin_days)
         missing_in_period = [d for d in requested_day_strs if d not in fin_days]
+        missing_account_fin_keys = sorted(k for k in sales_keys if k not in fin_keys)
         total_fin_rev = sum(
             (rows[(d, mp, aid)]["revenue"] for d in requested_day_strs for mp, aid in accounts),
             Decimal(0),
@@ -569,7 +577,7 @@ class DailyPnlService:
             and total_sales_revenue > Decimal(0)
         ):
             finance_status = "missing"
-        elif missing_in_period:
+        elif missing_in_period or missing_account_fin_keys:
             finance_status = "partial"
 
         if finance_status != "complete":
@@ -642,10 +650,15 @@ class DailyPnlService:
                 for k in ("revenue", "net_accrued", "cogs", "ads", "buyer", "tax", "qty")
             }
             result["external"] = external[day] if accounts else Decimal(0)
-            day_has_finance = day in fin_days and not (
-                result["revenue"] == Decimal(0)
-                and result["net_accrued"] == Decimal(0)
-                and total_sales_revenue > Decimal(0)
+            day_sales_keys = [k for k in sales_keys if k[0] == day]
+            day_has_finance = (
+                day in fin_days
+                and all(k in fin_keys for k in day_sales_keys)
+                and not (
+                    result["revenue"] == Decimal(0)
+                    and result["net_accrued"] == Decimal(0)
+                    and total_sales_revenue > Decimal(0)
+                )
             )
             if day_has_finance or (result["cogs"] == Decimal(0) and result["qty"] == Decimal(0)):
                 # net_accrued already includes every marketplace charge, including ads.

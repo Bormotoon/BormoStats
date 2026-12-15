@@ -42,6 +42,7 @@ def parse_args() -> argparse.Namespace:
         choices=["sales", "orders", "funnel", "postings", "finance", "balance", "ads", "build"],
     )
     parser.add_argument("--days", type=int, default=14)
+    parser.add_argument("--account-id", default=None, help="Optional marketplace account_id")
     return parser.parse_args()
 
 
@@ -58,11 +59,13 @@ def main() -> int:
         )
 
     url = f"{args.base_url.rstrip('/')}/api/v1/admin/backfill"
-    payload = {
+    payload: dict[str, object] = {
         "marketplace": args.marketplace,
         "dataset": args.dataset,
         "days": args.days,
     }
+    if args.account_id:
+        payload["account_id"] = args.account_id
 
     with httpx.Client(timeout=30.0) as client:
         response = client.post(url, json=payload, headers={"X-API-Key": args.api_key})

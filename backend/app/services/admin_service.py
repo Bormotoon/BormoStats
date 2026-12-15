@@ -154,25 +154,30 @@ class AdminService:
         }
         task_name = mapping[(payload.marketplace.value, payload.dataset.value)]
         use_kwargs = payload.marketplace.value == "ozon" and payload.dataset.value == "ads"
+        task_kwargs: dict[str, Any] = {"days": payload.days} if use_kwargs else {}
+        if payload.account_id:
+            task_kwargs["account_id"] = payload.account_id
         return self._queue_task(
             action="backfill",
             task_name=task_name,
             args=[] if use_kwargs else [payload.days],
-            kwargs={"days": payload.days} if use_kwargs else {},
+            kwargs=task_kwargs,
             audit=audit,
-            parameters=payload.model_dump(mode="json"),
+            parameters=payload.model_dump(mode="json", exclude_none=True),
         )
 
     def queue_ym_backfill_chain(
         self, payload: BackfillRequest, audit: AdminRequestContext
     ) -> ActionQueueResponse:
         if payload.marketplace.value == "ym":
+            task_kwargs = {"account_id": payload.account_id} if payload.account_id else {}
             return self._queue_task(
                 action="backfill_pipeline",
                 task_name="tasks.ym_collect.ym_backfill_pipeline",
                 args=[payload.dataset.value, payload.days],
+                kwargs=task_kwargs,
                 audit=audit,
-                parameters=payload.model_dump(mode="json"),
+                parameters=payload.model_dump(mode="json", exclude_none=True),
             )
         return self.queue_backfill(payload, audit)
 
