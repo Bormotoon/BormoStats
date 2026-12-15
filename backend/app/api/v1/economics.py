@@ -24,6 +24,7 @@ def economics(
     calc_version: Literal["v2", "legacy"] = Query(default="v2"),
     eaeu_mode: Literal["exclude", "confirmed", "preliminary"] = Query(default="confirmed"),
     ad_mode: Literal["strict", "disabled"] = Query(default="strict"),
+    fulfillment_model: str | None = Query(default=None, pattern=r"^(fbo|fbs|dbs)$"),
 ) -> dict[str, Any]:
     stop = date_to or datetime.now(ZoneInfo("Europe/Moscow")).date()
     start = date_from or stop - timedelta(days=29)
@@ -37,6 +38,7 @@ def economics(
         calc_version=calc_version,
         eaeu_mode=eaeu_mode,
         ad_mode=ad_mode,
+        fulfillment_model=fulfillment_model or "",
     )
 
 
@@ -62,6 +64,7 @@ def economics_operations(
     ] = Query(default="all"),
     eaeu_mode: Literal["exclude", "confirmed", "preliminary"] = Query(default="confirmed"),
     ad_mode: Literal["strict", "disabled"] = Query(default="strict"),
+    fulfillment_model: str | None = Query(default=None, pattern=r"^(fbo|fbs|dbs)$"),
 ) -> dict[str, Any]:
     stop = date_to or datetime.now(ZoneInfo("Europe/Moscow")).date()
     start = date_from or stop - timedelta(days=29)
@@ -76,4 +79,5 @@ def economics_operations(
         bucket=bucket,
         eaeu_mode=eaeu_mode,
         ad_mode=ad_mode,
+        fulfillment_model=fulfillment_model or "",
     )

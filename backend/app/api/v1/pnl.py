@@ -15,7 +15,7 @@ from app.models.pnl import (
 )
 from app.services.daily_pnl_service import DailyPnlService
 from app.services.pnl_service import PnlService
-from fastapi import APIRouter, HTTPException, status
+from fastapi import APIRouter, HTTPException, Query, status
 
 router = APIRouter(prefix="/pnl", tags=["pnl"], responses=API_ERROR_RESPONSES)
 
@@ -32,8 +32,15 @@ def get_pnl(
     date_to: date | None = None,
     marketplace: Literal["ozon", "wb", "ym"] | None = None,
     account_id: str = "",
+    fulfillment_model: str | None = Query(default=None, pattern=r"^(fbo|fbs|dbs)$"),
 ) -> list[PnlRow]:
-    return _svc(ch, auth).get_pnl(date_from, date_to, marketplace or "", account_id)
+    return _svc(ch, auth).get_pnl(
+        date_from,
+        date_to,
+        marketplace or "",
+        account_id,
+        fulfillment_model=fulfillment_model or "",
+    )
 
 
 @router.get("/expenses")
@@ -49,13 +56,14 @@ def daily_pnl(
     date_to: date | None = None,
     marketplace: Literal["ozon", "wb", "ym"] | None = None,
     account_id: str = "",
+    fulfillment_model: str | None = Query(default=None, pattern=r"^(fbo|fbs|dbs)$"),
 ) -> dict[str, Any]:
     stop = date_to or datetime.now(ZoneInfo("Europe/Moscow")).date()
     start = date_from or stop - timedelta(days=29)
     if start > stop or (stop - start).days > 730:
         raise HTTPException(status_code=422, detail="Выберите период не более 730 дней")
     return DailyPnlService(ch, auth.organization_id).build(
-        start, stop, marketplace or "", account_id
+        start, stop, marketplace or "", account_id, fulfillment_model=fulfillment_model or ""
     )
 
 

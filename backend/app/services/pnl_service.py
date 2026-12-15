@@ -22,6 +22,7 @@ from clickhouse_connect.driver import Client
 from fastapi import HTTPException
 
 from common.article_economics import AccrualEconomics
+from common.fulfillment import expand_fulfillment_filter
 from common.pnl_tax import is_tax_applicable, tax_amount
 
 _EXP_COLUMNS: tuple[tuple[str, str], ...] = (
@@ -142,11 +143,22 @@ class PnlService:
         date_to: date | None = None,
         marketplace: str = "",
         account_id: str = "",
+        fulfillment_model: str = "",
     ) -> list[PnlRow]:
+        allowed_models = expand_fulfillment_filter(fulfillment_model)
+        query_params: dict[str, Any] = {"oid": self._org}
+        model_filter = ""
+        if allowed_models:
+            model_filter = (
+                " AND marketplace != '' AND fulfillment_model IN {allowed_models:Array(String)}"
+            )
+            query_params["allowed_models"] = list(allowed_models)
         rows = self._ch.query(
-            f"SELECT {_PNL_COLS} FROM mrt_pnl_monthly FINAL"
-            " WHERE organization_id = {oid:String} ORDER BY month DESC, marketplace",
-            parameters={"oid": self._org},
+            f"SELECT {_PNL_AGG_COLS} FROM mrt_pnl_monthly AS m FINAL"
+            f" WHERE m.organization_id = {{oid:String}}{model_filter}"
+            " GROUP BY m.month, m.organization_id, m.marketplace, m.account_id"
+            " ORDER BY m.month DESC, m.marketplace",
+            parameters=query_params,
             settings=PARTITION_LOCAL_FINAL,
         )
         result = [_row_to_pnl(r) for r in rows.named_results()]
@@ -185,16 +197,19 @@ class PnlService:
                 )
             )
         ]
-        self._apply_financing(result)
-        self._apply_cis(result)
-        self._apply_finance_completeness(result)
+        self._apply_financing(result, allowed_models)
+        if not allowed_models:
+            self._apply_cis(result)
+        self._apply_finance_completeness(result, allowed_models)
         if os.getenv(
             "PNL_REALIZATION_TAX_ENABLED", "false"
         ).lower() == "true" and self._org == os.getenv("PNL_TAX_ORGANIZATION_ID", "default"):
-            self._apply_realization_tax(result)
+            self._apply_realization_tax(result, allowed_models)
         return result
 
-    def _apply_finance_completeness(self, rows: list[PnlRow]) -> None:
+    def _apply_finance_completeness(
+        self, rows: list[PnlRow], allowed_models: tuple[str, ...] = ()
+    ) -> None:
         """Prevent false 0 revenue and phantom loss when mrt_finance_daily is missing."""
         incomplete_rows = [
             r
@@ -208,16 +223,22 @@ class PnlService:
             return
         sales_by_key: dict[tuple[str, str, str], float] = {}
         try:
+            sales_params: dict[str, Any] = {
+                "accts": sorted({(r.marketplace, r.account_id) for r in incomplete_rows})
+            }
+            sales_model_filter = ""
+            if allowed_models:
+                sales_model_filter = " AND fulfillment_model IN {allowed_models:Array(String)}"
+                sales_params["allowed_models"] = list(allowed_models)
             sales_rows = self._ch.query(
                 "SELECT formatDateTime(toStartOfMonth(day), '%Y-%m') AS m,"
                 " marketplace, account_id,"
                 " sumIf(price_gross * qty, is_return = 0) AS sales_rev"
                 " FROM stg_sales FINAL"
                 " WHERE (marketplace, account_id) IN {accts:Array(Tuple(String, String))}"
+                f"{sales_model_filter}"
                 " GROUP BY m, marketplace, account_id",
-                parameters={
-                    "accts": sorted({(r.marketplace, r.account_id) for r in incomplete_rows})
-                },
+                parameters=sales_params,
             ).named_results()
             for sr in sales_rows:
                 sales_by_key[(str(sr["m"])[:7], str(sr["marketplace"]), str(sr["account_id"]))] = (
@@ -255,17 +276,23 @@ class PnlService:
             row.net_profit_rub = None
             row.margin_pct = 0.0
 
-    def _apply_financing(self, rows: list[PnlRow]) -> None:
+    def _apply_financing(self, rows: list[PnlRow], allowed_models: tuple[str, ...] = ()) -> None:
         accounts = sorted({r.account_id for r in rows if r.marketplace == "ozon"})
         if not accounts:
             return
+        fin_params: dict[str, Any] = {"accounts": accounts}
+        model_filter = ""
+        if allowed_models:
+            model_filter = " AND fulfillment_model IN {allowed_models:Array(String)}"
+            fin_params["allowed_models"] = list(allowed_models)
         amounts = self._ch.query(
             "SELECT toStartOfMonth(day) AS month, account_id,"
             " -sum(details['loans_and_factoring']) AS adjustment"
             " FROM mrt_finance_daily FINAL WHERE marketplace='ozon'"
             " AND account_id IN {accounts:Array(String)}"
+            f"{model_filter}"
             " GROUP BY month, account_id",
-            parameters={"accounts": accounts},
+            parameters=fin_params,
         ).named_results()
         by_key = {(str(r["month"])[:7], r["account_id"]): float(r["adjustment"]) for r in amounts}
         for row in rows:
@@ -322,7 +349,9 @@ class PnlService:
                 round((row.gross_profit_rub / net_rev) * 100.0, 2) if net_rev > 0 else 0.0
             )
 
-    def _apply_realization_tax(self, rows: list[PnlRow]) -> None:
+    def _apply_realization_tax(
+        self, rows: list[PnlRow], allowed_models: tuple[str, ...] = ()
+    ) -> None:
         applicable_rows = [
             row for row in rows if is_tax_applicable(self._org, row.marketplace, row.account_id)
         ]
@@ -335,7 +364,7 @@ class PnlService:
         ozon_rows = [r for r in applicable_rows if r.marketplace == "ozon"]
         ozon_reports: dict[tuple[str, str], dict[str, Any]] = {}
         ozon_days: dict[tuple[str, str], int] = {}
-        if ozon_rows:
+        if ozon_rows and not allowed_models:
             ozon_aids = sorted({r.account_id for r in ozon_rows})
             for aid in ozon_aids:
                 reports = self._ch.query(
@@ -362,33 +391,36 @@ class PnlService:
         if wb_rows:
             wb_aids = sorted({r.account_id for r in wb_rows})
             wb_months = sorted({f"{r.month[:7]}-01" for r in wb_rows})
-            wb_query = (
-                "SELECT account_id, toStartOfMonth(day) AS month, count() AS rows_cnt, "
-                "sum(multiIf("
-                "lowerUTF8(if(doc_type != '', doc_type, "
-                "if(JSONHas(payload, 'docTypeName'), JSONExtractString(payload, 'docTypeName'), "
-                "JSONExtractString(payload, 'doc_type_name')))) LIKE 'продаж%', "
-                "if(JSONHas(payload, 'retailAmount'), "
-                "toDecimal64OrZero(toString(JSONExtractRaw(payload, 'retailAmount')), 2), "
-                "toDecimal64OrZero(toString(JSONExtractRaw(payload, 'retail_amount')), 2)), "
-                "lowerUTF8(if(doc_type != '', doc_type, "
-                "if(JSONHas(payload, 'docTypeName'), JSONExtractString(payload, 'docTypeName'), "
-                "JSONExtractString(payload, 'doc_type_name')))) LIKE 'возврат%', "
-                "-abs(if(JSONHas(payload, 'retailAmount'), "
-                "toDecimal64OrZero(toString(JSONExtractRaw(payload, 'retailAmount')), 2), "
-                "toDecimal64OrZero(toString(JSONExtractRaw(payload, 'retail_amount')), 2))), "
-                "toDecimal64(0, 2)"
-                ")) AS retail_base, "
-                "max(ingested_at) AS fetched_at "
-                "FROM raw_wb_sales_report FINAL "
-                "WHERE account_id IN {aids:Array(String)} "
-                "AND toStartOfMonth(day) IN {months:Array(Date)} "
-                "GROUP BY account_id, month"
-            )
-            for r in self._ch.query(
-                wb_query, parameters={"aids": wb_aids, "months": wb_months}
-            ).named_results():
-                wb_reports[(r["account_id"], str(r["month"])[:7])] = r
+            if not allowed_models:
+                wb_query = (
+                    "SELECT account_id, toStartOfMonth(day) AS month, count() AS rows_cnt, "
+                    "sum(multiIf("
+                    "lowerUTF8(if(doc_type != '', doc_type, "
+                    "if(JSONHas(payload, 'docTypeName'), "
+                    "JSONExtractString(payload, 'docTypeName'), "
+                    "JSONExtractString(payload, 'doc_type_name')))) LIKE 'продаж%', "
+                    "if(JSONHas(payload, 'retailAmount'), "
+                    "toDecimal64OrZero(toString(JSONExtractRaw(payload, 'retailAmount')), 2), "
+                    "toDecimal64OrZero(toString(JSONExtractRaw(payload, 'retail_amount')), 2)), "
+                    "lowerUTF8(if(doc_type != '', doc_type, "
+                    "if(JSONHas(payload, 'docTypeName'), "
+                    "JSONExtractString(payload, 'docTypeName'), "
+                    "JSONExtractString(payload, 'doc_type_name')))) LIKE 'возврат%', "
+                    "-abs(if(JSONHas(payload, 'retailAmount'), "
+                    "toDecimal64OrZero(toString(JSONExtractRaw(payload, 'retailAmount')), 2), "
+                    "toDecimal64OrZero(toString(JSONExtractRaw(payload, 'retail_amount')), 2))), "
+                    "toDecimal64(0, 2)"
+                    ")) AS retail_base, "
+                    "max(ingested_at) AS fetched_at "
+                    "FROM raw_wb_sales_report FINAL "
+                    "WHERE account_id IN {aids:Array(String)} "
+                    "AND toStartOfMonth(day) IN {months:Array(Date)} "
+                    "GROUP BY account_id, month"
+                )
+                for r in self._ch.query(
+                    wb_query, parameters={"aids": wb_aids, "months": wb_months}
+                ).named_results():
+                    wb_reports[(r["account_id"], str(r["month"])[:7])] = r
 
             needs_fallback_aids = [
                 r.account_id
@@ -397,17 +429,26 @@ class PnlService:
                 or wb_reports[(r.account_id, r.month[:7])]["rows_cnt"] <= 0
             ]
             if needs_fallback_aids:
+                wb_fin_params: dict[str, Any] = {
+                    "aids": sorted(set(needs_fallback_aids)),
+                    "months": wb_months,
+                }
+                wb_fin_model_filter = ""
+                if allowed_models:
+                    wb_fin_model_filter = " AND fulfillment_model IN {allowed_models:Array(String)}"
+                    wb_fin_params["allowed_models"] = list(allowed_models)
                 wb_finance_query = (
                     "SELECT account_id, toStartOfMonth(day) AS month, "
                     "sum(sales + returns) AS revenue_base "
                     "FROM mrt_finance_daily FINAL "
                     "WHERE marketplace = 'wb' AND account_id IN {aids:Array(String)} "
                     "AND toStartOfMonth(day) IN {months:Array(Date)} "
+                    f"{wb_fin_model_filter}"
                     "GROUP BY account_id, month"
                 )
                 for r in self._ch.query(
                     wb_finance_query,
-                    parameters={"aids": sorted(set(needs_fallback_aids)), "months": wb_months},
+                    parameters=wb_fin_params,
                 ).named_results():
                     wb_fallback[(r["account_id"], str(r["month"])[:7])] = Decimal(
                         str(r["revenue_base"])
@@ -418,6 +459,11 @@ class PnlService:
         if ym_rows:
             ym_aids = sorted({r.account_id for r in ym_rows})
             ym_months = sorted({f"{r.month[:7]}-01" for r in ym_rows})
+            ym_fin_params: dict[str, Any] = {"aids": ym_aids, "months": ym_months}
+            ym_model_filter = ""
+            if allowed_models:
+                ym_model_filter = " AND fulfillment_model IN {allowed_models:Array(String)}"
+                ym_fin_params["allowed_models"] = list(allowed_models)
             ym_query = (
                 "SELECT account_id, toStartOfMonth(day) AS month, "
                 "sum(sales + returns) AS revenue_base, "
@@ -425,11 +471,10 @@ class PnlService:
                 "FROM mrt_finance_daily FINAL "
                 "WHERE marketplace = 'ym' AND account_id IN {aids:Array(String)} "
                 "AND toStartOfMonth(day) IN {months:Array(Date)} "
+                f"{ym_model_filter}"
                 "GROUP BY account_id, month"
             )
-            for r in self._ch.query(
-                ym_query, parameters={"aids": ym_aids, "months": ym_months}
-            ).named_results():
+            for r in self._ch.query(ym_query, parameters=ym_fin_params).named_results():
                 ym_finance[(r["account_id"], str(r["month"])[:7])] = r
 
         for row in rows:
@@ -445,6 +490,16 @@ class PnlService:
             is_month_closed = last_day_of_month < today
 
             if row.marketplace == "ozon":
+                if allowed_models:
+                    base = Decimal(str(row.revenue_rub)) - Decimal(str(row.returns_cost_rub))
+                    tax = tax_amount(base, rate)
+                    row.tax_base_rub = float(base)
+                    row.tax_rub = float(tax)
+                    row.tax_status = "estimated"
+                    row.net_profit_rub = float(
+                        (Decimal(str(row.profit_before_tax_rub)) - tax).quantize(Decimal("0.01"))
+                    )
+                    continue
                 receipts = getattr(self, "_cis_receipts", {}).get(
                     (row.month[:7], row.account_id), Decimal(0)
                 )
@@ -626,6 +681,22 @@ _PNL_COLS = (
     "logistics_rub, returns_cost_rub, storage_rub, other_costs_rub, net_accrued_rub, "
     "cogs_rub, gross_profit_rub, ad_cost_rub, additional_expenses_rub, "
     "operating_profit_rub, ebitda_rub, net_profit_rub, margin_pct"
+)
+
+_PNL_AGG_COLS = (
+    "m.month AS month, m.organization_id AS organization_id, "
+    "m.marketplace AS marketplace, m.account_id AS account_id, "
+    "sum(m.revenue_rub) AS revenue_rub, sum(m.commission_rub) AS commission_rub, "
+    "sum(m.logistics_rub) AS logistics_rub, sum(m.returns_cost_rub) AS returns_cost_rub, "
+    "sum(m.storage_rub) AS storage_rub, sum(m.other_costs_rub) AS other_costs_rub, "
+    "sum(m.net_accrued_rub) AS net_accrued_rub, sum(m.cogs_rub) AS cogs_rub, "
+    "sum(m.gross_profit_rub) AS gross_profit_rub, sum(m.ad_cost_rub) AS ad_cost_rub, "
+    "sum(m.additional_expenses_rub) AS additional_expenses_rub, "
+    "sum(m.operating_profit_rub) AS operating_profit_rub, sum(m.ebitda_rub) AS ebitda_rub, "
+    "sum(m.net_profit_rub) AS net_profit_rub, "
+    "if(sum(m.revenue_rub) - sum(m.returns_cost_rub) > 0, "
+    "round(sum(m.gross_profit_rub) / (sum(m.revenue_rub) - sum(m.returns_cost_rub)) "
+    "* 100.0, 2), 0.0) AS margin_pct"
 )
 
 

@@ -11,7 +11,7 @@ from app.models.api import (
     get_date_range_query_params,
 )
 from app.services.metrics_service import MetricsService
-from fastapi import APIRouter, Depends
+from fastapi import APIRouter, Depends, Query
 
 router = APIRouter(prefix="/sales", tags=["sales"], responses=API_ERROR_RESPONSES)
 
@@ -21,6 +21,7 @@ def sales_daily(
     *,
     auth: AnalyticsReadAuth,
     filters: DateRangeQueryParams = Depends(get_date_range_query_params),
+    fulfillment_model: str | None = Query(default=None, pattern=r"^(fbo|fbs|dbs)$"),
     client: ChClientDependency,
     cache: QueryCacheDependency,
 ) -> dict[str, object]:
@@ -33,6 +34,7 @@ def sales_daily(
         account_id=filters.account_id,
         limit=filters.query_limit,
         offset=filters.offset,
+        fulfillment_model=fulfillment_model or "",
     )
     return build_paginated_response(
         items=items,

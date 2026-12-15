@@ -735,15 +735,16 @@ def _query_funnel_finance(
         )
         fin_sql = f"""SELECT
           day, account_id,
-          sales + returns AS revenue,
-          -(
+          sum(sales + returns) AS revenue,
+          -sum(
             commission + acquiring + logistics + reverse_logistics
             + storage + acceptance + penalties + other
           ) AS mp_cost,
-          sales AS sales_raw, returns AS returns_raw
+          sum(sales) AS sales_raw, sum(returns) AS returns_raw
         FROM mrt_finance_daily FINAL
         WHERE marketplace = %(marketplace)s AND account_id IN ({scoped})
           AND day BETWEEN %(start)s AND %(stop)s
+        GROUP BY day, account_id
         ORDER BY day ASC, account_id ASC"""
         fin_rows = client.query(fin_sql, parameters=params).named_results()
         qty_sql = f"""SELECT

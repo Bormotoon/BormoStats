@@ -55,6 +55,7 @@ class MetricsService:
         account_id: str,
         limit: int,
         offset: int,
+        fulfillment_model: str = "",
     ) -> list[dict[str, Any]]:
         return self._run(
             "sales.sql",
@@ -65,6 +66,7 @@ class MetricsService:
             account_id=account_id,
             limit=limit,
             offset=offset,
+            fulfillment_model=fulfillment_model,
         )
 
     def sales_monthly(

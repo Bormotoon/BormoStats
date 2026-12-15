@@ -26,6 +26,7 @@ from common.article_economics import (
     number,
 )
 from common.finance import classify_ym_finance, classify_ym_netting_contour
+from common.fulfillment import expand_fulfillment_filter, normalize_fulfillment_model
 from common.ozon_buyouts import parse_buyouts
 from common.pnl_tax import is_tax_applicable
 
@@ -93,7 +94,11 @@ class ArticleEconomicsService:
         eaeu_mode: str = "confirmed",
         ad_mode: str = "strict",
         collect_operations: bool = False,
+        fulfillment_model: str = "",
     ) -> dict[str, Any]:
+        allowed_models = expand_fulfillment_filter(fulfillment_model)
+        sku_models: dict[tuple[str, str, str], set[str]] = defaultdict(set)
+        excluded_unattributed_rub = ZERO
         params: dict[str, Any] = {
             "oid": self.org,
             "start": date_from,
@@ -101,6 +106,8 @@ class ArticleEconomicsService:
             "mp": marketplace or "",
             "aid": account_id or "",
         }
+        if allowed_models:
+            params["allowed_models"] = list(allowed_models)
         accounts_query = (
             "SELECT marketplace, account_id FROM dim_account FINAL"
             " WHERE organization_id = {oid:String}"
@@ -324,6 +331,44 @@ class ArticleEconomicsService:
         ozon_ads_loaded = False
         if ozon_accounts:
             ozon_params = {**params, "ozon_accounts": ozon_accounts}
+            ozon_posting_models: dict[tuple[str, str], str] = {}
+            with contextlib.suppress(Exception):
+                for p_aid, p_num, p_raw in self.ch.query(
+                    "SELECT account_id, posting_number, payload FROM raw_ozon_postings FINAL"
+                    " WHERE account_id IN {ozon_accounts:Array(String)}"
+                    " AND created_at >= toDateTime(addDays({start:Date}, -90), 'Europe/Moscow')"
+                    " AND created_at < toDateTime(addDays({stop:Date}, 2), 'Europe/Moscow')",
+                    parameters=ozon_params,
+                ).result_rows:
+                    p_obj = (
+                        json.loads(p_raw, parse_float=Decimal) if isinstance(p_raw, str) else p_raw
+                    )
+                    if not isinstance(p_obj, dict):
+                        continue
+                    pm = normalize_fulfillment_model(
+                        p_obj.get("delivery_schema"), marketplace="ozon"
+                    )
+                    if not pm:
+                        if int((p_obj.get("delivery_method") or {}).get("warehouse_id") or 0) > 0:
+                            pm = "FBS"
+                        elif int((p_obj.get("analytics_data") or {}).get("warehouse_id") or 0) > 0:
+                            pm = "FBO"
+                    if pm and p_num:
+                        ozon_posting_models[(str(p_aid), str(p_num))] = pm
+
+            def _ozon_op_model(acc_v: str, pl: dict[str, Any]) -> str:
+                posting_v = pl.get("posting") or {}
+                m_val = normalize_fulfillment_model(
+                    posting_v.get("delivery_schema"), marketplace="ozon"
+                )
+                if not m_val:
+                    unit_v = str(
+                        pl.get("unit_number") or posting_v.get("posting_number") or ""
+                    ).strip()
+                    if unit_v:
+                        m_val = ozon_posting_models.get((acc_v, unit_v), "")
+                return m_val
+
             snapshot_accounts: set[str] = set()
             period_key_str = f"{date_from.isoformat()}:{date_to.isoformat()}"
             with contextlib.suppress(Exception):
@@ -366,9 +411,19 @@ class ArticleEconomicsService:
                                 if isinstance(raw_p, str)
                                 else raw_p
                             )
+                            op_model = _ozon_op_model(acc_s, payload)
+                            if op_model:
+                                for p_item in (payload.get("posting") or {}).get("products") or []:
+                                    p_sku = str(p_item.get("sku") or "").strip()
+                                    if p_sku:
+                                        sku_models[("ozon", acc_s, p_sku)].add(op_model)
+                            ozon_finance_days[acc_s].add(op_day)
+                            if allowed_models and op_model not in allowed_models:
+                                if not op_model:
+                                    excluded_unattributed_rub += number(payload.get("total_amount"))
+                                continue
                             engines[("ozon", acc_s)].add(payload)
                             ozon_finance_rows_by_acc[acc_s] += 1
-                            ozon_finance_days[acc_s].add(op_day)
 
             api_ozon_accounts = [a for a in ozon_accounts if a not in snapshot_accounts]
             ops_sql = """SELECT account_id, payload FROM raw_ozon_finance_ops FINAL
@@ -398,9 +453,21 @@ class ArticleEconomicsService:
                                     ozon_finance_days[acc_str].add(op_day_parsed)
                                 else:
                                     continue
+                                posting = payload.get("posting") or {}
+                                op_model = _ozon_op_model(acc_str, payload)
+                                if op_model:
+                                    for p_item in posting.get("products") or []:
+                                        p_sku = str(p_item.get("sku") or "").strip()
+                                        if p_sku:
+                                            sku_models[("ozon", acc_str, p_sku)].add(op_model)
+                                if allowed_models and op_model not in allowed_models:
+                                    if not op_model:
+                                        excluded_unattributed_rub += number(
+                                            payload.get("total_amount")
+                                        )
+                                    continue
                                 engines[("ozon", acc_str)].add(payload)
                                 ozon_finance_rows_by_acc[acc_str] += 1
-                                posting = payload.get("posting") or {}
                                 has_sku = any(
                                     str(p.get("sku") or "").strip()
                                     for p in (posting.get("products") or [])
@@ -469,31 +536,32 @@ class ArticleEconomicsService:
                 " WHERE account_id IN {ozon_accounts:Array(String)}"
                 " AND day >= {start:Date} AND day <= {stop:Date}"
             )
-            try:
-                snapshots = list(self.ch.query(cis_sql, parameters=ozon_params).result_rows)
-            except Exception:
-                LOGGER.exception(
-                    "article_economics_ozon_cis_failed",
-                    organization_id=self.org,
-                    accounts=ozon_accounts,
-                )
-                warnings.append("Не удалось загрузить СНГ-выкупы Ozon из ClickHouse.")
-            if not snapshots:
-                cis_fallback_sql = (
-                    "SELECT account_id, day, payload FROM raw_ozon_cis_buyouts FINAL"
-                    " WHERE account_id IN {ozon_accounts:Array(String)}"
-                    " AND day >= {start:Date} AND day <= {stop:Date}"
-                )
+            if not allowed_models:
                 try:
-                    snapshots = list(
-                        self.ch.query(cis_fallback_sql, parameters=ozon_params).result_rows
-                    )
+                    snapshots = list(self.ch.query(cis_sql, parameters=ozon_params).result_rows)
                 except Exception:
                     LOGGER.exception(
-                        "article_economics_ozon_cis_fallback_failed",
+                        "article_economics_ozon_cis_failed",
                         organization_id=self.org,
                         accounts=ozon_accounts,
                     )
+                    warnings.append("Не удалось загрузить СНГ-выкупы Ozon из ClickHouse.")
+                if not snapshots:
+                    cis_fallback_sql = (
+                        "SELECT account_id, day, payload FROM raw_ozon_cis_buyouts FINAL"
+                        " WHERE account_id IN {ozon_accounts:Array(String)}"
+                        " AND day >= {start:Date} AND day <= {stop:Date}"
+                    )
+                    try:
+                        snapshots = list(
+                            self.ch.query(cis_fallback_sql, parameters=ozon_params).result_rows
+                        )
+                    except Exception:
+                        LOGGER.exception(
+                            "article_economics_ozon_cis_fallback_failed",
+                            organization_id=self.org,
+                            accounts=ozon_accounts,
+                        )
 
             for row in snapshots:
                 if len(row) >= 9:
@@ -581,8 +649,11 @@ class ArticleEconomicsService:
             )
             try:
                 for row in self.ch.query(ad_sql, parameters=ozon_params).result_rows:
-                    ozon_ads_loaded = True
-                    sku_ads_by_acc[str(row[0])].append(row[1:])
+                    if allowed_models:
+                        excluded_unattributed_rub -= number(row[4] if len(row) > 4 else 0)
+                    else:
+                        ozon_ads_loaded = True
+                        sku_ads_by_acc[str(row[0])].append(row[1:])
             except Exception:
                 LOGGER.exception(
                     "article_economics_ozon_ads_failed",
@@ -606,12 +677,18 @@ class ArticleEconomicsService:
 
             # Check Ozon sales presence (for missing finance diagnostics)
             try:
+                ozon_sales_model_filter = (
+                    " AND fulfillment_model IN {allowed_models:Array(String)}"
+                    if allowed_models
+                    else ""
+                )
                 if len(ozon_accounts) == 1:
                     ozon_sales_cnt = self.ch.query(
                         "SELECT count() FROM stg_sales FINAL"
                         " WHERE marketplace = 'ozon'"
                         " AND account_id IN {ozon_accounts:Array(String)}"
-                        " AND day BETWEEN {start:Date} AND {stop:Date}",
+                        " AND day BETWEEN {start:Date} AND {stop:Date}"
+                        f"{ozon_sales_model_filter}",
                         parameters=ozon_params,
                     ).result_rows
                     if ozon_sales_cnt and int(ozon_sales_cnt[0][0] or 0) > 0:
@@ -621,7 +698,8 @@ class ArticleEconomicsService:
                         "SELECT DISTINCT account_id FROM stg_sales FINAL"
                         " WHERE marketplace = 'ozon'"
                         " AND account_id IN {ozon_accounts:Array(String)}"
-                        " AND day BETWEEN {start:Date} AND {stop:Date}",
+                        " AND day BETWEEN {start:Date} AND {stop:Date}"
+                        f"{ozon_sales_model_filter}",
                         parameters=ozon_params,
                     ).result_rows
                     for row in ozon_sales_rows:
@@ -643,7 +721,12 @@ class ArticleEconomicsService:
                     " FROM mrt_finance_daily FINAL"
                     " WHERE marketplace = 'ozon' AND account_id IN {ozon_accounts:Array(String)}"
                     " AND day BETWEEN {start:Date} AND {stop:Date}"
-                    " GROUP BY account_id"
+                    + (
+                        " AND fulfillment_model IN {allowed_models:Array(String)}"
+                        if allowed_models
+                        else ""
+                    )
+                    + " GROUP BY account_id"
                 )
                 for fin_row in self.ch.query(ozon_fin_sql, parameters=ozon_params).named_results():
                     aid_val = str(fin_row.get("account_id") or ozon_accounts[0])
@@ -690,7 +773,8 @@ class ArticleEconomicsService:
                             )
                     continue
                 if (
-                    len(ozon_finance_days.get(aid_val, set())) < total_req_days
+                    not allowed_models
+                    and len(ozon_finance_days.get(aid_val, set())) < total_req_days
                     and fin_days < total_req_days
                     and ozon_finance_status == "complete"
                 ):
@@ -721,10 +805,79 @@ class ArticleEconomicsService:
 
         # WB branch
         wb_accounts = [aid for mp, aid in accounts if mp == "wb"]
+        self._last_wb_op_resolver: Any = None
         wb_sku_estimated: dict[tuple[str, str], bool] = defaultdict(bool)
         wb_sku_status_reason: dict[tuple[str, str], str] = {}
         if wb_accounts:
             wb_params = {**params, "wb_accounts": wb_accounts}
+            wb_srid_models: dict[tuple[str, str], str] = {}
+            wb_warehouse_models: dict[tuple[str, str], str] = {}
+            with contextlib.suppress(Exception):
+                for s_aid, s_id, s_fm in self.ch.query(
+                    "SELECT account_id, srid, fulfillment_model FROM stg_sales FINAL"
+                    " WHERE marketplace = 'wb' AND account_id IN {wb_accounts:Array(String)}"
+                    " AND srid IS NOT NULL AND srid != '' AND fulfillment_model != ''"
+                    " AND day >= addDays({start:Date}, -90) AND day <= addDays({stop:Date}, 2)",
+                    parameters=wb_params,
+                ).result_rows:
+                    if s_id and s_fm:
+                        wb_srid_models[(str(s_aid), str(s_id))] = str(s_fm).upper()
+                for o_aid, o_id, o_fm in self.ch.query(
+                    "SELECT account_id, order_id, fulfillment_model FROM stg_orders FINAL"
+                    " WHERE marketplace = 'wb' AND account_id IN {wb_accounts:Array(String)}"
+                    " AND order_id != '' AND fulfillment_model != ''"
+                    " AND day >= addDays({start:Date}, -90) AND day <= addDays({stop:Date}, 2)",
+                    parameters=wb_params,
+                ).result_rows:
+                    if o_id and o_fm:
+                        wb_srid_models.setdefault((str(o_aid), str(o_id)), str(o_fm).upper())
+            with contextlib.suppress(Exception):
+                for w_aid, w_name, w_fm in self.ch.query(
+                    "SELECT account_id, name, fulfillment_model FROM raw_wb_warehouses FINAL"
+                    " WHERE account_id IN {wb_accounts:Array(String)}",
+                    parameters=wb_params,
+                ).result_rows:
+                    if w_name and w_fm:
+                        wb_warehouse_models[(str(w_aid), str(w_name).strip().lower())] = str(
+                            w_fm
+                        ).upper()
+
+            def _resolve_wb_op_model(aid_v: str, p_obj: dict[str, Any]) -> str:
+                raw_wt = (
+                    p_obj.get("warehouseType")
+                    or p_obj.get("warehouse_type")
+                    or p_obj.get("delivery_method")
+                )
+                norm_wt = normalize_fulfillment_model(raw_wt, marketplace="wb")
+                if norm_wt:
+                    return norm_wt
+                srid_v = str(p_obj.get("srid") or "").strip()
+                if srid_v and (aid_v, srid_v) in wb_srid_models:
+                    return wb_srid_models[(aid_v, srid_v)]
+                office_v = (
+                    str(p_obj.get("office_name") or p_obj.get("officeName") or "").strip().lower()
+                )
+                if office_v and (aid_v, office_v) in wb_warehouse_models:
+                    return wb_warehouse_models[(aid_v, office_v)]
+                oper_v = str(
+                    p_obj.get("supplier_oper_name")
+                    or p_obj.get("sellerOperName")
+                    or p_obj.get("doc_type_name")
+                    or p_obj.get("docTypeName")
+                    or ""
+                ).lower()
+                if (
+                    number(p_obj.get("storage_fee") or p_obj.get("storageFee") or 0) != ZERO
+                    or number(p_obj.get("acceptance") or 0) != ZERO
+                    or "хранен" in oper_v
+                    or "приемк" in oper_v
+                    or "приёмк" in oper_v
+                ):
+                    return "FBW"
+                return ""
+
+            wb_unattr_engines: dict[str, AccrualEconomics] = defaultdict(AccrualEconomics)
+            self._last_wb_op_resolver = _resolve_wb_op_model
             wb_report_days: dict[str, set[date]] = defaultdict(set)
             wb_fallback_net_by_acc: dict[str, Decimal] = defaultdict(lambda: ZERO)
             wb_sales_loaded_by_acc: set[str] = set()
@@ -745,10 +898,20 @@ class ArticleEconomicsService:
                     raw_p = r["payload"]
                     p = json.loads(raw_p, parse_float=Decimal) if isinstance(raw_p, str) else raw_p
                     if isinstance(p, dict):
+                        op_model = _resolve_wb_op_model(aid_val, p)
+                        nm_id_raw = str(p.get("nm_id") or p.get("nmId") or "").strip()
+                        if nm_id_raw and nm_id_raw != "0" and op_model:
+                            sku_models[("wb", aid_val, nm_id_raw)].add(op_model)
+                        if allowed_models and op_model not in allowed_models:
+                            if not op_model:
+                                u_eng = wb_unattr_engines[aid_val]
+                                u_before = u_eng.raw_total
+                                u_eng.add_wb_realization_row(p, default_day=day_val.isoformat())
+                                excluded_unattributed_rub += u_eng.raw_total - u_before
+                            continue
                         eng_wb = engines[("wb", aid_val)]
                         raw_before = eng_wb.raw_total
                         eng_wb.add_wb_realization_row(p, default_day=day_val.isoformat())
-                        nm_id_raw = str(p.get("nm_id") or p.get("nmId") or "").strip()
                         if not nm_id_raw or nm_id_raw == "0":
                             unalloc_impact = raw_before - eng_wb.raw_total
                             if unalloc_impact != ZERO:
@@ -778,10 +941,12 @@ class ArticleEconomicsService:
                 {d for aid in wb_accounts for d in all_days if d not in wb_report_days[aid]}
             )
             if missing_wb_days:
-                wb_sales_sql = """SELECT
+                wb_sales_sql = (
+                    """SELECT
                   s.day AS day,
                   s.account_id AS account_id,
                   s.product_id AS product_id,
+                  s.fulfillment_model AS fulfillment_model,
                   sumIf(s.qty, s.is_return = 0) AS sales_qty,
                   sumIf(s.price_gross * s.qty, s.is_return = 0) AS sales_rub,
                   sumIf(
@@ -816,7 +981,14 @@ class ArticleEconomicsService:
                 WHERE s.marketplace = 'wb'
                   AND s.account_id IN {wb_accounts:Array(String)}
                   AND s.day IN {missing_days:Array(Date)}
-                GROUP BY s.day, s.account_id, s.product_id"""
+                  """
+                    + (
+                        " AND s.fulfillment_model IN {allowed_models:Array(String)} "
+                        if allowed_models
+                        else ""
+                    )
+                    + """GROUP BY s.day, s.account_id, s.product_id, s.fulfillment_model"""
+                )
                 try:
                     for r in self.ch.query(
                         wb_sales_sql,
@@ -859,6 +1031,9 @@ class ArticleEconomicsService:
                         eng_wb = engines[("wb", aid_val)]
                         raw_before = eng_wb.raw_total
                         wb_sku_key = str(r["product_id"])
+                        wb_fm = str(r.get("fulfillment_model") or "").upper()
+                        if wb_fm:
+                            sku_models[("wb", aid_val, wb_sku_key)].add(wb_fm)
                         wb_day_s = str(r.get("day") or "")[:10]
                         wb_off_s = cards.get(("wb", aid_val, wb_sku_key), {}).get("offer_id", "")
                         if sales_q > ZERO or sales_rev != ZERO:
@@ -921,7 +1096,12 @@ class ArticleEconomicsService:
                 "FROM mrt_finance_daily FINAL "
                 "WHERE marketplace = 'wb' AND account_id IN {wb_accounts:Array(String)} "
                 "AND day BETWEEN {start:Date} AND {stop:Date} "
-                "GROUP BY account_id"
+                + (
+                    "AND fulfillment_model IN {allowed_models:Array(String)} "
+                    if allowed_models
+                    else ""
+                )
+                + "GROUP BY account_id"
             )
             try:
                 for fin_row in self.ch.query(wb_fin_sql, parameters=wb_params).named_results():
@@ -975,8 +1155,10 @@ class ArticleEconomicsService:
                             )
                     continue
                 # Rule 2: Partial weekly realization report + fallback days
-                if covered_days_count < total_req_days and (
-                    wb_fallback_net_by_acc[aid_val] != ZERO or fin_days < total_req_days
+                if (
+                    not allowed_models
+                    and covered_days_count < total_req_days
+                    and (wb_fallback_net_by_acc[aid_val] != ZERO or fin_days < total_req_days)
                 ):
                     if wb_finance_status == "complete":
                         wb_finance_status = "partial"
@@ -1015,12 +1197,19 @@ class ArticleEconomicsService:
                     "AND day BETWEEN {start:Date} AND {stop:Date} "
                     "GROUP BY account_id"
                 )
-                for r in self.ch.query(wb_total_ads_sql, parameters=wb_params).named_results():
+                wb_ads_rows = list(
+                    self.ch.query(wb_total_ads_sql, parameters=wb_params).named_results()
+                )
+                for r in wb_ads_rows:
                     if r.get("total_cost") is None:
                         continue
-                    wb_ads_loaded = True
                     aid_val = str(r.get("account_id") or wb_accounts[0])
                     tot_ads = number(r["total_cost"])
+                    if allowed_models:
+                        already_recorded = wb_fin_marketing_by_acc.get(aid_val, ZERO)
+                        excluded_unattributed_rub -= max(ZERO, tot_ads - already_recorded)
+                        continue
+                    wb_ads_loaded = True
                     wb_tot_ads_by_acc[aid_val] = tot_ads
                     linked = wb_ads_linked_by_acc[aid_val]
                     already_recorded = wb_fin_marketing_by_acc.get(aid_val, ZERO)
@@ -1103,6 +1292,21 @@ class ArticleEconomicsService:
 
         # YM branch
         ym_accounts = [aid for mp, aid in accounts if mp == "ym"]
+        ym_campaign_models: dict[str, str] = {}
+        if ym_accounts:
+            with contextlib.suppress(Exception):
+                for c_aid, c_type in self.ch.query(
+                    "SELECT account_id, campaign_type FROM raw_ym_campaigns FINAL"
+                    " WHERE account_id IN {ym_aids:Array(String)}",
+                    parameters={"ym_aids": ym_accounts},
+                ).result_rows:
+                    ym_campaign_models[str(c_aid)] = (
+                        normalize_fulfillment_model(c_type, marketplace="ym") or "FBY"
+                    )
+        if ym_accounts and allowed_models:
+            ym_accounts = [
+                aid for aid in ym_accounts if ym_campaign_models.get(aid, "FBY") in allowed_models
+            ]
         ym_finance_status = "complete"
         ym_last_finance_at: str | None = None
         ym_finance_error_msg: str | None = None
@@ -2382,12 +2586,19 @@ class ArticleEconomicsService:
                     "AND day BETWEEN {start:Date} AND {stop:Date} "
                     "GROUP BY account_id"
                 )
-                for r in self.ch.query(ym_total_ads_sql, parameters=ym_params).named_results():
+                ym_ads_rows = list(
+                    self.ch.query(ym_total_ads_sql, parameters=ym_params).named_results()
+                )
+                for r in ym_ads_rows:
                     if r.get("total_cost") is None:
                         continue
-                    ym_ads_loaded = True
                     aid_val = str(r.get("account_id") or ym_accounts[0])
                     tot_ads = number(r["total_cost"])
+                    if allowed_models:
+                        fin_ads = ym_fin_sku_marketing[aid_val] + ym_fin_unalloc_marketing[aid_val]
+                        excluded_unattributed_rub -= max(ZERO, tot_ads - fin_ads)
+                        continue
+                    ym_ads_loaded = True
                     ym_tot_ads_by_acc[aid_val] = tot_ads
                     fin_sku_mkt = ym_fin_sku_marketing[aid_val]
                     fin_unalloc_mkt = ym_fin_unalloc_marketing[aid_val]
@@ -2536,6 +2747,10 @@ class ArticleEconomicsService:
             LOGGER.exception("article_economics_external_failed", organization_id=self.org)
             external_unknown = True
             warnings.append("Не удалось загрузить внешние расходы из ClickHouse.")
+
+        if allowed_models:
+            excluded_unattributed_rub -= external
+            external = ZERO
 
         # 8. Assemble result rows
         items: list[dict[str, Any]] = []
@@ -2918,6 +3133,15 @@ class ArticleEconomicsService:
                         r[k] = None
                 r["completeness_status"] = "incomplete" if row_incomplete else "complete"
                 r["completeness_reasons"] = row_reasons
+                if mp == "ym" and sku != "unallocated":
+                    sku_models[("ym", aid, str(sku))].add(ym_campaign_models.get(aid, "FBY"))
+                row_models = sorted(m for m in sku_models.get((mp, aid, str(sku)), set()) if m)
+                r["fulfillment_models"] = row_models
+                r["fulfillment_model"] = (
+                    row_models[0]
+                    if len(row_models) == 1
+                    else ("MIXED" if len(row_models) > 1 else "")
+                )
                 r.update(self_purchases=None, vat=None)
                 items.append(r)
 
@@ -3147,6 +3371,8 @@ class ArticleEconomicsService:
             "status": overall_status,
             "calc_version": calc_version,
             "eaeu_mode": eaeu_mode,
+            "fulfillment_model": fulfillment_model,
+            "excluded_unattributed_rub": float(excluded_unattributed_rub),
             "tax_mode": "До налога" if not any_tax_enabled else "С налогом",
             "ad_mode": ad_mode,
             "ad_allocation_status": combined_ad_status,
@@ -3252,8 +3478,10 @@ class ArticleEconomicsService:
         bucket: str = "all",
         eaeu_mode: str = "confirmed",
         ad_mode: str = "strict",
+        fulfillment_model: str = "",
     ) -> dict[str, Any]:
         """Return drill-down operations for a SKU/bucket across Ozon, WB, and YM."""
+        allowed_models = expand_fulfillment_filter(fulfillment_model)
         report = self.build(
             date_from,
             date_to,
@@ -3263,6 +3491,7 @@ class ArticleEconomicsService:
             eaeu_mode=eaeu_mode,
             ad_mode=ad_mode,
             collect_operations=True,
+            fulfillment_model=fulfillment_model,
         )
         engines = getattr(self, "_last_engines", {})
         ops: list[dict[str, Any]] = []
@@ -3384,6 +3613,19 @@ class ArticleEconomicsService:
                             )
                             if not isinstance(p_obj, dict):
                                 continue
+                            if allowed_models:
+                                wb_resolver = getattr(self, "_last_wb_op_resolver", None)
+                                if wb_resolver is not None:
+                                    op_fm = wb_resolver(item_aid, p_obj)
+                                else:
+                                    raw_wt = (
+                                        p_obj.get("warehouseType")
+                                        or p_obj.get("warehouse_type")
+                                        or p_obj.get("delivery_method")
+                                    )
+                                    op_fm = normalize_fulfillment_model(raw_wt, marketplace="wb")
+                                if op_fm not in allowed_models:
+                                    continue
                             added_primary = True
                             amt_wb = float(p_obj.get("ppvz_for_pay") or p_obj.get("forPay") or 0)
                             qty_wb = int(p_obj.get("quantity") or 0)

@@ -15,6 +15,7 @@ from app.services.pnl_service import PnlService
 from app.services.tenancy import filter_active_accounts
 
 from common.article_economics import AccrualEconomics
+from common.fulfillment import expand_fulfillment_filter, normalize_fulfillment_model
 from common.pnl_tax import is_tax_applicable, tax_amount
 
 LOGGER = structlog.get_logger(__name__)
@@ -45,10 +46,16 @@ class DailyPnlService:
         stop: date,
         marketplace: str = "",
         account_id: str = "",
+        fulfillment_model: str = "",
     ) -> dict[str, Any]:
+        allowed_models = expand_fulfillment_filter(fulfillment_model)
         first = start.replace(day=1)
         last = stop.replace(day=calendar.monthrange(stop.year, stop.month)[1])
-        params = dict(oid=self.org, start=first, stop=last, mp=marketplace, aid=account_id)
+        params: dict[str, Any] = dict(
+            oid=self.org, start=first, stop=last, mp=marketplace, aid=account_id
+        )
+        if allowed_models:
+            params["allowed_models"] = list(allowed_models)
         raw_accounts = [
             (str(r[0]), str(r[1]))
             for r in self.ch.query(
@@ -84,11 +91,16 @@ class DailyPnlService:
         )
         fin_days: set[str] = set()
         fin_keys: set[tuple[str, str, str]] = set()
+        fin_model_filter = (
+            " AND fulfillment_model IN {allowed_models:Array(String)}" if allowed_models else ""
+        )
         for r in self.ch.query(
             "SELECT day,marketplace,account_id,sales+returns AS revenue,net_accrued,"
             "if(marketplace='ozon',-details['loans_and_factoring'],0) AS financing,"
             "if(marketplace='ozon',-details['pay_per_click'],0) AS ads"
-            " FROM mrt_finance_daily FINAL WHERE day BETWEEN {start:Date} AND {stop:Date}" + scope,
+            " FROM mrt_finance_daily FINAL WHERE day BETWEEN {start:Date} AND {stop:Date}"
+            + scope
+            + fin_model_filter,
             parameters=params,
         ).named_results():
             day_str = str(r["day"])
@@ -100,10 +112,40 @@ class DailyPnlService:
             target["ads"] += Decimal(str(r.get("ads") or 0))
             target["net_accrued"] += Decimal(str(r.get("financing") or 0))
 
+        excluded_unattributed = Decimal(0)
+        if allowed_models:
+            try:
+                for r in self.ch.query(
+                    "SELECT sum(net_accrued) AS net_accrued,"
+                    " sum(if(marketplace='ozon',-details['loans_and_factoring'],0)) AS financing"
+                    " FROM mrt_finance_daily FINAL"
+                    " WHERE day BETWEEN {dfrom:Date} AND {dto:Date}"
+                    " AND fulfillment_model = ''" + scope,
+                    parameters={**params, "dfrom": start, "dto": stop},
+                ).named_results():
+                    excluded_unattributed += Decimal(str(r.get("net_accrued") or 0)) + Decimal(
+                        str(r.get("financing") or 0)
+                    )
+            except Exception:
+                pass
+
         warnings: list[str] = []
         ads_loaded = any(r["ads"] != Decimal(0) for r in rows.values())
         wb_ym_accounts = [(mp, aid) for mp, aid in accounts if mp in ("wb", "ym")]
-        if wb_ym_accounts:
+        if wb_ym_accounts and allowed_models:
+            try:
+                for r in self.ch.query(
+                    "SELECT sum(cost) AS ads_cost FROM mrt_ads_daily FINAL"
+                    " WHERE day BETWEEN {dfrom:Date} AND {dto:Date}"
+                    " AND marketplace IN ('wb', 'ym')"
+                    " AND (marketplace, account_id) IN"
+                    " {wb_ym_accounts:Array(Tuple(String, String))}",
+                    parameters={"dfrom": start, "dto": stop, "wb_ym_accounts": wb_ym_accounts},
+                ).named_results():
+                    excluded_unattributed -= Decimal(str(r.get("ads_cost") or 0))
+            except Exception:
+                pass
+        if wb_ym_accounts and not allowed_models:
             ads_sql = (
                 "SELECT day, marketplace, account_id, sum(cost) AS ads_cost "
                 "FROM mrt_ads_daily FINAL "
@@ -133,7 +175,8 @@ class DailyPnlService:
                 warnings.append("Не удалось загрузить расходы на рекламу WB/ЯМ из ClickHouse.")
 
         # Same COGS fallback as monthly P&L; never silently hide missing costs.
-        sql = """SELECT s.day AS day,s.marketplace AS marketplace,s.account_id AS account_id,
+        sql = (
+            """SELECT s.day AS day,s.marketplace AS marketplace,s.account_id AS account_id,
             sum(s.qty) AS qty,
             sumIf(s.price_gross * s.qty, s.is_return = 0) AS sales_revenue,
             sumIf(s.price_gross * abs(s.qty), s.is_return = 1) AS returns_amount,
@@ -254,7 +297,14 @@ class DailyPnlService:
             )
             AND ({mp:String}='' OR s.marketplace={mp:String})
             AND ({aid:String}='' OR s.account_id={aid:String})
-            GROUP BY s.day,s.marketplace,s.account_id"""
+            """
+            + (
+                " AND s.fulfillment_model IN {allowed_models:Array(String)} "
+                if allowed_models
+                else ""
+            )
+            + """GROUP BY s.day,s.marketplace,s.account_id"""
+        )
         total_sales_revenue = Decimal(0)
         total_returns_amount = Decimal(0)
         total_payout_after_comm = Decimal(0)
@@ -307,6 +357,13 @@ class DailyPnlService:
             )
             for r in self.ch.query(ops_sql, parameters=p).named_results():
                 payload = json.loads(r["payload"], parse_float=Decimal)
+                if allowed_models:
+                    schema = normalize_fulfillment_model(
+                        (payload.get("posting") or {}).get("delivery_schema"),
+                        marketplace="ozon",
+                    )
+                    if schema not in allowed_models:
+                        continue
                 engines[str(payload["date"])[:10]].add(payload)
 
             # Query buyouts from raw_ozon_cis_buyouts
@@ -349,6 +406,8 @@ class DailyPnlService:
             }
             seen: dict[tuple[str, str], dict[str, Any]] = {}
             for r in buyout_records:
+                if allowed_models:
+                    continue
                 engine = engines[str(r["day"])]
                 engine.domestic_sales.update(domestic)
                 engine.seen_buyouts = seen
@@ -413,7 +472,12 @@ class DailyPnlService:
                 " WHERE marketplace IN ('wb', 'ym')"
                 " AND account_id IN {aids:Array(String)}"
                 " AND day BETWEEN {start:Date} AND {stop:Date}"
-                " GROUP BY day, marketplace, account_id"
+                + (
+                    " AND fulfillment_model IN {allowed_models:Array(String)}"
+                    if allowed_models
+                    else ""
+                )
+                + " GROUP BY day, marketplace, account_id"
             )
             try:
                 for r in self.ch.query(
@@ -422,6 +486,7 @@ class DailyPnlService:
                         "aids": list({aid for _, aid in missing_buyer_days}),
                         "start": first,
                         "stop": last,
+                        **({"allowed_models": list(allowed_models)} if allowed_models else {}),
                     },
                 ).named_results():
                     if (str(r["marketplace"]), str(r["account_id"])) in missing_buyer_days and int(
@@ -434,7 +499,7 @@ class DailyPnlService:
                 LOGGER.debug("daily_pnl_buyer_revenue_query_failed", organization_id=self.org)
 
         wb_accounts = [aid for mp, aid in accounts if mp == "wb"]
-        if wb_accounts:
+        if wb_accounts and not allowed_models:
             wb_report_sql = (
                 "SELECT day, account_id, sum(multiIf("
                 "lowerUTF8(if(doc_type != '', doc_type, "
@@ -474,13 +539,15 @@ class DailyPnlService:
 
         monthly = {
             (r.month[:7], r.marketplace, r.account_id): r
-            for r in PnlService(self.ch, self.org).get_pnl(first, last, marketplace, account_id)
+            for r in PnlService(self.ch, self.org).get_pnl(
+                first, last, marketplace, account_id, fulfillment_model=fulfillment_model
+            )
             if r.marketplace
         }
         from app.services.ozon_cis_service import cis_adjustments
 
         for mp, aid in accounts:
-            if mp == "ozon":
+            if mp == "ozon" and not allowed_models:
                 for day, extra in cis_adjustments(self.ch, aid, first, last).items():
                     target = rows[(day, mp, aid)]
                     target["revenue"] += extra["revenue"]
@@ -520,14 +587,25 @@ class DailyPnlService:
         )
         for r in self.ch.query(expense_sql, parameters=params).named_results():
             if r.get("expense_date") is not None:
-                external[str(r["expense_date"])] += Decimal(str(r["amount_rub"]))
+                exp_day = str(r["expense_date"])
+                exp_amt = Decimal(str(r["amount_rub"]))
+                if allowed_models:
+                    if start.isoformat() <= exp_day <= stop.isoformat():
+                        excluded_unattributed -= exp_amt
+                    continue
+                external[exp_day] += exp_amt
                 continue
             month_val = r["month"]
             if isinstance(month_val, str):
                 month_val = date.fromisoformat(month_val[:10])
             count = calendar.monthrange(month_val.year, month_val.month)[1]
             for i, part in enumerate(allocate(Decimal(str(r["amount_rub"])), [Decimal(1)] * count)):
-                external[(month_val + timedelta(days=i)).isoformat()] += part
+                exp_day = (month_val + timedelta(days=i)).isoformat()
+                if allowed_models:
+                    if start.isoformat() <= exp_day <= stop.isoformat():
+                        excluded_unattributed -= part
+                else:
+                    external[exp_day] += part
 
         items: list[dict[str, Any]] = []
         stocks: dict[str, dict[str, Any]] = {}
@@ -713,6 +791,8 @@ class DailyPnlService:
             items=items,
             has_data=has_data,
             profit_available=profit_available,
+            fulfillment_model=fulfillment_model,
+            excluded_unattributed_rub=float(excluded_unattributed),
             finance_status=finance_status,
             last_finance_report_at=last_finance_report_at,
             finance_error_message=finance_error_message,
