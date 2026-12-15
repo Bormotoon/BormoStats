@@ -232,6 +232,15 @@ const ru = {
     filterAll: "Все модели", filterFbo: "Склад МП (FBO/FBW/FBY)", filterFbs: "Склад продавца (FBS)", filterDbs: "DBS / rFBS",
     empty: "Нет данных по остаткам",
   },
+  fulfillment: {
+    filterAll: "Все модели",
+    filterFbo: "Склад МП (FBO/FBW/FBY)",
+    filterFbs: "Склад продавца (FBS)",
+    filterDbs: "DBS / rFBS",
+    mixed: "Смешанная",
+    excludedEconomicsNotice: "Общекабинетные и внешние расходы без привязки к модели фулфилмента исключены из среза и учтены в режиме «Все модели»",
+    excludedPnlNotice: "Общекабинетные удержания, реклама и внешние расходы без привязки к модели фулфилмента учитываются только в режиме «Все модели»",
+  },
   funnel: {
     views: "Просмотры", addsToCart: "В корзину", orders: "Заказы",
     avgCrOrder: "Конверсия в заказ", avgCrCart: "Конверсия в корзину",
@@ -560,6 +569,15 @@ const en = {
     lowHighlight: "Highlighted: 5 units or fewer on the marketplace",
     filterAll: "All models", filterFbo: "MP warehouse (FBO/FBW/FBY)", filterFbs: "Seller warehouse (FBS)", filterDbs: "DBS / rFBS",
     empty: "No stock data available",
+  },
+  fulfillment: {
+    filterAll: "All models",
+    filterFbo: "MP warehouse (FBO/FBW/FBY)",
+    filterFbs: "Seller warehouse (FBS)",
+    filterDbs: "DBS / rFBS",
+    mixed: "Mixed",
+    excludedEconomicsNotice: "Account-wide and external expenses without a fulfillment model are excluded from this slice and included under \"All models\"",
+    excludedPnlNotice: "Account-wide deductions, ads, and external expenses without a fulfillment model are included only under \"All models\"",
   },
   funnel: {
     views: "Views", addsToCart: "Adds to Cart", orders: "Orders",

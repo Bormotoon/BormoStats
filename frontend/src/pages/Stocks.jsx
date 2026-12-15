@@ -7,44 +7,20 @@ import MetricCard from "../components/MetricCard.jsx";
 import DataTable from "../components/DataTable.jsx";
 import { BarChartCard } from "../components/Chart.jsx";
 import { Spinner, EmptyState } from "../components/StatusChip.jsx";
+import FulfillmentModelFilter, { FulfillmentModelBadge } from "../components/FulfillmentModelFilter.jsx";
 
 // a product with this many units or fewer on a marketplace is highlighted
 export const LOW_STOCK_UNITS = 5;
 
-const MODEL_BADGE_STYLES = {
-  FBW: "bg-indigo-500/15 text-indigo-700 border-indigo-500/30",
-  FBO: "bg-indigo-500/15 text-indigo-700 border-indigo-500/30",
-  FBY: "bg-indigo-500/15 text-indigo-700 border-indigo-500/30",
-  FBS: "bg-emerald-500/15 text-emerald-700 border-emerald-500/30",
-  RFBS: "bg-amber-500/15 text-amber-800 border-amber-500/30",
-  DBS: "bg-amber-500/15 text-amber-800 border-amber-500/30",
-  DBW: "bg-amber-500/15 text-amber-800 border-amber-500/30",
-  EXPRESS: "bg-amber-500/15 text-amber-800 border-amber-500/30",
-  PICKUP: "bg-amber-500/15 text-amber-800 border-amber-500/30",
-  EDBS: "bg-amber-500/15 text-amber-800 border-amber-500/30",
-};
-
-function FulfillmentModelBadge({ model }) {
-  const code = String(model || "").toUpperCase();
-  if (!code) return <span>—</span>;
-  const label = code === "RFBS" ? "rFBS" : code;
-  const cls = MODEL_BADGE_STYLES[code] || "bg-[var(--color-surface-container)] text-[var(--color-on-surface-variant)] border-[var(--color-outline-variant)]";
-  return (
-    <span className={`inline-flex items-center px-2 py-0.5 rounded-full text-[11px] font-semibold border whitespace-nowrap ${cls}`}>
-      {label}
-    </span>
-  );
-}
-
 export default function Stocks() {
   const { t } = useI18n();
   const [searchParams] = useSearchParams();
+  const fulfillmentModel = searchParams.get("fulfillmentModel") || "";
   const [data, setData] = useState(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
   const [draftNotice, setDraftNotice] = useState("");
   const [draftBusy, setDraftBusy] = useState(false);
-  const [fulfillmentModel, setFulfillmentModel] = useState("");
 
   useEffect(() => {
     let cancelled = false;
@@ -92,33 +68,7 @@ export default function Stocks() {
       .sort((a, b) => b.units - a.units);
   }, [rows]);
 
-  const filterBar = (
-    <div className="flex flex-wrap items-center gap-1.5" role="group" aria-label={t("columns.fulfillment_model")}>
-      {[
-        { key: "", label: t("stocks.filterAll") },
-        { key: "fbo", label: t("stocks.filterFbo") },
-        { key: "fbs", label: t("stocks.filterFbs") },
-        { key: "dbs", label: t("stocks.filterDbs") },
-      ].map((opt) => {
-        const active = fulfillmentModel === opt.key;
-        return (
-          <button
-            key={opt.key || "all"}
-            type="button"
-            onClick={() => setFulfillmentModel(opt.key)}
-            aria-pressed={active}
-            className={`px-3 py-1 rounded-full text-xs font-medium border transition-colors active:scale-[0.96] ${
-              active
-                ? "bg-[var(--color-primary)] text-white border-[var(--color-primary)]"
-                : "bg-[var(--color-surface)] text-[var(--color-on-surface-variant)] border-[var(--color-outline-variant)] hover:bg-[var(--color-surface-container)]"
-            }`}
-          >
-            {opt.label}
-          </button>
-        );
-      })}
-    </div>
-  );
+  const filterBar = <FulfillmentModelFilter />;
 
   if (loading) return <div className="space-y-4">{filterBar}<Spinner /></div>;
   if (error) return <div className="space-y-4">{filterBar}<div className="rounded-xl border border-[var(--color-error)]/30 bg-[var(--color-error-container)] p-4 text-sm text-[var(--color-error)]">{error}</div></div>;

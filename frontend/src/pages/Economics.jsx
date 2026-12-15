@@ -1,10 +1,12 @@
 import { useEffect, useMemo, useState } from 'react';
 import { request } from '../utils/api.js';
+import { useI18n } from '../utils/i18n.jsx';
 import { usePageFilters } from '../utils/usePageFilters.js';
 import { downloadXlsx } from '../utils/xlsx.js';
 import { Spinner } from '../components/StatusChip.jsx';
 import { makeMatcher } from '../components/DataTable.jsx';
 import BuyerCardLink from '../components/BuyerCardLink.jsx';
+import FulfillmentModelFilter, { FulfillmentModelBadge } from '../components/FulfillmentModelFilter.jsx';
 import { ECONOMICS_GROUPS, ALL_ECONOMICS_COLUMNS, COMPACT_ECONOMICS_KEYS, loadEconomicsColumns } from '../utils/economicsColumns.js';
 import { roundHalfAwayFromZero } from '../utils/formats.js';
 
@@ -71,7 +73,9 @@ const colToBucket = (colKey, row) => {
   return 'all';
 };
 export default function Economics() {
+  const {t}=useI18n();
   const {query,dateFrom,dateTo,searchParams,marketplace}=usePageFilters();
+  const fulfillmentModel = searchParams.get('fulfillmentModel') || '';
   const [data,setData]=useState(null), [error,setError]=useState(''),[loading,setLoading]=useState(true);
   const [keys,setKeys]=useState(()=>loadEconomicsColumns(localStorage));
   const [picker,setPicker]=useState(false),[filtersOpen,setFiltersOpen]=useState(false),[filters,setFilters]=useState({});
@@ -84,9 +88,9 @@ export default function Economics() {
   const [drillLoading,setDrillLoading]=useState(false);
   useEffect(()=>{try{localStorage.setItem('economics:columns:v1',JSON.stringify(keys));}catch{}},[keys]);
   useEffect(()=>{let active=true;setLoading(true);setError('');
-    request('/api/v1/economics',{query:{...query,calc_version:calcVersion,eaeu_mode:eaeuMode,ad_mode:adMode}})
+    request('/api/v1/economics',{query:{...query,calc_version:calcVersion,eaeu_mode:eaeuMode,ad_mode:adMode,...(fulfillmentModel?{fulfillment_model:fulfillmentModel}:{})}})
       .then(r=>{if(active)setData(r);}).catch(e=>{if(active)setError(String(e.message||e));})
-      .finally(()=>{if(active)setLoading(false);});return()=>{active=false;};},[searchParams,calcVersion,eaeuMode,adMode]);
+      .finally(()=>{if(active)setLoading(false);});return()=>{active=false;};},[searchParams,calcVersion,eaeuMode,adMode,fulfillmentModel]);
   const visibleCols=ALL_ECONOMICS_COLUMNS.filter(c=>keys.includes(c.key));
   const groups=ECONOMICS_GROUPS.map(g=>({...g,visible:g.columns.filter(c=>keys.includes(c.key))})).filter(g=>g.visible.length);
   const filtered=useMemo(()=>{
@@ -160,6 +164,7 @@ export default function Economics() {
         bucket,
         eaeu_mode: eaeuMode,
         ad_mode: adMode,
+        ...(fulfillmentModel ? { fulfillment_model: fulfillmentModel } : {}),
       },
     })
       .then((res) => setDrillOps(res?.operations || []))
@@ -299,6 +304,7 @@ export default function Economics() {
       return <span className="inline-flex items-center gap-1.5">
         {!marketplace&&badgeText&&<span className="px-1.5 py-0.5 rounded text-[10px] font-semibold bg-[var(--color-surface-container-high)] text-[var(--color-on-surface-variant)] uppercase tracking-wider">{badgeText}</span>}
         {showAcctBadge&&<span className="px-1.5 py-0.5 rounded text-[10px] font-medium bg-[var(--color-surface-container-low)] border border-[var(--color-outline-variant)] text-[var(--color-on-surface-variant)] tabular-nums">{row.account_id}</span>}
+        {(fulfillmentModel||row.fulfillment_model==='MIXED'||(Array.isArray(row.fulfillment_models)&&row.fulfillment_models.length>0))&&<FulfillmentModelBadge model={row.fulfillment_model} models={row.fulfillment_models}/>}
         <BuyerCardLink marketplace={rowMp} productId={row.sku}>{row.offer_id||row.sku}</BuyerCardLink>
       </span>;
     }
@@ -336,6 +342,15 @@ export default function Economics() {
       </select>
       <input data-tour="search" aria-label="Поиск по артикулу" className="min-h-[40px] rounded-lg border px-3 py-2 text-sm" placeholder="Артикул или название" value={search} onChange={e=>setSearch(e.target.value)}/>
     </div>
+    <FulfillmentModelFilter />
+    {fulfillmentModel && (
+      <div className="rounded-xl border border-[var(--color-outline-variant)] bg-[var(--color-surface-container-low)] px-3 py-2 text-xs text-[var(--color-on-surface-variant)]">
+        {t("fulfillment.excludedEconomicsNotice")}
+        {Math.abs(data?.excluded_unattributed_rub || 0) > 0.01 ? (
+          <>: <span className="font-mono font-semibold">{Number(data.excluded_unattributed_rub).toLocaleString("ru-RU", { maximumFractionDigits: 2 })} ₽</span></>
+        ) : null}
+      </div>
+    )}
     {picker&&<div className="md3-card-elevated p-4 max-h-[45vh] overflow-auto grid grid-cols-1 md:grid-cols-3 xl:grid-cols-4 gap-4" aria-label="Выбор столбцов">
       {ECONOMICS_GROUPS.map(g=><fieldset key={g.id}><legend className="font-semibold text-sm mb-2">{g.label||g.columns[0].label}</legend>
         {g.columns.map(c=><label key={c.key} className="flex gap-2 items-start text-xs py-1"><input type="checkbox" checked={keys.includes(c.key)} disabled={c.key==='offer_id'} onChange={()=>toggle(c.key)}/>{c.label}</label>)}

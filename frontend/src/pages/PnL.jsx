@@ -1,9 +1,12 @@
 import { useState, useEffect } from "react";
+import { useSearchParams } from "react-router-dom";
 import { getCurrentPrincipal, request, safeCall } from "../utils/api.js";
+import { useI18n } from "../utils/i18n.jsx";
 import { moneyFmt, percentFmt } from "../utils/formats.js";
 import { Spinner } from "../components/StatusChip.jsx";
 import { usePageFilters } from "../utils/usePageFilters.js";
 import ExpenseForm from "../components/ExpenseForm.jsx";
+import FulfillmentModelFilter from "../components/FulfillmentModelFilter.jsx";
 
 function PnlCard({ label, value, accent, sub }) {
   return (
@@ -16,6 +19,9 @@ function PnlCard({ label, value, accent, sub }) {
 }
 
 export default function PnL() {
+  const { t } = useI18n();
+  const [searchParams] = useSearchParams();
+  const fulfillmentModel = searchParams.get("fulfillmentModel") || "";
   const { query, dateFrom, dateTo, marketplace, accountId } = usePageFilters();
   const [daily, setDaily] = useState([]);
   const [dailyMeta, setDailyMeta] = useState(null);
@@ -28,11 +34,12 @@ export default function PnL() {
 
   const fetchData = (isCancelled) => {
     setLoading(true);
+    const scopedQuery = fulfillmentModel ? { ...query, fulfillment_model: fulfillmentModel } : query;
     Promise.all([
-      safeCall(() => request("/api/v1/pnl", { query, admin: true })),
+      safeCall(() => request("/api/v1/pnl", { query: scopedQuery, admin: true })),
       safeCall(() => request("/api/v1/pnl/expenses", { admin: true })),
       safeCall(getCurrentPrincipal),
-      safeCall(() => request("/api/v1/pnl/daily", { query, admin: true })),
+      safeCall(() => request("/api/v1/pnl/daily", { query: scopedQuery, admin: true })),
     ]).then(([pRes, eRes, meRes, dRes]) => {
       if (isCancelled && isCancelled()) return;
       setDaily(dRes.ok ? dRes.data.items : []);
@@ -75,9 +82,9 @@ export default function PnL() {
     return () => {
       cancelled = true;
     };
-  }, [dateFrom, dateTo, marketplace, accountId]);
+  }, [dateFrom, dateTo, marketplace, accountId, fulfillmentModel]);
 
-  if (loading) return <Spinner />;
+  if (loading) return <div className="space-y-4"><FulfillmentModelFilter /><Spinner /></div>;
 
   const financeStatus = dailyMeta?.finance_status || "complete";
   const financeComplete = financeStatus === "complete";
@@ -119,6 +126,15 @@ export default function PnL() {
 
   return (
     <div className="space-y-4">
+      <FulfillmentModelFilter />
+      {fulfillmentModel && (
+        <div className="rounded-xl border border-[var(--color-outline-variant)] bg-[var(--color-surface-container-low)] px-3 py-2 text-xs text-[var(--color-on-surface-variant)]">
+          {t("fulfillment.excludedPnlNotice")}
+          {Math.abs(dailyMeta?.excluded_unattributed_rub || 0) > 0.01 ? (
+            <>: <span className="font-mono font-semibold">{moneyFmt(dailyMeta.excluded_unattributed_rub)}</span></>
+          ) : null}
+        </div>
+      )}
       {loadError && <p role="alert" className="rounded-xl p-3 text-sm text-[var(--color-error)]">{loadError}</p>}
       {!financeComplete && (
         <div className="rounded-xl border border-amber-300 bg-amber-50 p-4 text-sm text-amber-900 space-y-2">
