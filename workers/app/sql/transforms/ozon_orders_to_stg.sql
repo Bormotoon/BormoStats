@@ -12,7 +12,8 @@ INSERT INTO stg_orders
   price_gross,
   last_change_ts,
   meta_json,
-  ingested_at
+  ingested_at,
+  fulfillment_model
 )
 SELECT
   created AS event_ts,
@@ -25,7 +26,14 @@ SELECT
   NULL AS price_gross,
   parseDateTimeBestEffortOrNull(JSONExtractString(payload, 'in_process_at')) AS last_change_ts,
   payload AS meta_json,
-  ingested_at
+  ingested_at,
+  multiIf(
+    upperUTF8(JSONExtractString(payload, 'delivery_schema')) IN ('FBO', 'FBS', 'RFBS'),
+      upperUTF8(JSONExtractString(payload, 'delivery_schema')),
+    JSONExtractInt(payload, 'delivery_method', 'warehouse_id') > 0, 'FBS',
+    JSONExtractInt(payload, 'analytics_data', 'warehouse_id') > 0, 'FBO',
+    ''
+  ) AS fulfillment_model
 FROM
 (
   SELECT

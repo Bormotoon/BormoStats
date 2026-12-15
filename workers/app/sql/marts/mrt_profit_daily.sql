@@ -12,6 +12,7 @@ SELECT
     s.marketplace,
     s.account_id,
     s.product_id,
+    s.fulfillment_model,
     any(s.nm_id) AS nm_id,
     any(s.ozon_product_id) AS ozon_product_id,
     coalesce(anyLast(p.name), '') AS product_name,
@@ -46,4 +47,4 @@ LEFT JOIN (
     AND s.account_id = p.account_id
     AND s.product_id = p.product_id
 WHERE s.day >= toDate(now(), 'Europe/Moscow') - %(days)s
-GROUP BY s.day, s.marketplace, s.account_id, s.product_id
+GROUP BY s.day, s.marketplace, s.account_id, s.product_id, s.fulfillment_model

@@ -5,12 +5,13 @@
 --   returns_qty  units returned, positive
 -- stg_sales holds returns with a negative qty.
 INSERT INTO mrt_sales_daily
-(day, marketplace, account_id, product_id, qty, revenue, buyer_revenue, payout, has_unconfirmed_payout, returns_qty, updated_at)
+(day, marketplace, account_id, product_id, fulfillment_model, qty, revenue, buyer_revenue, payout, has_unconfirmed_payout, returns_qty, updated_at)
 SELECT
   s.day,
   s.marketplace,
   s.account_id,
   s.product_id,
+  s.fulfillment_model,
   sumIf(s.qty, s.is_return = 0) AS qty,
   sumIf(s.price_gross * s.qty, s.is_return = 0) AS revenue,
   if(
@@ -28,4 +29,4 @@ SELECT
   now() AS updated_at
 FROM stg_sales s FINAL
 WHERE s.day >= toDate(now(), 'Europe/Moscow') - %(days)s
-GROUP BY s.day, s.marketplace, s.account_id, s.product_id
+GROUP BY s.day, s.marketplace, s.account_id, s.product_id, s.fulfillment_model

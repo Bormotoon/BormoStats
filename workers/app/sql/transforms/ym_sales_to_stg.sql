@@ -3,7 +3,7 @@
 -- was first imported already in PARTIALLY_RETURNED / RETURNED state.
 INSERT INTO stg_sales
 (event_ts, marketplace, account_id, order_id, posting_number, srid, product_id, nm_id, ozon_product_id,
- offer_id, qty, price_gross, buyer_price, payout, is_return, last_change_ts, meta_json, ingested_at)
+ offer_id, qty, price_gross, buyer_price, payout, is_return, last_change_ts, meta_json, ingested_at, fulfillment_model)
 WITH mappings AS
 (
     SELECT account_id, offer_id, market_sku
@@ -242,10 +242,17 @@ SELECT d.delivered_at, 'ym', d.account_id, toString(d.order_id), NULL, NULL,
     concat(char(123), '"payout_estimated":true,"raw":', d.payload, char(125)),
     d.payload
   ),
-  now()
+  now(),
+  if(c.campaign_type != '', upperUTF8(c.campaign_type), 'FBY')
 FROM deliveries AS d
 LEFT JOIN order_stats AS os ON os.account_id = d.account_id AND os.order_id = d.order_id AND os.offer_id = d.offer_id
 LEFT JOIN mappings AS m ON m.account_id = d.account_id AND m.offer_id = d.offer_id
+LEFT JOIN
+(
+  SELECT account_id, anyIf(upperUTF8(campaign_type), campaign_type != '') AS campaign_type
+  FROM raw_ym_campaigns FINAL
+  GROUP BY account_id
+) AS c ON c.account_id = d.account_id
 LEFT JOIN price_tariffs AS pt ON pt.account_id = d.account_id
   AND pt.product_id = toString(if(m.market_sku > 0, m.market_sku, d.product_id))
 WHERE d.delivered_at >= now() - toIntervalDay(%(days)s + 2)
@@ -269,8 +276,15 @@ SELECT return_ts + INTERVAL 1 SECOND, 'ym', r.account_id, toString(r.order_id), 
     concat(char(123), '"payout_estimated":true,"raw":', any(r.payload), char(125)),
     any(r.payload)
   ),
-  now()
+  now(),
+  if(any(c.campaign_type) != '', upperUTF8(any(c.campaign_type)), 'FBY')
 FROM returns AS r
+LEFT JOIN
+(
+  SELECT account_id, anyIf(upperUTF8(campaign_type), campaign_type != '') AS campaign_type
+  FROM raw_ym_campaigns FINAL
+  GROUP BY account_id
+) AS c ON c.account_id = r.account_id
 LEFT JOIN price_tariffs AS pt ON pt.account_id = r.account_id AND pt.product_id = toString(r.product_id)
 WHERE r.return_qty > 0 AND r.seller_price IS NOT NULL
   AND r.return_ts >= now() - toIntervalDay(%(days)s + 2)

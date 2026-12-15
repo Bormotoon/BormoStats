@@ -27,27 +27,37 @@ INSERT INTO stg_sales
   is_return,
   last_change_ts,
   meta_json,
-  ingested_at
+  ingested_at,
+  fulfillment_model
 )
 SELECT
-  toDateTime(accrual_day, 'Europe/Moscow') AS event_ts,
+  toDateTime(op.accrual_day, 'Europe/Moscow') AS event_ts,
   'ozon' AS marketplace,
-  account_id,
-  operation_id AS order_id,
-  nullIf(JSONExtractString(payload, 'unit_number'), '') AS posting_number,
+  op.account_id,
+  op.operation_id AS order_id,
+  nullIf(JSONExtractString(op.payload, 'unit_number'), '') AS posting_number,
   NULL AS srid,
-  toString(sku) AS product_id,
+  toString(op.sku) AS product_id,
   NULL AS nm_id,
-  sku AS ozon_product_id,
+  op.sku AS ozon_product_id,
   NULL AS offer_id,
-  toInt32(if(sale_amount < 0, -quantity, quantity)) AS qty,
-  abs(sale_amount) / quantity AS price_gross,
-  nullIf(abs(toFloat64OrZero(JSONExtractString(product, 'commission', 'sale_price', 'amount'))), 0) AS buyer_price,
-  sale_amount + commission AS payout,
-  if(sale_amount < 0, 1, 0) AS is_return,
+  toInt32(if(op.sale_amount < 0, -op.quantity, op.quantity)) AS qty,
+  abs(op.sale_amount) / op.quantity AS price_gross,
+  nullIf(abs(toFloat64OrZero(JSONExtractString(op.product, 'commission', 'sale_price', 'amount'))), 0) AS buyer_price,
+  op.sale_amount + op.commission AS payout,
+  if(op.sale_amount < 0, 1, 0) AS is_return,
   NULL AS last_change_ts,
-  product AS meta_json,
-  ingested_at
+  op.product AS meta_json,
+  op.ingested_at,
+  multiIf(
+    upperUTF8(JSONExtractString(op.payload, 'posting', 'delivery_schema')) IN ('FBO', 'FBS', 'RFBS'),
+      upperUTF8(JSONExtractString(op.payload, 'posting', 'delivery_schema')),
+    upperUTF8(JSONExtractString(p.payload, 'delivery_schema')) IN ('FBO', 'FBS', 'RFBS'),
+      upperUTF8(JSONExtractString(p.payload, 'delivery_schema')),
+    JSONExtractInt(p.payload, 'delivery_method', 'warehouse_id') > 0, 'FBS',
+    JSONExtractInt(p.payload, 'analytics_data', 'warehouse_id') > 0, 'FBO',
+    ''
+  ) AS fulfillment_model
 FROM
 (
   SELECT
@@ -65,7 +75,10 @@ FROM
   WHERE source = 'accrual_by_day'
     AND JSONExtractString(payload, 'accrued_category') = 'POSTING'
     AND operation_ts >= now() - toIntervalDay(%(days)s + 2)
-)
-WHERE sale_amount != 0
-  AND sku != 0
-  AND accrual_day >= toDate(now(), 'Europe/Moscow') - %(days)s
+) AS op
+LEFT JOIN raw_ozon_postings AS p FINAL
+  ON p.account_id = op.account_id
+  AND p.posting_number = nullIf(JSONExtractString(op.payload, 'unit_number'), '')
+WHERE op.sale_amount != 0
+  AND op.sku != 0
+  AND op.accrual_day >= toDate(now(), 'Europe/Moscow') - %(days)s

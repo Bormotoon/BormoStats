@@ -78,6 +78,10 @@ def build_query_parameters(
     if dataset == "stocks_current":
         params["as_of"] = date.fromisoformat(raw["as_of"]) if raw.get("as_of") else date.today()
         params["include_costs"] = 1 if raw.get("include_costs") is True else 0
+    if (
+        dataset in {"stocks_current", "sales_daily", "pnl", "economics"}
+        or "fulfillment_model" in raw
+    ):
         params["fulfillment_model"] = str(raw.get("fulfillment_model") or "")
     return params
 

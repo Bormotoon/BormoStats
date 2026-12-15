@@ -168,7 +168,10 @@ def _check_duplicate_grains(client: clickhouse_connect.driver.Client) -> DataQua
         ("stg_funnel_daily", ("marketplace", "account_id", "day", "product_id")),
         ("stg_ads_daily", ("marketplace", "account_id", "day", "campaign_id")),
         ("stg_finance_ops", ("marketplace", "account_id", "operation_id", "operation_ts")),
-        ("mrt_sales_daily", ("marketplace", "account_id", "day", "product_id")),
+        (
+            "mrt_sales_daily",
+            ("marketplace", "account_id", "day", "product_id", "fulfillment_model"),
+        ),
         ("mrt_stock_daily", ("marketplace", "account_id", "day", "product_id", "warehouse_id")),
         ("mrt_funnel_daily", ("marketplace", "account_id", "day", "product_id")),
         ("mrt_ads_daily", ("marketplace", "account_id", "day", "campaign_id")),
