@@ -24,8 +24,8 @@
 | Bid change | WB | `PATCH advert-api.wildberries.ru/api/advert/v1/bids` (per campaign + nm_id + placement, kopecks) | `WB_TOKEN_PROMOTION` |
 | Price change | WB | `POST discounts-prices-api.wildberries.ru/api/v2/upload/task` (`nmID`, list `price`, `discount` kept) | `WB_TOKEN_PRICES` |
 | Price change | Ozon | `POST api-seller.ozon.ru/v1/product/import/prices` (`price`, `old_price` scaled with it, `min_price` = `price`) | `OZON_CLIENT_ID` / `OZON_API_KEY` |
-| Stock update | WB | `PUT marketplace-api.wildberries.ru/api/v3/stocks/{warehouseId}` (`chrtId`, `amount`) | `WB_TOKEN_MARKETPLACE` |
-| Stock update | Ozon | `POST api-seller.ozon.ru/v2/products/stocks` (≤100 items per call) | `OZON_CLIENT_ID` / `OZON_API_KEY` |
+| Stock update | WB | `PUT marketplace-api.wildberries.ru/api/v3/stocks/{warehouseId}` (`chrtId`, `amount`; seller warehouses `FBS/DBS/DBW` only — verified against `dim_account` + `raw_wb_warehouses`; `FBW` / `<= 0` / foreign warehouses rejected; collection uses `POST /api/analytics/v1/stocks-report/seller-warehouses` + `GET /api/v3/warehouses` with `POST /api/v3/stocks/{warehouseId}` fallback) | `WB_TOKEN_MARKETPLACE` |
+| Stock update | Ozon | `POST api-seller.ozon.ru/v2/products/stocks` (≤100 items per call; seller warehouses `FBS/rFBS` only — verified against `dim_account` + `raw_ozon_warehouses`; `FBO` / `disabled` / `<= 0` / foreign warehouses rejected; collection uses `POST /v2/warehouse/list` + `POST /v1/product/info/warehouse/stocks` with `/v4/product/info/stocks` fallback) | `OZON_CLIENT_ID` / `OZON_API_KEY` |
 | Price change | YM | `POST /v2/campaigns/{campaignId}/offer-prices/updates` (routes each rule's `account_id` to its exact `campaignId` for FBY/FBS/DBS/Express) | `YM_API_KEY_PRICING` or `YM_API_KEY` |
 | Stock update | YM | `POST /api/v1/integrations/stock/update` (FBS/DBS/Express only; FBY is rejected, explicit `account_id` required when multiple non-FBY campaigns exist) | `YM_API_KEY` |
 

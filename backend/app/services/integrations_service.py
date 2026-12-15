@@ -119,9 +119,9 @@ class IntegrationsService:
                 if marketplace is None or marketplace == mp
             ]
         if marketplace is None or marketplace == "wb":
-            results.append(resolved._push_wb_stock(items))
+            results.append(resolved._push_wb_stock(items, account_id=account_id))
         if marketplace is None or marketplace == "ozon":
-            results.append(resolved._push_ozon_stock(items))
+            results.append(resolved._push_ozon_stock(items, account_id=account_id))
         if marketplace is None or marketplace == "ym":
             results.append(
                 resolved._push_ym_stock(items, account_id=account_id, ym_conn=snapshots.get("ym"))
@@ -135,22 +135,65 @@ class IntegrationsService:
         )
         return results
 
-    def _push_wb_stock(self, items: list[StockUpdateItem]) -> StockUpdateResult:
+    def _push_wb_stock(
+        self, items: list[StockUpdateItem], account_id: str | None = None
+    ) -> StockUpdateResult:
         token = self._settings.wb_marketplace_token
         if not token:
             return StockUpdateResult(
                 marketplace="wb", success=False, errors=["WB_TOKEN_MARKETPLACE not configured"]
             )
+        resolved_aid = account_id or getattr(self._settings, "wb_account_id", "") or "default"
+        accounts = self._ch.query(
+            "SELECT count() FROM dim_account FINAL WHERE marketplace = 'wb' "
+            "AND account_id = {aid:String} AND organization_id = {oid:String}",
+            parameters={"aid": resolved_aid, "oid": self._org},
+        )
+        if not accounts.result_rows or not accounts.result_rows[0][0]:
+            return StockUpdateResult(
+                marketplace="wb",
+                success=False,
+                errors=["Wildberries account is not available to this organization"],
+            )
+
+        wh_rows = self._ch.query(
+            "SELECT warehouse_id, is_deleting FROM raw_wb_warehouses FINAL "
+            "WHERE account_id = {aid:String}",
+            parameters={"aid": resolved_aid},
+        ).result_rows
+        if not wh_rows:
+            return StockUpdateResult(
+                marketplace="wb",
+                success=False,
+                errors=[
+                    "Склады продавца WB не синхронизированы; "
+                    "сначала выполните синхронизацию остатков WB"
+                ],
+            )
+        owned_wb_warehouses = {int(row[0]): int(row[1] or 0) for row in wh_rows}
+
         by_warehouse: dict[int, list[tuple[int, int]]] = defaultdict(list)
         errors: list[str] = []
         for item in items:
             if item.warehouse_id is None:
                 errors.append(f"{item.sku}: warehouse_id is required for WB")
+            elif item.warehouse_id <= 0:
+                errors.append(
+                    "Остатки FBW управляются складами Wildberries; "
+                    "выберите склад продавца (FBS/DBS)"
+                )
+            elif item.warehouse_id not in owned_wb_warehouses:
+                errors.append(
+                    f"Склад WB {item.warehouse_id} не принадлежит вашему кабинету "
+                    "(или является складом FBW)"
+                )
+            elif owned_wb_warehouses[item.warehouse_id]:
+                errors.append(f"Склад WB {item.warehouse_id} находится в процессе удаления")
             elif not item.sku.isdigit():
                 errors.append(f"{item.sku}: WB expects the numeric size id (chrtId) as sku")
             else:
                 by_warehouse[item.warehouse_id].append((int(item.sku), item.stock))
-        if not by_warehouse:
+        if errors or not by_warehouse:
             return StockUpdateResult(marketplace="wb", success=False, errors=errors)
         with WbActionsClient(marketplace_token=token) as client:
             for warehouse_id, amounts in by_warehouse.items():
@@ -164,7 +207,9 @@ class IntegrationsService:
                     )
         return StockUpdateResult(marketplace="wb", success=not errors, errors=errors)
 
-    def _push_ozon_stock(self, items: list[StockUpdateItem]) -> StockUpdateResult:
+    def _push_ozon_stock(
+        self, items: list[StockUpdateItem], account_id: str | None = None
+    ) -> StockUpdateResult:
         client_id = self._settings.ozon_client_id
         api_key = self._settings.ozon_api_key
         if not client_id or not api_key:
@@ -173,17 +218,72 @@ class IntegrationsService:
                 success=False,
                 errors=["OZON_CLIENT_ID or OZON_API_KEY not configured"],
             )
-        stocks = [
-            (item.sku, item.stock, item.warehouse_id)
-            for item in items
-            if item.warehouse_id is not None
-        ]
-        if not stocks:
+        resolved_aid = account_id or getattr(self._settings, "ozon_account_id", "") or "default"
+        accounts = self._ch.query(
+            "SELECT count() FROM dim_account FINAL WHERE marketplace = 'ozon' "
+            "AND account_id = {aid:String} AND organization_id = {oid:String}",
+            parameters={"aid": resolved_aid, "oid": self._org},
+        )
+        if not accounts.result_rows or not accounts.result_rows[0][0]:
             return StockUpdateResult(
                 marketplace="ozon",
                 success=False,
-                errors=["No items with warehouse_id — required for Ozon stock update"],
+                errors=["Ozon account is not available to this organization"],
             )
+
+        wh_rows = self._ch.query(
+            "SELECT warehouse_id, status FROM raw_ozon_warehouses FINAL "
+            "WHERE account_id = {aid:String}",
+            parameters={"aid": resolved_aid},
+        ).result_rows
+        if not wh_rows:
+            return StockUpdateResult(
+                marketplace="ozon",
+                success=False,
+                errors=[
+                    "Склады продавца Ozon не синхронизированы; "
+                    "сначала выполните синхронизацию остатков Ozon"
+                ],
+            )
+        owned_ozon_warehouses = {int(row[0]): str(row[1] or "").lower() for row in wh_rows}
+
+        stocks: list[tuple[str, int, int]] = []
+        errors: list[str] = []
+        for item in items:
+            if item.warehouse_id is None:
+                errors.append("No items with warehouse_id — required for Ozon stock update")
+            elif item.warehouse_id <= 0:
+                errors.append(
+                    "Остатки FBO управляются складами Ozon; выберите склад продавца FBS/rFBS"
+                )
+            elif item.warehouse_id not in owned_ozon_warehouses:
+                fbo_hits = 0
+                try:
+                    fbo_res = self._ch.query(
+                        "SELECT count() FROM raw_ozon_stocks FINAL "
+                        "WHERE account_id = {aid:String} AND warehouse_id = {wid:Int64} "
+                        "AND fulfillment_model = 'FBO'",
+                        parameters={"aid": resolved_aid, "wid": item.warehouse_id},
+                    )
+                    fbo_hits = int(fbo_res.result_rows[0][0]) if fbo_res.result_rows else 0
+                except Exception:
+                    fbo_hits = 0
+                if fbo_hits > 0:
+                    errors.append(
+                        "Остатки FBO управляются складами Ozon; выберите склад продавца FBS/rFBS"
+                    )
+                else:
+                    errors.append(f"Склад Ozon {item.warehouse_id} не принадлежит вашему кабинету")
+            elif owned_ozon_warehouses[item.warehouse_id] in ("disabled", "archived"):
+                errors.append(
+                    f"Склад Ozon {item.warehouse_id} отключён "
+                    f"({owned_ozon_warehouses[item.warehouse_id]})"
+                )
+            else:
+                stocks.append((item.sku, item.stock, item.warehouse_id))
+
+        if errors or not stocks:
+            return StockUpdateResult(marketplace="ozon", success=False, errors=errors)
         with OzonActionsClient(client_id=client_id, api_key=api_key) as client:
             result = client.set_stocks(stocks)
         if not result.ok:

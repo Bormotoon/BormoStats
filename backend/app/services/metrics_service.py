@@ -99,6 +99,7 @@ class MetricsService:
         limit: int,
         offset: int,
         include_costs: bool = False,
+        fulfillment_model: str = "",
     ) -> list[dict[str, Any]]:
         resolved_as_of = as_of or datetime.now(ZoneInfo("Europe/Moscow")).date()
         return self._run(
@@ -110,6 +111,7 @@ class MetricsService:
             limit=limit,
             offset=offset,
             include_costs=1 if include_costs else 0,
+            fulfillment_model=fulfillment_model,
         )
 
     def funnel_daily(

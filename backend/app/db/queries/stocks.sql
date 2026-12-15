@@ -28,23 +28,68 @@ legacy_costs AS (
   GROUP BY marketplace, product_id
 ),
 warehouses AS (
-  SELECT 'ozon' AS marketplace, account_id, warehouse_id,
-    argMax(JSONExtractString(payload, 1, 'warehouse_name'), snapshot_ts) AS warehouse_name
-  FROM raw_ozon_stocks FINAL
-  WHERE snapshot_ts >= now() - INTERVAL 7 DAY AND warehouse_id IS NOT NULL
-  GROUP BY account_id, warehouse_id
-  UNION ALL
-  SELECT 'wb' AS marketplace, account_id, toInt64(warehouse_id) AS warehouse_id,
-    argMax(JSONExtractString(payload, 1, 'warehouseName'), snapshot_ts) AS warehouse_name
-  FROM raw_wb_stocks FINAL
-  WHERE snapshot_ts >= now() - INTERVAL 7 DAY AND warehouse_id IS NOT NULL
-  GROUP BY account_id, warehouse_id
-  UNION ALL
-  SELECT 'ym' AS marketplace, account_id, warehouse_id,
-    argMax(warehouse_name, snapshot_ts) AS warehouse_name
-  FROM raw_ym_stocks FINAL
-  WHERE snapshot_ts >= now() - INTERVAL 7 DAY
-  GROUP BY account_id, warehouse_id
+  SELECT
+    marketplace,
+    account_id,
+    warehouse_id,
+    argMax(warehouse_name, (warehouse_name != '', priority)) AS warehouse_name,
+    argMax(fulfillment_model, (fulfillment_model != '', priority)) AS fulfillment_model
+  FROM (
+    SELECT 'ozon' AS marketplace, account_id, warehouse_id,
+      name AS warehouse_name, upperUTF8(fulfillment_model) AS fulfillment_model,
+      toUInt8(1) AS priority
+    FROM raw_ozon_warehouses FINAL
+    UNION ALL
+    SELECT 'ozon' AS marketplace, account_id, warehouse_id,
+      argMax(JSONExtractString(payload, 1, 'warehouse_name'), snapshot_ts) AS warehouse_name,
+      argMax(upperUTF8(fulfillment_model), snapshot_ts) AS fulfillment_model,
+      toUInt8(0) AS priority
+    FROM raw_ozon_stocks FINAL
+    WHERE snapshot_ts >= now() - INTERVAL 7 DAY AND warehouse_id IS NOT NULL
+    GROUP BY account_id, warehouse_id
+    UNION ALL
+    SELECT 'wb' AS marketplace, account_id, warehouse_id,
+      name AS warehouse_name, upperUTF8(fulfillment_model) AS fulfillment_model,
+      toUInt8(1) AS priority
+    FROM raw_wb_warehouses FINAL
+    UNION ALL
+    SELECT 'wb' AS marketplace, account_id, toInt64(warehouse_id) AS warehouse_id,
+      argMax(JSONExtractString(payload, 1, 'warehouseName'), snapshot_ts) AS warehouse_name,
+      argMax(upperUTF8(fulfillment_model), snapshot_ts) AS fulfillment_model,
+      toUInt8(0) AS priority
+    FROM raw_wb_stocks FINAL
+    WHERE snapshot_ts >= now() - INTERVAL 7 DAY AND warehouse_id IS NOT NULL
+    GROUP BY account_id, warehouse_id
+    UNION ALL
+    SELECT 'ym' AS marketplace, account_id, warehouse_id,
+      argMax(warehouse_name, snapshot_ts) AS warehouse_name,
+      '' AS fulfillment_model,
+      toUInt8(0) AS priority
+    FROM raw_ym_stocks FINAL
+    WHERE snapshot_ts >= now() - INTERVAL 7 DAY
+    GROUP BY account_id, warehouse_id
+  )
+  GROUP BY marketplace, account_id, warehouse_id
+),
+stock_models AS (
+  SELECT
+    day,
+    marketplace,
+    account_id,
+    product_id,
+    ifNull(warehouse_id, -1) AS warehouse_key,
+    argMax(upperUTF8(fulfillment_model), snapshot_ts) AS eff_fulfillment_model
+  FROM stg_stocks FINAL
+  WHERE day <= %(as_of)s
+    AND (%(marketplace)s = '' OR marketplace = %(marketplace)s)
+    AND (%(account_id)s = '' OR account_id = %(account_id)s)
+    AND fulfillment_model != ''
+  GROUP BY day, marketplace, account_id, product_id, warehouse_key
+),
+ym_campaigns AS (
+  SELECT account_id, any(upperUTF8(campaign_type)) AS campaign_type
+  FROM raw_ym_campaigns FINAL
+  GROUP BY account_id
 ),
 latest AS (
   SELECT marketplace, account_id, max(day) AS current_day
@@ -137,7 +182,16 @@ SELECT
   if(%(include_costs)s = 1 AND cost_price_rub IS NOT NULL, round(sum(s.stock_end) * cost_price_rub, 2), NULL) AS stock_value_rub,
   any(oe.erp_available_qty) AS erp_available_qty,
   any(oe.erp_intransit_qty) AS erp_intransit_qty,
-  any(oe.assortment_id) AS assortment_id
+  any(oe.assortment_id) AS assortment_id,
+  multiIf(
+    any(sm.eff_fulfillment_model) != '', any(sm.eff_fulfillment_model),
+    any(w.fulfillment_model) != '', any(w.fulfillment_model),
+    s.marketplace = 'wb', 'FBW',
+    s.marketplace = 'ozon' AND s.warehouse_id IS NULL, 'FBS',
+    s.marketplace = 'ozon', 'FBO',
+    s.marketplace = 'ym', coalesce(nullIf(any(ymc.campaign_type), ''), 'FBY'),
+    ''
+  ) AS fulfillment_model
 FROM scoped AS s
 INNER JOIN latest AS l
   ON s.marketplace = l.marketplace
@@ -158,6 +212,15 @@ LEFT JOIN warehouses AS w
   ON s.marketplace = w.marketplace
   AND s.account_id = w.account_id
   AND ifNull(s.warehouse_id, -1) = w.warehouse_id
+LEFT JOIN stock_models AS sm
+  ON s.day = sm.day
+  AND s.marketplace = sm.marketplace
+  AND s.account_id = sm.account_id
+  AND s.product_id = sm.product_id
+  AND ifNull(s.warehouse_id, -1) = sm.warehouse_key
+LEFT JOIN ym_campaigns AS ymc
+  ON s.marketplace = 'ym'
+  AND s.account_id = ymc.account_id
 LEFT JOIN sales_14d AS s14
   ON s.marketplace = s14.marketplace
   AND s.account_id = s14.account_id
@@ -169,6 +232,12 @@ LEFT JOIN product_totals AS pt
 LEFT JOIN offer_erp AS oe
   ON n.article = oe.offer_id
 GROUP BY s.day, s.marketplace, s.account_id, s.product_id, s.warehouse_id
+HAVING (
+  %(fulfillment_model)s = ''
+  OR (%(fulfillment_model)s = 'fbo' AND fulfillment_model IN ('FBO', 'FBW', 'FBY'))
+  OR (%(fulfillment_model)s = 'fbs' AND fulfillment_model IN ('FBS'))
+  OR (%(fulfillment_model)s = 'dbs' AND fulfillment_model IN ('DBS', 'RFBS', 'DBW', 'EXPRESS', 'PICKUP', 'EDBS'))
+)
 ORDER BY stock_end ASC, s.marketplace, s.product_id
 LIMIT %(limit)s
 OFFSET %(offset)s

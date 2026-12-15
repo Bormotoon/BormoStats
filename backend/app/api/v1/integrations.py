@@ -87,6 +87,60 @@ def stock_config(
                     "stock_push_supported": ptype != "FBY",
                 }
             )
+    wb_warehouses: list[dict[str, Any]] = []
+    try:
+        for aid, wid, name, dtype, model, is_del in ch.query(
+            "SELECT w.account_id, w.warehouse_id, w.name, w.delivery_type, "
+            "w.fulfillment_model, w.is_deleting "
+            "FROM raw_wb_warehouses AS w FINAL "
+            "INNER JOIN ("
+            "  SELECT account_id FROM dim_account FINAL "
+            "  WHERE marketplace = 'wb' AND organization_id = {oid:String}"
+            ") AS a ON a.account_id = w.account_id "
+            "ORDER BY w.account_id, w.warehouse_id",
+            parameters={"oid": auth.organization_id},
+        ).result_rows:
+            wb_warehouses.append(
+                {
+                    "account_id": str(aid),
+                    "warehouse_id": int(wid),
+                    "name": str(name or ""),
+                    "delivery_type": int(dtype or 0),
+                    "fulfillment_model": str(model or "FBS"),
+                    "stock_push_supported": not bool(is_del),
+                }
+            )
+    except Exception:
+        pass
+
+    ozon_warehouses: list[dict[str, Any]] = []
+    try:
+        for aid, wid, name, is_rfbs, model, wh_status in ch.query(
+            "SELECT w.account_id, w.warehouse_id, w.name, w.is_rfbs, "
+            "w.fulfillment_model, w.status "
+            "FROM raw_ozon_warehouses AS w FINAL "
+            "INNER JOIN ("
+            "  SELECT account_id FROM dim_account FINAL "
+            "  WHERE marketplace = 'ozon' AND organization_id = {oid:String}"
+            ") AS a ON a.account_id = w.account_id "
+            "ORDER BY w.account_id, w.warehouse_id",
+            parameters={"oid": auth.organization_id},
+        ).result_rows:
+            st = str(wh_status or "").lower()
+            ozon_warehouses.append(
+                {
+                    "account_id": str(aid),
+                    "warehouse_id": int(wid),
+                    "name": str(name or ""),
+                    "is_rfbs": bool(is_rfbs),
+                    "fulfillment_model": str(model or ("RFBS" if is_rfbs else "FBS")),
+                    "status": st,
+                    "stock_push_supported": st not in ("disabled", "archived"),
+                }
+            )
+    except Exception:
+        pass
+
     return {
         "ym_stock_mode": resolved_settings.ym_stock_mode,
         "ym_campaign_id": resolved_settings.ym_campaign_id,
@@ -96,6 +150,8 @@ def stock_config(
             or "default"
         ),
         "ym_accounts": ym_accounts,
+        "wb_warehouses": wb_warehouses,
+        "ozon_warehouses": ozon_warehouses,
     }
 
 

@@ -22,6 +22,7 @@ def stocks_current(
     auth: AnalyticsReadAuth,
     filters: ListQueryParams = Depends(get_list_query_params),
     as_of: date | None = Query(default=None),
+    fulfillment_model: str | None = Query(default=None, pattern=r"^(fbo|fbs|dbs)$"),
     client: ChClientDependency,
     cache: QueryCacheDependency,
 ) -> dict[str, object]:
@@ -36,6 +37,7 @@ def stocks_current(
         limit=filters.query_limit,
         offset=filters.offset,
         include_costs=can_view_costs,
+        fulfillment_model=fulfillment_model or "",
     )
     if not can_view_costs:
         items = [{**row, "cost_price_rub": None, "stock_value_rub": None} for row in items]
