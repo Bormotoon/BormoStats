@@ -5,6 +5,30 @@
 All notable changes to this project are documented here. The project follows
 [Semantic Versioning](https://semver.org/); database migrations are listed per release.
 
+## [1.7.5] — 2026-12-16
+
+**End-to-end fulfillment model slice (`FBO/FBW/FBY` | `FBS` | `DBS/rFBS`), Yandex Market multi-Campaign ID (#128), WB/Ozon seller warehouses, and Unit Economics v2.**
+
+### Added
+
+- **End-to-end `fulfillment_model` slice & filter (WB + Ozon + YM, migration `0067`):**
+  - Canonical `common/fulfillment.py` contract, `fulfillment_model` column in `stg_orders` / `stg_sales`, and `ORDER BY` key extension in `mrt_sales_daily`, `mrt_finance_daily`, `mrt_profit_daily`, and `mrt_pnl_monthly` (with lossless rollback).
+  - Marketplace-native extraction: `warehouseType` / `srid` / `raw_wb_warehouses` for WB, `delivery_schema` / `raw_ozon_postings` plus category breakdown (`logistics`, `reverse_logistics`, `acquiring`, `penalties`) for Ozon, and `raw_ym_campaigns` for YM.
+  - Filtering and `QueryCache` key isolation across `/api/v1/stocks/current`, `/api/v1/sales/daily`, `/api/v1/economics`, `/api/v1/economics/operations`, `/api/v1/pnl`, `/api/v1/pnl/daily`, and CSV exports.
+  - Strict conservation (`FBO + FBS + DBS + unattributed == All`): account-wide deductions, ads, and `dim_additional_expense` are never duplicated across models and are surfaced via `excluded_unattributed_rub`.
+  - Shared `FulfillmentModelFilter` & `FulfillmentModelBadge` components (URL-synced) across Stocks, Sales, Economics, and PnL.
+- **Yandex Market multi-Campaign ID (#128):**
+  - Comma-separated Campaign IDs in `YM_CAMPAIGN_ID` (`FBY`, `FBS`, `DBS`, `Express` under one `Business ID`), API campaign discovery, account switcher UI, and anti-duplication guards.
+- **WB & Ozon seller warehouses + FBS/rFBS stock parity (migration `0066`):**
+  - `raw_wb_warehouses` and `raw_ozon_warehouses` directories, FBS/rFBS stock collection, and server-side warehouse ownership checks on stock push.
+- **Unit Economics v2 (migration `0065`):**
+  - Per-SKU operation drill-down (`/api/v1/economics/operations` + modal), historical COGS, confirmed-zero COGS, and 3-marketplace coverage status parity.
+
+### Changed & Fixed
+
+- **Settings workspace:** moved Settings from the sidebar into `#/settings` with updated guided tours and E2E tests.
+- **Reliability & correctness:** enforced strict `N:1` `LEFT JOIN`s in SQL transforms/marts, multi-model aggregation in `finance_daily.sql` and `funnel.py`, and full column rendering in `Sales.jsx`.
+
 ## [1.7.0] — 2026-12-12
 
 **Bilingual interactive page tours with progress tracking, sidebar/table/select UX polish, Yandex Market unit economics (TZ 1.3), and API/export security hardening.**

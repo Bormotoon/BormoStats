@@ -74,8 +74,9 @@ starts in **dry-run**, and requires an explicit global switch (`MARKETPLACE_ACTI
 
 ### 📊 Multi-Marketplace Analytics & Finance
 
-- **Three marketplaces in one model**: **Wildberries**, **Ozon**, and **Yandex Market** with per-account and cross-marketplace filtering
-- **Article Unit Economics (`/#/economics`)**: $O(N + S)$ streaming engine with **66 expandable columns** (18-column compact vs. 66-column full Excel-style view, custom column picker, domestic RF vs. EAEU/CIS buyouts, SKU-linked ads, unallocated expenses row, realization tax, operating & net profit, ROI, and ABC class)
+- **Three marketplaces in one model**: **Wildberries**, **Ozon**, and **Yandex Market** with per-account and cross-marketplace filtering, plus **multi-Campaign ID support for YM** (`FBY`/`FBS`/`DBS`/`Express` under a single `Business ID`)
+- **End-to-end fulfillment model slice (`FBO/FBW/FBY` | `FBS` | `DBS/rFBS`)**: unified filter and model badges across Stocks, Sales, Economics (including operation drill-down), and P&L for all three marketplaces without double-counting account-wide or external expenses
+- **Article Unit Economics (`/#/economics`)**: $O(N + S)$ streaming engine (v2) with operation drill-down modal, domestic RF vs. EAEU/CIS buyouts, SKU-linked ads, unallocated expenses row, realization tax, operating & net profit, ROI, and ABC class
 - **Universal Funnel & Cohort Economics (`/#/funnel`)**: 50+ funnel, ad (Auto vs. CPC), stock turnover, 90-day buyout rate, and unit-economics forecast metrics, plus manual `.xlsx`/`.csv` funnel report import
 - **Finance & Historical Valuation (`as_of`)**: cabinet balances, daily accruals broken down by commission, acquiring, logistics, reverse logistics, storage, acceptance, penalties, and payouts; point-in-time stock and COGS valuation (`as_of`)
 - **Daily & Monthly P&L + Realization Taxes (`/#/pnl`, `/#/taxes`, `/#/sales-monthly`)**: dated and monthly indirect expenses, Ozon factoring adjustments, realization tax calculation (`confirmed` closed reports vs. `estimated` open days), USN 6% + 1% over 300k RUB calculator, and monthly sales summary up to 730 days
