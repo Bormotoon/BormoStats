@@ -161,16 +161,46 @@ def parse_postings(
     return postings_rows, items_rows
 
 
+def parse_warehouses(
+    records: list[dict[str, Any]],
+    run_id: str,
+    account_id: str,
+    snapshot_ts: datetime,
+) -> list[dict[str, Any]]:
+    """Parse ``POST /v2/warehouse/list`` seller warehouses directory."""
+    snap = as_ch_datetime(snapshot_ts)
+    rows: list[dict[str, Any]] = []
+    for item in records:
+        warehouse_id = _safe_int(item.get("warehouse_id") or item.get("id"))
+        if warehouse_id <= 0:
+            continue
+        is_rfbs = 1 if item.get("is_rfbs") else 0
+        rows.append(
+            {
+                "run_id": run_id,
+                "account_id": account_id,
+                "warehouse_id": warehouse_id,
+                "name": str(item.get("name") or ""),
+                "status": str(item.get("status") or "").lower(),
+                "is_rfbs": is_rfbs,
+                "fulfillment_model": "RFBS" if is_rfbs else "FBS",
+                "snapshot_ts": snap,
+                "payload": json.dumps(item, ensure_ascii=True),
+            }
+        )
+    return rows
+
+
 def parse_stocks(
     records: list[dict[str, Any]],
     run_id: str,
     account_id: str,
     snapshot_ts: datetime,
 ) -> list[dict[str, Any]]:
-    """Parse ``/v4/product/info/stocks`` items and ``/v1/analytics/stocks`` FBO rows.
+    """Parse Ozon FBO analytics, per-warehouse FBS/rFBS stocks, and v4 fallback items.
 
-    Rows are summed per (SKU, warehouse) because that is the table's dedup key; a v4
-    stock spread over several warehouses has no single warehouse and is stored as NULL.
+    Rows are summed per ``(SKU, warehouse_id)`` so FBO, FBS, and rFBS warehouses of the
+    same product are preserved as distinct rows without collapsing ``warehouse_id`` to NULL.
     """
     snap = as_ch_datetime(snapshot_ts)
     has_fbo_analytics = any("available_stock_count" in item for item in records)
@@ -182,6 +212,7 @@ def parse_stocks(
         warehouse_id: int | None,
         present: int,
         reserved: int,
+        fulfillment_model: str,
         part: dict[str, Any],
     ) -> None:
         row = grouped.get((sku, warehouse_id))
@@ -195,8 +226,11 @@ def parse_stocks(
                 "warehouse_id": warehouse_id,
                 "present": 0,
                 "reserved": 0,
+                "fulfillment_model": fulfillment_model,
                 "parts": [],
             }
+        elif not row["offer_id"] and offer_id:
+            row["offer_id"] = offer_id
         row["present"] += present
         row["reserved"] += reserved
         row["parts"].append(part)
@@ -209,7 +243,43 @@ def parse_stocks(
                 _safe_int(item.get("warehouse_id")) or None,
                 _safe_int(item.get("available_stock_count")),
                 0,
+                "FBO",
                 {"type": "fbo", **item},
+            )
+            continue
+
+        if item.get("_source") == "warehouse_stocks" or (
+            "stocks" not in item
+            and (
+                "present" in item
+                or "free_stock" in item
+                or "free_to_sell" in item
+                or "free_to_sell_amount" in item
+            )
+        ):
+            model = str(
+                item.get("fulfillment_model") or ("RFBS" if item.get("is_rfbs") else "FBS")
+            ).upper()
+            present_val = (
+                item.get("present")
+                if "present" in item
+                else item.get("free_stock")
+                if "free_stock" in item
+                else item.get("free_to_sell")
+                if "free_to_sell" in item
+                else item.get("free_to_sell_amount")
+            )
+            reserved_val = (
+                item.get("reserved") if "reserved" in item else item.get("reserved_amount")
+            )
+            add(
+                _safe_int(item.get("sku")) or _safe_int(item.get("product_id")),
+                item.get("offer_id"),
+                _safe_int(item.get("warehouse_id")) or None,
+                _safe_int(present_val),
+                _safe_int(reserved_val),
+                model,
+                {"type": model.lower(), **item},
             )
             continue
 
@@ -219,8 +289,10 @@ def parse_stocks(
         for stock in stocks:
             if not isinstance(stock, dict):
                 continue
-            if has_fbo_analytics and str(stock.get("type") or "").lower() == "fbo":
+            stock_type = str(stock.get("type") or "").lower()
+            if has_fbo_analytics and stock_type == "fbo":
                 continue
+            model = "FBO" if stock_type == "fbo" else ("RFBS" if stock_type == "rfbs" else "FBS")
             warehouse_ids = stock.get("warehouse_ids")
             warehouse_id = (
                 _safe_int(warehouse_ids[0]) or None
@@ -233,6 +305,7 @@ def parse_stocks(
                 warehouse_id,
                 _safe_int(stock.get("present")),
                 _safe_int(stock.get("reserved")),
+                model,
                 {"product_id": item.get("product_id"), **stock},
             )
 

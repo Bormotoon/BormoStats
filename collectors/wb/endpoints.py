@@ -22,6 +22,7 @@ SALES_PATH = "/api/v1/supplier/sales"
 ORDERS_PATH = "/api/v1/supplier/orders"
 # /api/v1/supplier/stocks was switched off on 2026-06-23; the analytics report replaces it
 STOCKS_PATH = "/api/analytics/v1/stocks-report/wb-warehouses"
+SELLER_WAREHOUSES_STOCKS_PATH = "/api/analytics/v1/stocks-report/seller-warehouses"
 STOCKS_PAGE_LIMIT = 250000
 # v2 /api/v2/nm-report/detail was removed by WB (404); v3 returns per-period totals per card
 FUNNEL_PATH = "/api/analytics/v3/sales-funnel/products"
@@ -29,6 +30,9 @@ FUNNEL_PAGE_LIMIT = 1000
 
 # Write APIs (verified against WB OpenAPI specs, 2026)
 MARKETPLACE_BASE_URL = "https://marketplace-api.wildberries.ru"
+MARKETPLACE_WAREHOUSES_PATH = "/api/v3/warehouses"
+MARKETPLACE_STOCKS_PATH = "/api/v3/stocks/{warehouse_id}"
+MARKETPLACE_STOCKS_BATCH = 1000
 PRICES_BASE_URL = "https://discounts-prices-api.wildberries.ru"
 ADVERT_BASE_URL = "https://advert-api.wildberries.ru"
 

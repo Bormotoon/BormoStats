@@ -35,6 +35,7 @@ from collectors.ozon.parsers import (
     parse_finance_balance,
     parse_postings,
     parse_stocks,
+    parse_warehouses,
 )
 from common.finance import FINANCE_CATEGORIES
 
@@ -110,6 +111,19 @@ RAW_OZON_STOCKS_COLUMNS = [
     "warehouse_id",
     "present",
     "reserved",
+    "payload",
+    "fulfillment_model",
+]
+
+RAW_OZON_WAREHOUSES_COLUMNS = [
+    "run_id",
+    "account_id",
+    "warehouse_id",
+    "name",
+    "status",
+    "is_rfbs",
+    "fulfillment_model",
+    "snapshot_ts",
     "payload",
 ]
 
@@ -674,14 +688,91 @@ def ozon_stocks_snapshot(account_id: str = OZON_ACCOUNT_ID) -> dict[str, Any]:
     if ozon is None:
         return {"status": "skipped", "reason": "missing Ozon credentials"}
 
+    def _load_ozon_skus() -> list[int]:
+        skus: list[int] = []
+        try:
+            rows = ch_client.query(
+                "SELECT DISTINCT toUInt64OrZero(product_id) AS sku "
+                "FROM dim_product FINAL "
+                "WHERE marketplace = 'ozon' AND account_id = {aid:String} "
+                "AND toUInt64OrZero(product_id) > 0",
+                parameters={"aid": account_id},
+            ).result_rows
+            skus.extend(int(row[0]) for row in rows if row and int(row[0]) > 0)
+        except Exception as exc:
+            LOGGER.warning("ozon_sku_lookup_failed account_id=%s error=%s", account_id, exc)
+        return skus
+
     def fetch() -> list[dict[str, Any]]:
-        items = ozon.stocks()
-        skus = [
-            int(stock["sku"])
-            for item in items
-            for stock in item.get("stocks") or []
-            if isinstance(stock, dict) and str(stock.get("sku") or "").isdigit()
-        ]
+        wh_rows: list[dict[str, Any]] = []
+        warehouses_fn = getattr(ozon, "warehouses", None)
+        warehouses_unavailable = False
+        if callable(warehouses_fn):
+            wh_records = warehouses_fn()
+            warehouses_unavailable = bool(getattr(ozon, "last_warehouses_unavailable", False))
+            if wh_records:
+                wh_run_id, wh_snap = new_run_context()
+                wh_rows = parse_warehouses(wh_records, wh_run_id, account_id, wh_snap)
+                if wh_rows:
+                    insert_rows(
+                        ch_client, "raw_ozon_warehouses", RAW_OZON_WAREHOUSES_COLUMNS, wh_rows
+                    )
+        else:
+            warehouses_unavailable = True
+
+        active_wh = [wh for wh in wh_rows if wh.get("status") not in ("disabled", "archived")]
+        fbs_rows: list[dict[str, Any]] = []
+        use_v4_fallback = warehouses_unavailable
+        if not warehouses_unavailable and active_wh:
+            wh_stocks_fn = getattr(ozon, "warehouse_stocks", None)
+            if callable(wh_stocks_fn):
+                try:
+                    for wh in active_wh:
+                        for item in wh_stocks_fn(int(wh["warehouse_id"])):
+                            if not isinstance(item, dict):
+                                continue
+                            fbs_rows.append(
+                                {
+                                    **item,
+                                    "warehouse_id": item.get("warehouse_id") or wh["warehouse_id"],
+                                    "warehouse_name": item.get("warehouse_name") or wh["name"],
+                                    "fulfillment_model": wh["fulfillment_model"],
+                                    "_source": "warehouse_stocks",
+                                }
+                            )
+                except httpx.HTTPStatusError as exc:
+                    if exc.response.status_code not in (403, 404):
+                        raise
+                    LOGGER.warning(
+                        "ozon_warehouse_stocks_unavailable account_id=%s status=%s",
+                        account_id,
+                        exc.response.status_code,
+                    )
+                    fbs_rows = []
+                    use_v4_fallback = True
+            else:
+                use_v4_fallback = True
+
+        v4_items: list[dict[str, Any]] | None = None
+        if use_v4_fallback:
+            v4_items = ozon.stocks()
+
+        catalog_skus = _load_ozon_skus()
+        skus = list(catalog_skus)
+        for row in fbs_rows:
+            raw_sku = row.get("sku") or row.get("product_id")
+            if raw_sku is not None and str(raw_sku).isdigit():
+                skus.append(int(str(raw_sku)))
+        if not catalog_skus:
+            if v4_items is None:
+                v4_items = ozon.stocks()
+            for item in v4_items:
+                for stock in item.get("stocks") or []:
+                    if isinstance(stock, dict) and str(stock.get("sku") or "").isdigit():
+                        skus.append(int(stock["sku"]))
+        skus = list(dict.fromkeys(s for s in skus if s > 0))
+
+        fbo_ok = True
         try:
             fbo_rows = ozon.fbo_stocks(skus)
         except Exception as exc:
@@ -690,7 +781,26 @@ def ozon_stocks_snapshot(account_id: str = OZON_ACCOUNT_ID) -> dict[str, Any]:
                 raise
             LOGGER.warning("ozon FBO stocks unavailable: %s", exc)
             fbo_rows = []
-        return items + fbo_rows
+            fbo_ok = False
+
+        if use_v4_fallback:
+            filtered_v4: list[dict[str, Any]] = []
+            for item in v4_items or []:
+                if not fbo_ok:
+                    filtered_v4.append(item)
+                    continue
+                stocks_list = item.get("stocks")
+                if not isinstance(stocks_list, list):
+                    continue
+                non_fbo = [
+                    s
+                    for s in stocks_list
+                    if isinstance(s, dict) and str(s.get("type") or "").lower() != "fbo"
+                ]
+                if non_fbo:
+                    filtered_v4.append({**item, "stocks": non_fbo})
+            return filtered_v4 + fbo_rows
+        return fbs_rows + fbo_rows
 
     return collect_snapshot(
         task_name="tasks.ozon_collect.ozon_stocks_snapshot",

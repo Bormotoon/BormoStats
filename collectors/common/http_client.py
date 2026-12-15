@@ -200,8 +200,10 @@ class JsonHttpClient:
 
                 if 200 <= response.status_code <= 299:
                     self._record_success()
-                    # write endpoints (e.g. WB stocks) answer 204 without a body
-                    return response.json() if response.content else None
+                    # write endpoints (e.g. WB stocks) and seller-warehouses return 204 empty body
+                    if response.status_code == 204 or not response.content:
+                        return None
+                    return response.json()
 
                 retry_delay = self._retry_delay(response, attempt, path)
                 retry_reason = self._retry_reason(response)

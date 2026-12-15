@@ -19,6 +19,10 @@ POSTINGS_MAX_WINDOW_DAYS = 364
 # FBS / rFBS / FBP stocks; FBO stocks come from the analytics method below
 STOCKS_PATH = "/v4/product/info/stocks"
 STOCKS_PAGE_LIMIT = 1000
+WAREHOUSE_LIST_PATH = "/v2/warehouse/list"
+WAREHOUSE_LIST_PAGE_LIMIT = 100
+WAREHOUSE_STOCKS_PATH = "/v1/product/info/warehouse/stocks"
+WAREHOUSE_STOCKS_PAGE_LIMIT = 1000
 FBO_STOCKS_PATH = "/v1/analytics/stocks"
 FBO_STOCKS_SKU_BATCH = 100
 # The method's limit is per minute: the client's short retries all land in the same window,

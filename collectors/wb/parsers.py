@@ -109,25 +109,71 @@ def parse_orders(
     return rows
 
 
+_WB_DELIVERY_TYPE_MODEL: dict[int, str] = {
+    1: "FBS",
+    2: "DBS",
+    3: "DBW",
+    5: "PICKUP",
+    6: "EDBS",
+}
+
+
+def parse_warehouses(
+    records: list[dict[str, Any]],
+    run_id: str,
+    account_id: str,
+    snapshot_ts: datetime,
+) -> list[dict[str, Any]]:
+    """Parse ``GET /api/v3/warehouses`` seller warehouses directory."""
+    snap = as_ch_datetime(snapshot_ts)
+    rows: list[dict[str, Any]] = []
+    for item in records:
+        warehouse_id = _safe_int(item.get("id"))
+        if warehouse_id <= 0:
+            continue
+        delivery_type = max(0, _safe_int(item.get("deliveryType")))
+        rows.append(
+            {
+                "run_id": run_id,
+                "account_id": account_id,
+                "warehouse_id": warehouse_id,
+                "office_id": _safe_int(item.get("officeId")),
+                "name": str(item.get("name") or ""),
+                "delivery_type": delivery_type,
+                "fulfillment_model": _WB_DELIVERY_TYPE_MODEL.get(delivery_type, "FBS"),
+                "is_deleting": 1 if item.get("isDeleting") else 0,
+                "is_processing": 1 if item.get("isProcessing") else 0,
+                "snapshot_ts": snap,
+                "payload": json.dumps(item, ensure_ascii=True),
+            }
+        )
+    return rows
+
+
 def parse_stocks(
     records: list[dict[str, Any]],
     run_id: str,
     account_id: str,
     snapshot_ts: datetime,
 ) -> list[dict[str, Any]]:
-    """Parse ``/api/analytics/v1/stocks-report/wb-warehouses`` records.
+    """Parse WB FBW (``wb-warehouses``) and seller warehouse (FBS/DBS/DBW) stocks.
 
-    The table keeps one row per size (``chrt_id``), so warehouses are summed. WB reports
-    a single aggregated warehouse ``-999999`` for now, which has no real id and is NULL.
+    Keeps one row per ``(chrt_id, warehouse_id)`` so FBW and each seller warehouse stay
+    separate without overwriting one another.
     """
     snap = as_ch_datetime(snapshot_ts)
-    grouped: dict[int, dict[str, Any]] = {}
+    grouped: dict[tuple[int, int | None], dict[str, Any]] = {}
     for item in records:
         chrt_id = _safe_int(item.get("chrtId"))
-        warehouse_id = _safe_int(item.get("warehouseId"))
-        row = grouped.get(chrt_id)
+        raw_wh = item.get("warehouseId")
+        warehouse_id = _safe_int(raw_wh) if raw_wh is not None else None
+        model = str(item.get("fulfillment_model") or item.get("_fulfillment_model") or "").upper()
+        if not model:
+            model = "FBW"
+        key = (chrt_id, warehouse_id)
+        row = grouped.get(key)
         if row is None:
-            row = grouped[chrt_id] = {
+            row = grouped[key] = {
                 "run_id": run_id,
                 "account_id": account_id,
                 "snapshot_ts": snap,
@@ -135,14 +181,15 @@ def parse_stocks(
                 "chrt_id": chrt_id,
                 # the report has no barcode
                 "sku": None,
-                "warehouse_id": warehouse_id if warehouse_id > 0 else None,
+                "warehouse_id": warehouse_id,
                 "amount": 0,
+                "fulfillment_model": model,
                 "parts": [],
             }
-        elif row["warehouse_id"] != warehouse_id:
-            row["warehouse_id"] = None
-        # quantity is what customers can put into the cart right now
-        row["amount"] += _safe_int(item.get("quantity"))
+        elif not row["nm_id"]:
+            row["nm_id"] = _safe_int(item.get("nmId")) or None
+        qty = item.get("quantity") if "quantity" in item else item.get("amount")
+        row["amount"] += _safe_int(qty)
         row["parts"].append(item)
 
     rows: list[dict[str, Any]] = []

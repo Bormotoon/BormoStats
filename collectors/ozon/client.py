@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import time
 from contextlib import suppress
 from datetime import date, datetime, timedelta
@@ -11,6 +12,8 @@ import httpx
 
 from collectors.common.http_client import JsonHttpClient
 from collectors.ozon import endpoints
+
+LOGGER = logging.getLogger(__name__)
 
 
 def _dict_items(value: Any) -> list[dict[str, Any]]:
@@ -38,6 +41,7 @@ class OzonApiClient:
         self.client_id = client_id
         self.api_key = api_key
         self.http = JsonHttpClient(endpoints.BASE_URL, marketplace="ozon")
+        self.last_warehouses_unavailable = False
 
     def __enter__(self) -> OzonApiClient:
         return self
@@ -197,6 +201,89 @@ class OzonApiClient:
                 )
             if isinstance(payload, dict):
                 collected.extend(_dict_items(payload.get("items")))
+        return collected
+
+    def warehouses(self) -> list[dict[str, Any]]:
+        """Seller warehouses directory from ``POST /v2/warehouse/list`` (2026 API)."""
+        self.last_warehouses_unavailable = False
+        collected: list[dict[str, Any]] = []
+        cursor = ""
+        seen_cursors: set[str] = set()
+        while True:
+            body: dict[str, Any] = {"limit": endpoints.WAREHOUSE_LIST_PAGE_LIMIT}
+            if cursor:
+                body["cursor"] = cursor
+            try:
+                payload = self.http.post(
+                    endpoints.WAREHOUSE_LIST_PATH,
+                    headers=self._headers(),
+                    json=body,
+                )
+            except httpx.HTTPStatusError as exc:
+                if exc.response.status_code in (403, 404):
+                    LOGGER.warning(
+                        "ozon_warehouses_unavailable status=%s", exc.response.status_code
+                    )
+                    self.last_warehouses_unavailable = True
+                    return []
+                raise
+            if not isinstance(payload, dict):
+                break
+            raw_warehouses = payload.get("warehouses")
+            if raw_warehouses is None:
+                raw_warehouses = payload.get("result")
+            warehouses = _dict_items(raw_warehouses)
+            collected.extend(warehouses)
+            next_cursor = str(payload.get("cursor") or "")
+            if not warehouses or not payload.get("has_next") or not next_cursor:
+                break
+            if next_cursor in seen_cursors or next_cursor == cursor:
+                raise RuntimeError("ozon /v2/warehouse/list returned the same cursor twice")
+            seen_cursors.add(next_cursor)
+            cursor = next_cursor
+        return collected
+
+    def warehouse_stocks(self, warehouse_id: int) -> list[dict[str, Any]]:
+        """Per-warehouse FBS/rFBS stocks from ``POST /v1/product/info/warehouse/stocks``."""
+        collected: list[dict[str, Any]] = []
+        cursor = ""
+        seen_cursors: set[str] = set()
+        while True:
+            body: dict[str, Any] = {
+                "warehouse_id": int(warehouse_id),
+                "limit": endpoints.WAREHOUSE_STOCKS_PAGE_LIMIT,
+            }
+            if cursor:
+                body["cursor"] = cursor
+            payload = self.http.post(
+                endpoints.WAREHOUSE_STOCKS_PATH,
+                headers=self._headers(),
+                json=body,
+            )
+            if not isinstance(payload, dict):
+                break
+            raw_items = payload.get("stocks")
+            if raw_items is None:
+                raw_items = payload.get("items")
+            items = _dict_items(raw_items)
+            for item in items:
+                collected.append(
+                    {
+                        **item,
+                        "warehouse_id": item.get("warehouse_id") or int(warehouse_id),
+                        "_source": "warehouse_stocks",
+                    }
+                )
+            next_cursor = str(payload.get("cursor") or "")
+            has_next = payload.get("has_next")
+            if not items or not next_cursor or has_next is False:
+                break
+            if next_cursor in seen_cursors or next_cursor == cursor:
+                raise RuntimeError(
+                    "ozon /v1/product/info/warehouse/stocks returned the same cursor twice"
+                )
+            seen_cursors.add(next_cursor)
+            cursor = next_cursor
         return collected
 
     # -- Catalogue --

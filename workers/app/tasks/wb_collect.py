@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
 from datetime import UTC, date, datetime, timedelta
 from typing import Any
@@ -38,10 +39,13 @@ from collectors.wb.parsers import (
     parse_sales,
     parse_sales_report_lines,
     parse_stocks,
+    parse_warehouses,
     parse_wb_ads_daily,
     parse_wb_campaigns,
 )
 from common.finance import FINANCE_CATEGORIES
+
+LOGGER = logging.getLogger(__name__)
 
 WB_ACCOUNT_ID = os.getenv("WB_ACCOUNT_ID", "default")
 MOSCOW_TZ = ZoneInfo("Europe/Moscow")
@@ -114,6 +118,21 @@ RAW_WB_STOCKS_COLUMNS = [
     "warehouse_id",
     "amount",
     "payload",
+    "fulfillment_model",
+]
+
+RAW_WB_WAREHOUSES_COLUMNS = [
+    "run_id",
+    "account_id",
+    "warehouse_id",
+    "office_id",
+    "name",
+    "delivery_type",
+    "fulfillment_model",
+    "is_deleting",
+    "is_processing",
+    "snapshot_ts",
+    "payload",
 ]
 
 RAW_WB_FUNNEL_COLUMNS = [
@@ -143,6 +162,7 @@ def _wb_client(capability: str) -> WbApiClient | None:
     analytics_token = credentials.value("WB_TOKEN_ANALYTICS")
     finance_token = credentials.value("WB_TOKEN_FINANCE")
     promotion_token = credentials.value("WB_TOKEN_PROMOTION")
+    marketplace_token = credentials.value("WB_TOKEN_MARKETPLACE")
     required_token = {
         "statistics": statistics_token,
         "analytics": analytics_token,
@@ -156,6 +176,7 @@ def _wb_client(capability: str) -> WbApiClient | None:
         analytics_token=analytics_token,
         finance_token=finance_token,
         promotion_token=promotion_token,
+        marketplace_token=marketplace_token,
     )
 
 
@@ -382,6 +403,53 @@ def wb_orders_backfill_days(
 # -- Stocks tasks --
 
 
+def _load_wb_chrt_to_nm(ch_client: Any, account_id: str) -> dict[int, int]:
+    """Load ``chrt_id -> nm_id`` mapping from raw_wb_stocks, dim_product, and catalog heads."""
+    mapping: dict[int, int] = {}
+    queries = (
+        (
+            "raw_wb_stocks",
+            "SELECT chrt_id, any(nm_id) FROM raw_wb_stocks FINAL "
+            "WHERE account_id = {aid:String} AND chrt_id > 0 AND nm_id IS NOT NULL "
+            "GROUP BY chrt_id",
+        ),
+        (
+            "dim_product",
+            "SELECT chrt_id, any(nm_id) FROM dim_product FINAL "
+            "WHERE marketplace = 'wb' AND account_id = {aid:String} "
+            "AND chrt_id IS NOT NULL AND chrt_id > 0 AND nm_id IS NOT NULL "
+            "GROUP BY chrt_id",
+        ),
+        (
+            "hist_objects",
+            "SELECT JSONExtractUInt(size, 'chrtID') AS chrt_id, "
+            "any(JSONExtractUInt(o.body, 'card', 'nmID')) AS nm_id "
+            "FROM hist_refs AS r FINAL "
+            "INNER JOIN hist_objects AS o FINAL ON o.object_hash = r.head_object "
+            "ARRAY JOIN JSONExtractArrayRaw(o.body, 'card', 'sizes') AS size "
+            "WHERE r.marketplace = 'wb' AND r.account_id = {aid:String} "
+            "AND r.repo = 'product' AND r.is_deleted = 0 "
+            "AND JSONExtractUInt(o.body, 'card', 'nmID') > 0 "
+            "AND JSONExtractUInt(size, 'chrtID') > 0 "
+            "GROUP BY chrt_id",
+        ),
+    )
+    for source_name, sql in queries:
+        try:
+            rows = ch_client.query(sql, parameters={"aid": account_id}).result_rows
+            for chrt_id, nm_id in rows:
+                if chrt_id and nm_id and int(chrt_id) not in mapping:
+                    mapping[int(chrt_id)] = int(nm_id)
+        except Exception as exc:
+            LOGGER.warning(
+                "wb_chrt_to_nm_lookup_failed source=%s account_id=%s error=%s",
+                source_name,
+                account_id,
+                exc,
+            )
+    return mapping
+
+
 @shared_task(name="tasks.wb_collect.wb_stocks_snapshot")
 @credentials.marketplace_task("wb")
 def wb_stocks_snapshot(account_id: str = WB_ACCOUNT_ID) -> dict[str, Any]:
@@ -396,7 +464,81 @@ def wb_stocks_snapshot(account_id: str = WB_ACCOUNT_ID) -> dict[str, Any]:
         return {"status": "skipped", "reason": "missing WB tokens"}
 
     def fetch() -> list[dict[str, Any]]:
-        return wb.stocks()
+        wh_info_by_id: dict[int, dict[str, Any]] = {}
+        wh_rows: list[dict[str, Any]] = []
+        if getattr(wb, "marketplace_token", ""):
+            wh_records = wb.marketplace_warehouses()
+            if wh_records:
+                wh_run_id, wh_snap = new_run_context()
+                wh_rows = parse_warehouses(wh_records, wh_run_id, account_id, wh_snap)
+                if wh_rows:
+                    insert_rows(ch_client, "raw_wb_warehouses", RAW_WB_WAREHOUSES_COLUMNS, wh_rows)
+                    wh_info_by_id = {int(r["warehouse_id"]): r for r in wh_rows}
+
+        fbw_records: list[dict[str, Any]] = []
+        for item in wb.stocks():
+            if not isinstance(item, dict):
+                continue
+            row = {**item, "fulfillment_model": "FBW"}
+            if row.get("warehouseId") == -999999 and not row.get("warehouseName"):
+                row["warehouseName"] = "Склад WB"
+            fbw_records.append(row)
+
+        fbs_records: list[dict[str, Any]] = []
+        seller_fn = getattr(wb, "seller_warehouses_stocks", None)
+        if callable(seller_fn):
+            try:
+                for item in seller_fn():
+                    if not isinstance(item, dict):
+                        continue
+                    try:
+                        wh_id = int(item.get("warehouseId") or 0)
+                    except TypeError, ValueError:
+                        wh_id = 0
+                    wh_meta = wh_info_by_id.get(wh_id, {})
+                    row = {
+                        **item,
+                        "fulfillment_model": wh_meta.get("fulfillment_model") or "FBS",
+                    }
+                    if not row.get("warehouseName") and wh_meta.get("name"):
+                        row["warehouseName"] = wh_meta["name"]
+                    fbs_records.append(row)
+            except httpx.HTTPStatusError as exc:
+                if exc.response.status_code not in (401, 403):
+                    raise
+                if getattr(wb, "marketplace_token", "") and wh_rows:
+                    chrt_to_nm = _load_wb_chrt_to_nm(ch_client, account_id)
+                    chrt_ids = list(chrt_to_nm.keys())
+                    if chrt_ids:
+                        for wh_meta in wh_rows:
+                            if wh_meta.get("is_deleting"):
+                                continue
+                            wh_id = int(wh_meta["warehouse_id"])
+                            for item in wb.marketplace_warehouse_stocks(wh_id, chrt_ids):
+                                chrt_id = int(item.get("chrtId") or 0)
+                                row = {
+                                    **item,
+                                    "warehouseId": wh_id,
+                                    "warehouseName": wh_meta.get("name") or "",
+                                    "fulfillment_model": wh_meta.get("fulfillment_model") or "FBS",
+                                }
+                                if chrt_id in chrt_to_nm and not row.get("nmId"):
+                                    row["nmId"] = chrt_to_nm[chrt_id]
+                                fbs_records.append(row)
+                    else:
+                        LOGGER.warning(
+                            "wb_fbs_stocks_unavailable account_id=%s status=%s reason=no_chrt_ids",
+                            account_id,
+                            exc.response.status_code,
+                        )
+                else:
+                    LOGGER.warning(
+                        "wb_fbs_stocks_unavailable account_id=%s status=%s",
+                        account_id,
+                        exc.response.status_code,
+                    )
+
+        return fbw_records + fbs_records
 
     return collect_snapshot(
         task_name="tasks.wb_collect.wb_stocks_snapshot",

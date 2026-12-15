@@ -2,14 +2,19 @@
 
 from __future__ import annotations
 
+import logging
+from collections.abc import Sequence
 from contextlib import suppress
 from datetime import UTC, date, datetime, time, timedelta
 from typing import Any
 from zoneinfo import ZoneInfo
 
+import httpx
+
 from collectors.common.http_client import JsonHttpClient
 from collectors.wb import endpoints
 
+LOGGER = logging.getLogger(__name__)
 MOSCOW_TZ = ZoneInfo("Europe/Moscow")
 
 
@@ -20,12 +25,14 @@ class WbApiClient:
         analytics_token: str,
         finance_token: str = "",
         promotion_token: str = "",
+        marketplace_token: str = "",
     ) -> None:
         self.statistics_token = statistics_token
         self.analytics_token = analytics_token
         # a token with the "Финансы" category; the statistics token often carries it too
         self.finance_token = finance_token or statistics_token
         self.promotion_token = promotion_token
+        self.marketplace_token = marketplace_token
         self.statistics = JsonHttpClient(endpoints.STATISTICS_BASE_URL, marketplace="wb")
         self.analytics = JsonHttpClient(endpoints.ANALYTICS_BASE_URL, marketplace="wb")
         # one request per minute per method: the finance report may take minutes
@@ -33,6 +40,7 @@ class WbApiClient:
             endpoints.FINANCE_BASE_URL, marketplace="wb", read_timeout_seconds=120.0
         )
         self.advert = JsonHttpClient(endpoints.ADVERT_BASE_URL, marketplace="wb")
+        self.marketplace = JsonHttpClient(endpoints.MARKETPLACE_BASE_URL, marketplace="wb")
 
     def __enter__(self) -> WbApiClient:
         return self
@@ -49,6 +57,7 @@ class WbApiClient:
         self.analytics.close()
         self.finance.close()
         self.advert.close()
+        self.marketplace.close()
 
     def _statistics_headers(self) -> dict[str, str]:
         return {"Authorization": self.statistics_token}
@@ -61,6 +70,9 @@ class WbApiClient:
 
     def _advert_headers(self) -> dict[str, str]:
         return {"Authorization": self.promotion_token}
+
+    def _marketplace_headers(self) -> dict[str, str]:
+        return {"Authorization": self.marketplace_token}
 
     # -- Promotion / Ads --
 
@@ -198,6 +210,95 @@ class WbApiClient:
             if len(items) < endpoints.STOCKS_PAGE_LIMIT:
                 break
             offset += endpoints.STOCKS_PAGE_LIMIT
+        return records
+
+    def seller_warehouses_stocks(
+        self,
+        limit: int = endpoints.STOCKS_PAGE_LIMIT,
+        offset: int = 0,
+    ) -> list[dict[str, Any]]:
+        """Current stocks on seller warehouses (FBS/DBS/DBW/Pickup).
+
+        WB returns HTTP 204 No Content (``None``) when seller warehouses have no stocks.
+        """
+        records: list[dict[str, Any]] = []
+        cur_offset = offset
+        page_limit = max(1, min(limit, endpoints.STOCKS_PAGE_LIMIT))
+        while True:
+            payload = self.analytics.post(
+                endpoints.SELLER_WAREHOUSES_STOCKS_PATH,
+                headers=self._analytics_headers(),
+                json={"limit": page_limit, "offset": cur_offset},
+            )
+            if payload is None:
+                break
+            if isinstance(payload, list):
+                items: Any = payload
+            elif isinstance(payload, dict):
+                data = payload.get("data")
+                if isinstance(data, list):
+                    items = data
+                elif isinstance(data, dict):
+                    items = data.get("items")
+                else:
+                    items = payload.get("items")
+            else:
+                break
+            if not isinstance(items, list) or not items:
+                break
+            records.extend(item for item in items if isinstance(item, dict))
+            if len(items) < page_limit:
+                break
+            cur_offset += page_limit
+        return records
+
+    def marketplace_warehouses(self) -> list[dict[str, Any]]:
+        """Seller warehouses directory from ``GET /api/v3/warehouses``."""
+        if not self.marketplace_token:
+            LOGGER.warning("wb_marketplace_token_missing_for_warehouses")
+            return []
+        try:
+            payload = self.marketplace.get(
+                endpoints.MARKETPLACE_WAREHOUSES_PATH,
+                headers=self._marketplace_headers(),
+            )
+        except httpx.HTTPStatusError as exc:
+            if exc.response.status_code in (401, 403):
+                LOGGER.warning(
+                    "wb_marketplace_warehouses_unauthorized status=%s",
+                    exc.response.status_code,
+                )
+                return []
+            raise
+        if not isinstance(payload, list):
+            return []
+        return [item for item in payload if isinstance(item, dict)]
+
+    def marketplace_warehouse_stocks(
+        self, warehouse_id: int, chrt_ids: Sequence[int]
+    ) -> list[dict[str, Any]]:
+        """Fallback FBS stocks from ``POST /api/v3/stocks/{warehouse_id}`` in batches of 1000."""
+        if not self.marketplace_token or not chrt_ids:
+            return []
+        unique_ids = list(dict.fromkeys(int(cid) for cid in chrt_ids if int(cid) > 0))
+        if not unique_ids:
+            return []
+        path = endpoints.MARKETPLACE_STOCKS_PATH.format(warehouse_id=warehouse_id)
+        records: list[dict[str, Any]] = []
+        batch_size = endpoints.MARKETPLACE_STOCKS_BATCH
+        for start in range(0, len(unique_ids), batch_size):
+            chunk = unique_ids[start : start + batch_size]
+            payload = self.marketplace.post(
+                path,
+                headers=self._marketplace_headers(),
+                json={"chrtIds": chunk},
+            )
+            stocks = payload.get("stocks") if isinstance(payload, dict) else payload
+            if not isinstance(stocks, list):
+                continue
+            for item in stocks:
+                if isinstance(item, dict):
+                    records.append({**item, "warehouseId": warehouse_id})
         return records
 
     def funnel_daily(self, from_day: date, to_day: date) -> list[dict[str, Any]]:
