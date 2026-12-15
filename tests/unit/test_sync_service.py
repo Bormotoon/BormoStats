@@ -131,7 +131,7 @@ def test_sync_status_filters_foreign_account_runs_and_scopes_queries() -> None:
 
         def query(self, sql: str, parameters: dict[str, Any] | None = None) -> _FakeResult:
             self.queries.append((sql, parameters))
-            if "SELECT account_id FROM dim_account" in sql:
+            if "FROM dim_account" in sql:
                 return _FakeResult([("own-acc",)])
             return super().query(sql, parameters)
 

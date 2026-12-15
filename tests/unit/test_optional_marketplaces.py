@@ -79,7 +79,7 @@ def test_init_env_generates_valid_empty_install(tmp_path: Path, environment: str
         ),
         (
             {"YM_API_KEY": "synthetic-ym", "YM_BUSINESS_ID": "123", "YM_CAMPAIGN_ID": "456"},
-            ["api.partner.market.yandex.ru"],
+            ["api.partner.market.yandex.ru"] * 2,
             0,
         ),
         ({"OZON_CLIENT_ID": "123"}, [], 1),
@@ -95,7 +95,7 @@ def test_init_env_generates_valid_empty_install(tmp_path: Path, environment: str
                 "YM_BUSINESS_ID": "123",
                 "YM_CAMPAIGN_ID": "456",
             },
-            ["api-seller.ozon.ru"] * 2 + ["api.partner.market.yandex.ru"],
+            ["api-seller.ozon.ru"] * 2 + ["api.partner.market.yandex.ru"] * 2,
             0,
         ),
     ],
