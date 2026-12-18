@@ -630,12 +630,19 @@ class YmClient:
                         dialect = csv.excel_tab
                     else:
                         dialect = csv.excel
+                # Sniffer guesses doublequote=False if the sample contains no escaped
+                # quotes. Quoted product names later in the file then shift amounts.
+                options = {"quotechar": '"', "doublequote": True} if report_type == "united-netting" else {}
                 reader = csv.DictReader(
-                    io.StringIO(text), dialect=dialect, restkey="__ym_extra_cols__"
+                    io.StringIO(text), dialect=dialect, restkey="__ym_extra_cols__", **options
                 )
                 extra_warned = False
                 null_warned = False
                 for row in reader:
+                    if report_type == "united-netting" and (
+                        "__ym_extra_cols__" in row or any(v is None for v in row.values())
+                    ):
+                        raise YmReportValidationError("Unexpected netting column count", report_type=report_type)
                     if None in row:
                         if not null_warned:
                             LOGGER.warning(

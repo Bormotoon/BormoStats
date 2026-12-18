@@ -363,6 +363,7 @@ def _split_ads_cash_and_bonuses(record: dict[str, Any]) -> tuple[float, float, f
     )
     bonuses_raw = (
         record.get("costBonuses")
+        or record.get("deductedBonuses")
         or record.get("bonusSpend")
         or record.get("bonusesSpent")
         or record.get("spentBonuses")
@@ -539,7 +540,13 @@ def _report_rows(
                     "tx_type": tx_type,
                     "tx_source": tx_source,
                     "svc_name": svc_name,
-                    "bonus_ym": bonus_ym,
+                    # Order-linked points acquire a settlement month on confirmation.
+                    # Keep it as metadata, not part of the pending transaction key.
+                    "bonus_ym": (
+                        ""
+                        if kind == "finance_bonuses" and order_raw and "балл" in tx_source.lower()
+                        else bonus_ym
+                    ),
                     "amount": f"{amount_val:.2f}",
                     "qty": _int(_first(record, "count", "quantity", "Количество") or 0),
                     "act": str(_first(record, "actNumber", "Номер акта или УПД") or "").strip(),
