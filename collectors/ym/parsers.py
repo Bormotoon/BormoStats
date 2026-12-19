@@ -367,6 +367,7 @@ def _split_ads_cash_and_bonuses(record: dict[str, Any]) -> tuple[float, float, f
     )
     bonuses_raw = (
         record.get("costBonuses")
+        or record.get("deductedBonuses")
         or record.get("bonusSpend")
         or record.get("bonusesSpent")
         or record.get("spentBonuses")
@@ -463,11 +464,7 @@ def _normalize_id_list(val: Any) -> str:
     s = str(val or "").strip()
     if not s:
         return ""
-    parts = [
-        norm
-        for p in s.replace(";", ",").split(",")
-        if (norm := _normalize_report_cid(p))
-    ]
+    parts = [norm for p in s.replace(";", ",").split(",") if (norm := _normalize_report_cid(p))]
     return ",".join(parts)
 
 
@@ -857,6 +854,200 @@ def parse_shows_boost(
     return _report_rows(records, run_id, account_id, "ads")
 
 
+def parse_shows_boost_campaigns(
+    records: list[dict[str, Any]],
+    run_id: str,
+    account_id: str,
+    *,
+    business_id: str = "",
+    attribution_type: str = "CLICKS",
+) -> list[dict[str, Any]]:
+    """Parse business_shows_boost_consolidated_campaigns rows into raw_ym_ads-shaped dicts."""
+    result: list[dict[str, Any]] = []
+    now_dt = as_ch_datetime(datetime.now(UTC))
+    attr_type = str(attribution_type or "CLICKS").strip().upper() or "CLICKS"
+    for raw_record in records:
+        if not isinstance(raw_record, dict):
+            continue
+        record = normalize_report_row(raw_record)
+        if _is_summary_row(record):
+            continue
+        day_value = _first(
+            record,
+            "date",
+            "day",
+            "transactionDate",
+            "eventDate",
+            "Дата",
+            "Дата транзакции",
+        )
+        day = _parse_report_day(day_value) if day_value is not None else None
+        if day is None:
+            continue
+        ad_cid = _normalize_report_cid(
+            _first(record, "saleCampaignId", "SALE_CAMPAIGN_ID", "Номер кампании")
+        )
+        row_biz = (
+            _normalize_report_cid(_first(record, "businessId", "ID бизнес-аккаунта")) or business_id
+        )
+        shows = max(0, _int(_first(record, "shows", "impressions", "Показы")))
+        clicks = max(0, _int(_first(record, "clicks", "Клики")))
+        cart_additions = max(
+            0,
+            _int(
+                _first(
+                    record,
+                    "cartAddition",
+                    "cartAdditions",
+                    "toCart",
+                    "cart",
+                    "Добавления в корзину",
+                )
+            ),
+        )
+        orders = max(
+            0,
+            _int(_first(record, "orderedCount", "orders", "orderItems", "Заказано, шт.")),
+        )
+        revenue = _float(
+            _first(record, "orderedAmount", "revenue", "orderItemsTotalAmount", "Заказано, ₽")
+        )
+        cost_cash_raw = _first(
+            record,
+            "realCost",
+            "costCashRub",
+            "cashSpend",
+            "moneySpend",
+            "costCash",
+            "Расход, ₽",
+        )
+        cost_cash = _float(cost_cash_raw) if cost_cash_raw is not None else 0.0
+        calculated_cost = _float(_first(record, "cost", "calculatedCost", "Расчётный расход, ₽"))
+        deducted_bonuses = _float(
+            _first(
+                record,
+                "deductedBonuses",
+                "costBonuses",
+                "bonusSpend",
+                "bonusesSpent",
+                "Списано бонусов",
+            )
+        )
+        bonus_accrued = _float(_first(record, "bonusAccrued", "accruedBonuses"))
+        bonus_compensated = _float(_first(record, "bonusCompensated", "compensatedBonuses"))
+        offer_id = str(_first(record, "offerId", "shopSku", "offer_id", "Ваш SKU") or "").strip()
+        result.append(
+            {
+                "run_id": run_id,
+                "account_id": account_id,
+                "business_id": row_biz,
+                "shop_id": "",
+                "attribution_level": "business",
+                "attribution_type": attr_type,
+                "day": day,
+                "campaign_id": ad_cid,
+                "offer_id": offer_id,
+                "product_id": _product_id(record) if offer_id or record.get("marketSku") else 0,
+                "impressions": shows,
+                "clicks": clicks,
+                "cart_additions": cart_additions,
+                "cost": cost_cash,
+                "calculated_cost": calculated_cost,
+                "orders": orders,
+                "revenue": revenue,
+                "cost_cash_rub": cost_cash,
+                "cost_bonuses": deducted_bonuses,
+                "bonus_accrued": bonus_accrued,
+                "bonus_compensated": bonus_compensated,
+                "promo_type": _classify_promo_type(record, "boost"),
+                "order_id": _int(_first(record, "orderId", "Номер заказа")) or None,
+                "ingested_at": now_dt,
+            }
+        )
+    return result
+
+
+def parse_shows_boost_offers(
+    records: list[dict[str, Any]],
+    run_id: str,
+    account_id: str,
+    *,
+    business_id: str = "",
+    attribution_type: str = "CLICKS",
+    date_from: date,
+    date_to: date,
+) -> list[dict[str, Any]]:
+    """Parse business_shows_boost_consolidated_offers rows preserving the exact interval."""
+    result: list[dict[str, Any]] = []
+    now_dt = as_ch_datetime(datetime.now(UTC))
+    attr_type = str(attribution_type or "CLICKS").strip().upper() or "CLICKS"
+    for raw_record in records:
+        if not isinstance(raw_record, dict):
+            continue
+        record = normalize_report_row(raw_record)
+        offer_id = str(
+            _first(record, "offerId", "shopSku", "offer_id", "Ваш SKU", "SKU") or ""
+        ).strip()
+        if not offer_id:
+            continue
+        raw_sids = _first(record, "salesCampaignIds", "saleCampaignIds", "saleCampaignId")
+        if isinstance(raw_sids, list):
+            sales_campaign_ids = ",".join(
+                str(_normalize_report_cid(x)) for x in raw_sids if str(x).strip()
+            )
+        else:
+            sales_campaign_ids = _normalize_id_list(raw_sids)
+        row_biz = (
+            _normalize_report_cid(_first(record, "businessId", "ID бизнес-аккаунта")) or business_id
+        )
+        shows = max(0, _int(_first(record, "shows", "impressions", "Показы")))
+        clicks = max(0, _int(_first(record, "clicks", "Клики")))
+        cart_additions = max(
+            0,
+            _int(
+                _first(
+                    record,
+                    "cartAddition",
+                    "cartAdditions",
+                    "toCart",
+                    "cart",
+                    "Добавления в корзину",
+                )
+            ),
+        )
+        ordered_count = max(
+            0,
+            _int(_first(record, "orderedCount", "orders", "orderItems", "Заказано, шт.")),
+        )
+        ordered_amount = _float(
+            _first(record, "orderedAmount", "revenue", "orderItemsTotalAmount", "Заказано, ₽")
+        )
+        calculated_cost = _float(_first(record, "cost", "calculatedCost", "Расчётный расход, ₽"))
+        result.append(
+            {
+                "run_id": run_id,
+                "account_id": account_id,
+                "business_id": row_biz,
+                "shop_id": "",
+                "attribution_level": "business",
+                "attribution_type": attr_type,
+                "date_from": date_from,
+                "date_to": date_to,
+                "offer_id": offer_id,
+                "sales_campaign_ids": sales_campaign_ids,
+                "shows": shows,
+                "clicks": clicks,
+                "cart_additions": cart_additions,
+                "ordered_count": ordered_count,
+                "ordered_amount": ordered_amount,
+                "calculated_cost": calculated_cost,
+                "payload": json.dumps(record, ensure_ascii=True, default=str),
+                "ingested_at": now_dt,
+            }
+        )
+    return result
+
+
 def parse_feedbacks(
     records: list[dict[str, Any]], run_id: str, account_id: str
 ) -> list[dict[str, Any]]:
@@ -1105,13 +1296,18 @@ def _normalize_report_cid(val: Any) -> str:
 
 
 def parse_united_marketplace_services(
-    sheets: dict[str, list[dict[str, Any]]], run_id: str, account_id: str
+    sheets: dict[str, list[dict[str, Any]]],
+    run_id: str,
+    account_id: str,
+    *,
+    business_id: str = "",
 ) -> list[dict[str, Any]]:
     """Parse united-marketplace-services sheets into raw_ym_marketplace_services rows.
 
     All monetary amounts in YM service sheets are already line totals (never multiply by qty).
     Separate promo bonuses (`Оплата бонусами`, e.g. col R in boost_sales) are kept in
     `promo_bonuses` and MUST NOT be added to `netted_bonuses` or seller expenses.
+    `shop_id` is strictly separated from `ad_campaign_id` (`Номер кампании` / `saleCampaignId`).
     """
     rows: list[dict[str, Any]] = []
     now_dt = as_ch_datetime(datetime.now(UTC))
@@ -1125,17 +1321,29 @@ def parse_united_marketplace_services(
             order_raw = _first(rec, "orderId", "Номер заказа или отгрузки", "Номер заказа")
             order_id = _int(order_raw) or None
             offer_id = str(_first(rec, "offerId", "shopSku", "Ваш SKU", "SKU") or "").strip()
-            raw_cid = _first(
+            row_biz = (
+                _normalize_report_cid(_first(rec, "businessId", "ID бизнес-аккаунта"))
+                or business_id
+            )
+            # Strictly separate shop_id from ad_campaign_id
+            raw_shop_id = _first(
                 rec,
-                "campaignId",
-                "partnerId",
-                "saleCampaignId",
-                "SALE_CAMPAIGN_ID",
-                "Номер кампании",
                 "ID магазина",
                 "ID магазинов",
+                "partnerId",
+                "campaignId",
             )
-            campaign_id = _normalize_report_cid(raw_cid)
+            shop_id = _normalize_report_cid(raw_shop_id)
+            raw_ad_cid = _first(
+                rec,
+                "Номер кампании",
+                "saleCampaignId",
+                "SALE_CAMPAIGN_ID",
+            )
+            ad_campaign_id = _normalize_report_cid(raw_ad_cid)
+            attribution_level = "shop" if shop_id else "business"
+            campaign_id = shop_id  # Empty when business-level; never ad_campaign_id
+
             rec_type = str(_first(rec, "recordType", "Тип записи") or "Начисление").strip()
             day_raw = _first(
                 rec,
@@ -1151,6 +1359,14 @@ def parse_united_marketplace_services(
             if ev_day is None:
                 ev_day = date(1970, 1, 1)
 
+            act_raw = _first(rec, "actDate", "Дата формирования акта или УПД", "Дата акта")
+            act_str = str(act_raw or "").strip()
+            act_date = (
+                _parse_report_day(act_str)
+                if act_str and act_str.upper() not in {"N/A", "-", "—"}
+                else None
+            )
+
             cost_after = _float(
                 _first(
                     rec,
@@ -1159,7 +1375,19 @@ def parse_united_marketplace_services(
                     "Стоимость услуги, ₽",
                 )
             )
-            netted = _float(_first(rec, "nettedBonuses", "Скидка за участие в совместных акциях"))
+            if sheet_key == "reviews":
+                netted = _float(
+                    _first(
+                        rec,
+                        "nettedBonuses",
+                        "Скидка, ₽",
+                        "Скидка за участие в совместных акциях",
+                    )
+                )
+            else:
+                netted = _float(
+                    _first(rec, "nettedBonuses", "Скидка за участие в совместных акциях")
+                )
             promo_bonuses = _float(_first(rec, "promoBonuses", "Оплата бонусами"))
             loyalty_discount = _float(_first(rec, "loyaltyDiscount", "Скидка за лояльность", "AW"))
             cost_before_raw = _first(rec, "costBeforeNetting", "Оплата, ₽")
@@ -1167,15 +1395,59 @@ def parse_united_marketplace_services(
                 _float(cost_before_raw) if cost_before_raw is not None else cost_after + netted
             )
 
+            fulfillment_model = (
+                str(
+                    _first(
+                        rec,
+                        "fulfillmentModel",
+                        "placementType",
+                        "Модель работы",
+                        "Модели работы",
+                    )
+                    or ""
+                )
+                .strip()
+                .upper()
+            )
+            service_name = str(
+                _first(rec, "serviceName", "Услуга", "Название услуги") or ""
+            ).strip()
+            shows = max(0, _int(_first(rec, "shows", "impressions", "Показы, шт.", "Показы")))
+            budget = _float(_first(rec, "budget", "Бюджет, ₽", "Бюджет"))
+            prepayment = _float(_first(rec, "prepayment", "Предоплата, ₽", "Предоплата"))
+            postpayment = _float(_first(rec, "postpayment", "Постоплата, ₽", "Постоплата"))
+            payment_amount = _float(_first(rec, "paymentAmount", "Оплата, ₽", "Оплата"))
+            source_row_num = max(0, _int(_first(rec, "sourceRowNum", "Строка ЯМ")))
+            currency = str(_first(rec, "currency", "Валюта") or "RUB").strip().upper() or "RUB"
+
             svc_cat = base_cat
             if sheet_key == "middle_mile":
-                svc_name_l = str(_first(rec, "Услуга", "serviceName") or "").lower()
+                svc_name_l = service_name.lower()
                 if "возврат" in svc_name_l or "невыкуп" in svc_name_l:
                     svc_cat = "reverse_logistics"
 
-            fp = json.dumps(
-                {"sheet": sheet_key, "rec": rec}, sort_keys=True, ensure_ascii=True, default=str
-            )
+            # Deterministic identity excluding volatile ingestion metadata so re-importing
+            # the same file/overlapping range replaces rows cleanly.
+            identity = {
+                "sheet": sheet_key,
+                "biz": row_biz,
+                "shop": shop_id,
+                "ad_cid": ad_campaign_id,
+                "event_date": ev_day.isoformat(),
+                "order_id": order_id or "",
+                "offer_id": offer_id,
+                "rec_type": rec_type,
+                "service_name": service_name,
+                "source_row_num": source_row_num,
+                "cost_after": f"{cost_after:.2f}",
+                "netted": f"{netted:.2f}",
+                "promo_bonuses": f"{promo_bonuses:.2f}",
+                "loyalty_discount": f"{loyalty_discount:.2f}",
+                "shows": shows,
+                "payment_amount": f"{payment_amount:.2f}",
+                "act_date": act_date.isoformat() if act_date else "",
+            }
+            fp = json.dumps(identity, sort_keys=True, ensure_ascii=True)
             occ = seen_fp[fp]
             seen_fp[fp] += 1
             row_id = hashlib.sha256(f"{fp}#{occ}".encode()).hexdigest()
@@ -1184,13 +1456,27 @@ def parse_united_marketplace_services(
                 {
                     "run_id": run_id,
                     "account_id": account_id,
+                    "business_id": row_biz,
+                    "shop_id": shop_id,
+                    "ad_campaign_id": ad_campaign_id,
+                    "attribution_level": attribution_level,
+                    "fulfillment_model": fulfillment_model,
                     "service_row_id": row_id,
                     "service_sheet": sheet_key,
                     "service_category": svc_cat,
+                    "service_name": service_name,
                     "event_date": ev_day,
                     "order_id": order_id,
                     "offer_id": offer_id,
                     "campaign_id": campaign_id,
+                    "shows": shows,
+                    "budget": budget,
+                    "prepayment": prepayment,
+                    "postpayment": postpayment,
+                    "payment_amount": payment_amount,
+                    "act_date": act_date,
+                    "source_row_num": source_row_num,
+                    "currency": currency,
                     "cost_after_netting": cost_after,
                     "netted_bonuses": netted,
                     "promo_bonuses": promo_bonuses,
@@ -1377,9 +1663,7 @@ def parse_ym_agent_report_xlsx(
             if not parsed_from_summary and itogo_amount is not None:
                 totals[mapped_field] = itogo_amount
         elif itogo_amount is not None and abs(itogo_amount) > 1e-9:
-            unknown_sections.append(
-                {"name": sname, "amount": itogo_amount, "source": "sheet"}
-            )
+            unknown_sections.append({"name": sname, "amount": itogo_amount, "source": "sheet"})
 
     payload_obj = {
         "business_id": business_id,

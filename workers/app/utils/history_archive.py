@@ -114,6 +114,18 @@ STAT_SPECS: dict[str, StatSpec] = {
     "raw_ym_offer_mappings": StatSpec("ym", ("offer_id",), "ingested_at"),
     "raw_ym_funnel": StatSpec("ym", ("day", "product_id"), "day"),
     "raw_ym_ads": StatSpec("ym", ("day", "campaign_id", "product_id"), "day"),
+    "raw_ym_ads_offers": StatSpec(
+        "ym",
+        (
+            "business_id",
+            "attribution_type",
+            "date_from",
+            "date_to",
+            "offer_id",
+            "sales_campaign_ids",
+        ),
+        "date_from",
+    ),
     "raw_ym_finance": StatSpec("ym", ("transaction_id",), "event_date"),
     "raw_ym_netting_bonuses": StatSpec("ym", ("event_date", "transaction_id"), "event_date"),
     "raw_ym_marketplace_services": StatSpec(

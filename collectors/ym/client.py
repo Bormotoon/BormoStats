@@ -503,6 +503,183 @@ class YmClient:
             time.sleep(self.report_poll_seconds)
         raise TimeoutError(f"Yandex Market report {report_id} did not finish before timeout")
 
+    def generate_and_fetch_shows_boost_report(
+        self,
+        body: dict[str, Any],
+        *,
+        timeout_seconds: float = 900,
+    ) -> dict[str, Any]:
+        """Generate and fetch a shows-boost report returning BOTH campaigns and offers datasets."""
+        sanitized_body: dict[str, Any] = {
+            k: body[k]
+            for k in ("businessId", "dateFrom", "dateTo", "attributionType")
+            if k in body
+        }
+        if "attributionType" not in sanitized_body:
+            sanitized_body["attributionType"] = "CLICKS"
+        orig_max_attempts = getattr(self.http, "max_attempts", 5)
+        if hasattr(self.http, "max_attempts"):
+            self.http.max_attempts = min(orig_max_attempts, 2)
+        try:
+            payload = self._post(
+                endpoints.REPORT_GENERATE_PATH.format(report_type="shows-boost"),
+                sanitized_body,
+                params={"format": "JSON"},
+            )
+        finally:
+            if hasattr(self.http, "max_attempts"):
+                self.http.max_attempts = orig_max_attempts
+        if not isinstance(payload, dict) or payload.get("status") == "ERROR":
+            raise ValueError("Yandex Market shows-boost report creation response is malformed")
+        result = payload.get("result", payload)
+        if not isinstance(result, dict):
+            raise ValueError("Yandex Market shows-boost report creation result is malformed")
+        report_id = str(result.get("reportId") or result.get("id") or "")
+        if not report_id:
+            raise RuntimeError("Yandex Market shows-boost report response has no report id")
+        deadline = time.monotonic() + timeout_seconds
+        while time.monotonic() < deadline:
+            info = self.http.get(
+                endpoints.REPORT_INFO_PATH.format(report_id=report_id), headers=self._headers()
+            )
+            if not isinstance(info, dict) or info.get("status") == "ERROR":
+                raise ValueError(f"Yandex Market report {report_id} status response is malformed")
+            report = info.get("result", info)
+            if not isinstance(report, dict):
+                raise ValueError(f"Yandex Market report {report_id} status is malformed")
+            status = str(report.get("status") or "").upper()
+            if status in {"FAILED", "ERROR"}:
+                raise RuntimeError(f"Yandex Market report {report_id} failed: {report}")
+            if status == "DONE":
+                url = str(report.get("file") or report.get("url") or "")
+                if not url:
+                    rows = report.get("rows")
+                    if isinstance(rows, list) and all(isinstance(r, dict) for r in rows):
+                        return {
+                            "report_id": report_id,
+                            "status": status,
+                            "sheets": ["business_shows_boost_consolidated_campaigns"],
+                            "campaigns": list(rows),
+                            "offers": [],
+                        }
+                    return {
+                        "report_id": report_id,
+                        "status": status,
+                        "sheets": [],
+                        "campaigns": [],
+                        "offers": [],
+                    }
+                campaigns, offers, sheet_names = self._download_shows_boost_archive(url)
+                return {
+                    "report_id": report_id,
+                    "status": status,
+                    "sheets": sheet_names,
+                    "campaigns": campaigns,
+                    "offers": offers,
+                }
+            time.sleep(self.report_poll_seconds)
+        raise TimeoutError(f"Yandex Market report {report_id} did not finish before timeout")
+
+    def _download_shows_boost_archive(
+        self, url: str
+    ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[str]]:
+        validate_outbound_url(url, resolve=False)
+        response: httpx.Response | None = None
+        last_exc: Exception | None = None
+        for attempt in range(3):
+            try:
+                response = httpx.get(url, timeout=120)
+                if getattr(response, "status_code", 200) >= 500 and attempt < 2:
+                    sleep_seconds(float(2**attempt))
+                    continue
+                response.raise_for_status()
+                break
+            except httpx.TransportError as exc:
+                last_exc = exc
+                if attempt < 2:
+                    sleep_seconds(float(2**attempt))
+                    continue
+                raise
+        if response is None:
+            assert last_exc is not None
+            raise last_exc
+        content = response.content
+        campaigns: list[dict[str, Any]] = []
+        offers: list[dict[str, Any]] = []
+        sheet_names: list[str] = []
+
+        def _parse_json_or_csv_bytes(raw_bytes: bytes, file_name: str) -> list[dict[str, Any]]:
+            text = raw_bytes.decode("utf-8-sig")
+            if not text.strip():
+                return []
+            if file_name.lower().endswith(".json") or text.lstrip().startswith(("[", "{")):
+                parsed = json.loads(text)
+                if isinstance(parsed, list):
+                    return [r for r in parsed if isinstance(r, dict)]
+                return _items(parsed, "rows")
+            try:
+                dialect: type[csv.Dialect] | csv.Dialect = csv.Sniffer().sniff(
+                    text[:8192], delimiters=",;\t"
+                )
+            except csv.Error:
+                header_line = text.splitlines()[0] if text.splitlines() else ""
+                if ";" in header_line and "," not in header_line:
+
+                    class _SemicolonExcel(csv.excel):
+                        delimiter = ";"
+
+                    dialect = _SemicolonExcel
+                elif "\t" in header_line and "," not in header_line:
+                    dialect = csv.excel_tab
+                else:
+                    dialect = csv.excel
+            reader = csv.DictReader(io.StringIO(text), dialect=dialect)
+            return [
+                {k: v for k, v in row.items() if isinstance(k, str) and k.strip()}
+                for row in reader
+                if any(v is not None and str(v).strip() != "" for v in row.values())
+            ]
+
+        if zipfile.is_zipfile(io.BytesIO(content)):
+            with zipfile.ZipFile(io.BytesIO(content)) as archive:
+                names = archive.namelist()
+                if "xl/workbook.xml" in names:
+                    sheets = read_xlsx_sheets(content)
+                    sheet_names = list(sheets.keys())
+                    for sname, srows in sheets.items():
+                        low = sname.lower()
+                        if "offer" in low or "товар" in low:
+                            offers.extend(srows)
+                        elif "campaign" in low or "кампан" in low:
+                            campaigns.extend(srows)
+                    return campaigns, offers, sheet_names
+                for name in names:
+                    low = name.lower()
+                    if low.endswith(".xlsx"):
+                        sub_sheets = read_xlsx_sheets(archive.read(name))
+                        for sname, srows in sub_sheets.items():
+                            sheet_names.append(f"{name}:{sname}")
+                            if "offer" in sname.lower() or "товар" in sname.lower():
+                                offers.extend(srows)
+                            elif "campaign" in sname.lower() or "кампан" in sname.lower():
+                                campaigns.extend(srows)
+                    elif low.endswith((".json", ".csv")):
+                        sheet_names.append(name)
+                        parsed_rows = _parse_json_or_csv_bytes(archive.read(name), name)
+                        if "business_shows_boost_consolidated_offers" in low or "offers" in low:
+                            offers.extend(parsed_rows)
+                        elif (
+                            "business_shows_boost_consolidated_campaigns" in low
+                            or "campaigns" in low
+                        ):
+                            campaigns.extend(parsed_rows)
+                return campaigns, offers, sheet_names
+
+        sheet_names.append("inline")
+        parsed_inline = _parse_json_or_csv_bytes(content, "inline.json")
+        campaigns.extend(parsed_inline)
+        return campaigns, offers, sheet_names
+
     @staticmethod
     def _select_xlsx_sheet_rows(
         sheets: dict[str, list[dict[str, Any]]],

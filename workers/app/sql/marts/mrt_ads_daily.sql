@@ -1,6 +1,8 @@
 INSERT INTO mrt_ads_daily
 (day, marketplace, account_id, campaign_id, impressions, clicks, cost, orders, revenue,
- acos, romi, updated_at, cost_cash_rub, cost_bonuses, bonus_accrued, bonus_compensated, promo_type)
+ acos, romi, updated_at, cost_cash_rub, cost_bonuses, bonus_accrued, bonus_compensated, promo_type,
+ business_id, shop_id, attribution_level, attribution_type, calculated_cost, cart_additions,
+ joint_promo_discount)
 SELECT
   a.day,
   a.marketplace,
@@ -18,7 +20,14 @@ SELECT
   sum(a.cost_bonuses) AS cost_bonuses,
   sum(a.bonus_accrued) AS bonus_accrued,
   sum(a.bonus_compensated) AS bonus_compensated,
-  any(a.promo_type) AS promo_type
+  any(a.promo_type) AS promo_type,
+  any(a.business_id) AS business_id,
+  any(a.shop_id) AS shop_id,
+  any(a.attribution_level) AS attribution_level,
+  any(a.attribution_type) AS attribution_type,
+  sum(a.calculated_cost) AS calculated_cost,
+  sum(a.cart_additions) AS cart_additions,
+  sum(a.joint_promo_discount) AS joint_promo_discount
 FROM stg_ads_daily a FINAL
 WHERE a.day >= toDate(now(), 'Europe/Moscow') - %(days)s
 GROUP BY a.day, a.marketplace, a.account_id, a.campaign_id

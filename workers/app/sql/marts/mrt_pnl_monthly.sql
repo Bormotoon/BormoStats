@@ -78,6 +78,18 @@ WITH
     WHERE event_date >= from_month
     GROUP BY month, account_id
   ),
+  ym_service_ads AS
+  (
+    SELECT
+      toStartOfMonth(event_date) AS month,
+      'ym' AS marketplace,
+      account_id,
+      '' AS fulfillment_model,
+      sumIf(netted_bonuses, service_sheet = 'boost_impressions' AND netted_bonuses > 0) AS joint_promo_discount
+    FROM raw_ym_marketplace_services FINAL
+    WHERE event_date >= from_month
+    GROUP BY month, account_id
+  ),
   keys AS
   (
     SELECT DISTINCT month, marketplace, account_id, fulfillment_model FROM finance
@@ -105,7 +117,7 @@ SELECT
     k.fulfillment_model = '',
     if(
       k.marketplace = 'ym',
-      greatest(ifNull(ad.cost, 0) - ifNull(ya.deducted_cost, 0), 0),
+      greatest(ifNull(ad.cost, 0) - ifNull(ya.deducted_cost, 0) - ifNull(ysa.joint_promo_discount, 0), 0),
       ifNull(ad.cost, 0)
     ),
     0
@@ -128,4 +140,6 @@ LEFT JOIN ads AS ad
   ON k.month = ad.month AND k.marketplace = ad.marketplace AND k.account_id = ad.account_id AND k.fulfillment_model = ad.fulfillment_model
 LEFT JOIN ym_netting_ads AS ya
   ON k.month = ya.month AND k.marketplace = ya.marketplace AND k.account_id = ya.account_id AND k.fulfillment_model = ya.fulfillment_model
+LEFT JOIN ym_service_ads AS ysa
+  ON k.month = ysa.month AND k.marketplace = ysa.marketplace AND k.account_id = ysa.account_id AND k.fulfillment_model = ysa.fulfillment_model
 SETTINGS join_use_nulls = 1

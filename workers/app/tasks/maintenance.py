@@ -61,6 +61,7 @@ def prune_old_raw(days: int = 120) -> dict[str, Any]:
         ("raw_ym_offer_mappings", "ingested_at"),
         ("raw_ym_funnel", "day"),
         ("raw_ym_ads", "day"),
+        ("raw_ym_ads_offers", "date_from"),
         ("raw_ym_finance", "event_date"),
         ("raw_ym_netting_bonuses", "event_date"),
         ("raw_ym_marketplace_services", "event_date"),
