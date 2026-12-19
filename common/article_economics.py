@@ -149,10 +149,30 @@ def metric_row(values: Mapping[str, Any]) -> dict[str, Any]:
     r["recalculation_in_f"] = r.get("recalculation_in_f", ZERO) or ZERO
     r["ad_direct_in_f"] = r.get("ad_direct_in_f", ZERO) or ZERO
     mkt_val = r.get("marketing", ZERO) or ZERO
+    ext_ad = r.get("external_ad_rub", ZERO) or ZERO
+    buyout_qty = r.get("self_buyout_qty", ZERO) or ZERO
+    buyout_rev = r.get("self_buyout_revenue_rub", ZERO) or ZERO
+    buyout_extra = r.get("self_buyout_extra_cost_rub", ZERO) or ZERO
+    r["external_ad_rub"] = ext_ad
+    r["self_buyout_qty"] = buyout_qty
+    r["self_buyout_revenue_rub"] = buyout_rev
+    r["self_buyout_extra_cost_rub"] = buyout_extra
+    rev_val = r.get("revenue", ZERO)
+    r["organic_revenue_rub"] = None if rev_val is None else (rev_val - buyout_rev)
+    r["total_ad_spend_rub"] = mkt_val + r["ad_direct_in_f"] + ext_ad
+    r["total_drr_pct"] = (
+        (r["total_ad_spend_rub"] / r["organic_revenue_rub"]) * Decimal("100")
+        if r["organic_revenue_rub"] is not None and r["organic_revenue_rub"] > ZERO
+        else None
+    )
     ad_tr = r.get("ad_transferred")
     r["ad_transferred"] = ad_tr if ad_tr not in (None, ZERO) or mkt_val == ZERO else -mkt_val
     r["net_accrued"] = r.get("revenue", ZERO) - r.get("commission", ZERO) - r["mp_cost"] + eaeu_net
-    r["operating"] = None if r.get("cogs") is None else r["net_accrued"] - r["cogs"] - mkt_val
+    r["operating"] = (
+        None
+        if r.get("cogs") is None
+        else r["net_accrued"] - r["cogs"] - mkt_val - ext_ad - buyout_extra
+    )
     r["profit"] = (
         None
         if r["operating"] is None or r.get("tax") is None or r.get("external") is None

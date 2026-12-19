@@ -654,11 +654,11 @@ class ArticleEconomicsService:
                                 )
                                 if not isinstance(payload, dict):
                                     continue
-                                op_day_parsed = _parse_event_date(payload.get("date"))
+                                op_day_ext = _parse_event_date(payload.get("date"))
                                 if (
-                                    op_day_parsed is None
-                                    or op_day_parsed <= date_to
-                                    or op_day_parsed > delivery_cutoff
+                                    op_day_ext is None
+                                    or op_day_ext <= date_to
+                                    or op_day_ext > delivery_cutoff
                                 ):
                                     continue
                                 posting = payload.get("posting") or {}
@@ -1150,9 +1150,14 @@ class ArticleEconomicsService:
                             wb_ext_sql,
                             parameters={**wb_params, "wb_srids": all_wb_srids},
                         ).named_results():
-                            day_val = _parse_event_date(r.get("day"))
-                            if day_val is None or day_val <= date_to or day_val > delivery_cutoff:
+                            day_val_ext = _parse_event_date(r.get("day"))
+                            if (
+                                day_val_ext is None
+                                or day_val_ext <= date_to
+                                or day_val_ext > delivery_cutoff
+                            ):
                                 continue
+                            day_val = day_val_ext
                             aid_val = str(r["account_id"])
                             raw_p = r["payload"]
                             p = (
@@ -3162,6 +3167,132 @@ class ArticleEconomicsService:
             excluded_unattributed_rub -= external
             external = ZERO
 
+        # 7b. SKU adjustments (external ads & self-buyouts)
+        sku_adj: dict[tuple[str, str, str], dict[str, Decimal]] = defaultdict(
+            lambda: {
+                "external_ad_rub": ZERO,
+                "self_buyout_qty": ZERO,
+                "self_buyout_revenue_rub": ZERO,
+                "self_buyout_extra_cost_rub": ZERO,
+            }
+        )
+        sku_adj_events: dict[tuple[str, str, str], list[dict[str, Any]]] = defaultdict(list)
+        excluded_adj_keys: set[tuple[str, str, str]] = set()
+        offer_to_pid: dict[tuple[str, str, str], str] = {}
+        for (c_mp, c_aid, c_pid), card_row in cards.items():
+            c_off = str(card_row.get("offer_id") or "").strip()
+            if c_off:
+                offer_to_pid[(c_mp, c_aid, c_off)] = str(c_pid)
+        for (e_mp, e_aid), e_eng in engines.items():
+            for e_off, e_skus in e_eng.offer_to_skus.items():
+                if len(e_skus) == 1:
+                    offer_to_pid.setdefault((e_mp, e_aid, e_off), next(iter(e_skus)))
+
+        try:
+            adj_sql = (
+                "SELECT adjustment_id, marketplace, account_id, product_id, offer_id,"
+                " event_date, kind, channel, qty, unit_buyout_rub, extra_cost_rub,"
+                " total_amount_rub"
+                " FROM dim_sku_adjustment FINAL"
+                " WHERE organization_id = {oid:String} AND is_deleted = 0"
+                " AND event_date BETWEEN {start:Date} AND {stop:Date}"
+                " AND (marketplace, account_id) IN {accounts:Array(Tuple(String, String))}"
+            )
+            for adj_r in self.ch.query(adj_sql, parameters=params).named_results():
+                a_mp = str(adj_r.get("marketplace") or "")
+                a_aid = str(adj_r.get("account_id") or "")
+                if (a_mp, a_aid) not in engines:
+                    continue
+                raw_pid = str(adj_r.get("product_id") or "").strip()
+                raw_off = str(adj_r.get("offer_id") or "").strip()
+                if (a_mp, a_aid, raw_pid) in cards or raw_pid in engines[(a_mp, a_aid)].rows:
+                    resolved_sku = raw_pid
+                elif a_mp == "ym":
+                    if (a_aid, raw_pid) in ym_pid_to_sku:
+                        resolved_sku = ym_pid_to_sku[(a_aid, raw_pid)]
+                    elif (a_aid, raw_pid) in ym_offer_to_sku:
+                        resolved_sku = ym_offer_to_sku[(a_aid, raw_pid)]
+                    elif raw_off and (a_aid, raw_off) in ym_offer_to_sku:
+                        resolved_sku = ym_offer_to_sku[(a_aid, raw_off)]
+                    else:
+                        resolved_sku = raw_pid or raw_off
+                elif (a_mp, a_aid, raw_pid) in offer_to_pid:
+                    resolved_sku = offer_to_pid[(a_mp, a_aid, raw_pid)]
+                elif raw_off and (a_mp, a_aid, raw_off) in offer_to_pid:
+                    resolved_sku = offer_to_pid[(a_mp, a_aid, raw_off)]
+                else:
+                    resolved_sku = raw_pid or raw_off
+                if not resolved_sku:
+                    continue
+                if raw_off and (a_mp, a_aid, resolved_sku) not in cards:
+                    cards[(a_mp, a_aid, resolved_sku)] = {
+                        "marketplace": a_mp,
+                        "account_id": a_aid,
+                        "product_id": resolved_sku,
+                        "offer_id": raw_off,
+                        "title": raw_off,
+                        "image_url": None,
+                    }
+                adj_key = (a_mp, a_aid, resolved_sku)
+                a_kind = str(adj_r.get("kind") or "")
+                a_day = str(adj_r.get("event_date") or "")[:10]
+                a_id = str(adj_r.get("adjustment_id") or "")
+                a_chan = str(adj_r.get("channel") or "").strip()
+                a_off = raw_off or cards.get(adj_key, {}).get("offer_id", "")
+                if a_kind == "external_ad":
+                    ext_amt = number(adj_r.get("total_amount_rub"))
+                    sku_adj[adj_key]["external_ad_rub"] += ext_amt
+                    sku_adj_events[adj_key].append(
+                        {
+                            "adjustment_id": a_id,
+                            "day": a_day,
+                            "kind": a_kind,
+                            "channel": a_chan,
+                            "offer_id": a_off,
+                            "amount": ext_amt,
+                            "qty": 0,
+                        }
+                    )
+                elif a_kind == "self_buyout":
+                    b_qty = number(adj_r.get("qty"))
+                    b_unit = number(adj_r.get("unit_buyout_rub"))
+                    b_extra = number(adj_r.get("extra_cost_rub"))
+                    b_tot = number(adj_r.get("total_amount_rub"))
+                    b_rev = b_qty * b_unit
+                    if b_extra == ZERO and b_tot > b_rev:
+                        b_extra = b_tot - b_rev
+                    sku_adj[adj_key]["self_buyout_qty"] += b_qty
+                    sku_adj[adj_key]["self_buyout_revenue_rub"] += b_rev
+                    sku_adj[adj_key]["self_buyout_extra_cost_rub"] += b_extra
+                    sku_adj_events[adj_key].append(
+                        {
+                            "adjustment_id": a_id,
+                            "day": a_day,
+                            "kind": a_kind,
+                            "channel": a_chan,
+                            "offer_id": a_off,
+                            "amount": b_extra,
+                            "qty": int(b_qty),
+                        }
+                    )
+        except Exception:
+            LOGGER.debug("article_economics_sku_adjustments_skipped", organization_id=self.org)
+
+        for adj_key, adj_vals in sku_adj.items():
+            a_mp, a_aid, a_sku = adj_key
+            if allowed_models:
+                if a_mp == "ym":
+                    in_scope = ym_campaign_models.get(a_aid, "FBY") in allowed_models
+                else:
+                    in_scope = any(m in allowed_models for m in sku_models.get(adj_key, set()))
+                if not in_scope:
+                    excluded_adj_keys.add(adj_key)
+                    excluded_unattributed_rub -= (
+                        adj_vals["external_ad_rub"] + adj_vals["self_buyout_extra_cost_rub"]
+                    )
+                    continue
+            _ = engines[(a_mp, a_aid)].rows[a_sku]
+
         # 8. Assemble result rows
         items: list[dict[str, Any]] = []
         missing: list[str] = []
@@ -3391,9 +3522,26 @@ class ArticleEconomicsService:
                 r["external"] = ext_part if sku == "unallocated" else ZERO
                 r["tax"] = taxes.get((mp, aid, sku), ZERO) if any_tax_enabled else ZERO
                 r["tax_main"] = r["tax"]
+                row_adj: dict[str, Decimal] | None = (
+                    sku_adj.get((mp, aid, sku)) if (mp, aid, sku) not in excluded_adj_keys else None
+                )
+                r["external_ad_rub"] = row_adj["external_ad_rub"] if row_adj else ZERO
+                r["self_buyout_qty"] = row_adj["self_buyout_qty"] if row_adj else ZERO
+                r["self_buyout_revenue_rub"] = (
+                    row_adj["self_buyout_revenue_rub"] if row_adj else ZERO
+                )
+                r["self_buyout_extra_cost_rub"] = (
+                    row_adj["self_buyout_extra_cost_rub"] if row_adj else ZERO
+                )
                 r = metric_row(r)
                 prelim_cogs = r["cogs"] if r["cogs"] is not None else ZERO
-                prelim_operating = r["net_accrued"] - prelim_cogs - r.get("marketing", ZERO)
+                prelim_operating = (
+                    r["net_accrued"]
+                    - prelim_cogs
+                    - r.get("marketing", ZERO)
+                    - r["external_ad_rub"]
+                    - r["self_buyout_extra_cost_rub"]
+                )
                 r["preliminary_profit"] = prelim_operating - r["external"] - r["tax"]
                 r["eaeu_qty"] = r["cis_qty"]
                 r["eaeu_cogs"] = (
@@ -3552,7 +3700,10 @@ class ArticleEconomicsService:
                     if len(row_models) == 1
                     else ("MIXED" if len(row_models) > 1 else "")
                 )
-                r.update(self_purchases=None, vat=None)
+                r.update(
+                    self_purchases=(r["self_buyout_qty"] if r["self_buyout_qty"] > ZERO else None),
+                    vat=None,
+                )
                 items.append(r)
 
         # 9. ABC classification
@@ -3615,6 +3766,10 @@ class ArticleEconomicsService:
             "ad_direct_in_f",
             "ad_transferred",
             "direct_accruals_f",
+            "external_ad_rub",
+            "self_buyout_qty",
+            "self_buyout_revenue_rub",
+            "self_buyout_extra_cost_rub",
         )
         total = metric_row(
             {
@@ -3669,6 +3824,7 @@ class ArticleEconomicsService:
             cogs_c=total.get("cogs"),
             tax_amount=total.get("tax"),
             external_expenses=total.get("external"),
+            self_purchases=(total["self_buyout_qty"] if total["self_buyout_qty"] > ZERO else None),
             currency="RUB",
             bonus_accrued_rub=(
                 sum(
@@ -3907,7 +4063,8 @@ class ArticleEconomicsService:
                 "нетто-начисление E добавляется отдельно без раздутия выручки "
                 "и повторного списания комиссии.",
                 "Нет загруженного отчёта СНГ за день — это отсутствие данных, не ноль. "
-                "Самовыкупы и отдельный НДС пока не настроены.",
+                "Самовыкупы и внешняя реклама по SKU учитываются из журнала корректировок; "
+                "отдельный НДС пока не настроен.",
                 "ABC: выручка / операционная прибыль / чистая прибыль; границы 80% и 95%.",
                 "Реклама: фактический расход по SKU из Performance API. Сопоставление "
                 "с начислениями по дню и кампании; остаток и разница сумм сохранены "
@@ -3922,6 +4079,8 @@ class ArticleEconomicsService:
             ],
         }
         self._last_engines = engines
+        self._last_sku_adj_events = sku_adj_events
+        self._last_excluded_adj_keys = excluded_adj_keys
         return result
 
     def operations(
@@ -3998,6 +4157,71 @@ class ArticleEconomicsService:
                         }
                     )
         # Fallback synthetic drill-down entries for WB/YM rows or tax/external/COGS buckets
+        adj_events_map: dict[tuple[str, str, str], list[dict[str, Any]]] = getattr(
+            self, "_last_sku_adj_events", {}
+        )
+        adj_excluded: set[tuple[str, str, str]] = getattr(self, "_last_excluded_adj_keys", set())
+        for (adj_mp, adj_aid, adj_sku), ev_list in adj_events_map.items():
+            if (adj_mp, adj_aid, adj_sku) in adj_excluded:
+                continue
+            if sku and adj_sku != sku:
+                continue
+            for ev in ev_list:
+                ev_kind = ev["kind"]
+                ev_amt = ev["amount"]
+                if ev_kind == "external_ad" and bucket in ("all", "A", "external"):
+                    chan = ev.get("channel") or ""
+                    op_name = f"Внешняя реклама ({chan})" if chan else "Внешняя реклама"
+                    ops.append(
+                        {
+                            "marketplace": adj_mp,
+                            "account_id": adj_aid,
+                            "source": "sku_adjustments",
+                            "day": ev["day"],
+                            "operation_id": f"adj:{ev['adjustment_id']}",
+                            "operation_type": op_name,
+                            "sku": adj_sku,
+                            "offer_id": ev.get("offer_id") or "",
+                            "qty_contribution": 0,
+                            "amount": -float(ev_amt),
+                            "sign": "-" if ev_amt > ZERO else "0",
+                            "bucket": "A",
+                            "currency": "RUB",
+                            "order_id": "",
+                            "item_id": "",
+                            "event_pk": ev["adjustment_id"],
+                            "order_status": "",
+                            "storno_ref": "",
+                            "participates_in_profit": True,
+                            "binding_basis": "Только SKU",
+                        }
+                    )
+                elif ev_kind == "self_buyout" and ev_amt != ZERO and bucket in ("all", "external"):
+                    ops.append(
+                        {
+                            "marketplace": adj_mp,
+                            "account_id": adj_aid,
+                            "source": "sku_adjustments",
+                            "day": ev["day"],
+                            "operation_id": f"adj:{ev['adjustment_id']}",
+                            "operation_type": "Доп. расходы самовыкупа",
+                            "sku": adj_sku,
+                            "offer_id": ev.get("offer_id") or "",
+                            "qty_contribution": 0,
+                            "amount": -float(ev_amt),
+                            "sign": "-" if ev_amt > ZERO else "0",
+                            "bucket": "external",
+                            "currency": "RUB",
+                            "order_id": "",
+                            "item_id": "",
+                            "event_pk": ev["adjustment_id"],
+                            "order_status": "",
+                            "storno_ref": "",
+                            "participates_in_profit": True,
+                            "binding_basis": "Только SKU",
+                        }
+                    )
+
         for item in report.get("items", []):
             item_sku = str(item.get("sku") or "")
             if sku and item_sku != sku:

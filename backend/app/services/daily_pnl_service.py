@@ -631,6 +631,91 @@ class DailyPnlService:
         for r in self.ch.query(stock_sql, parameters=params).named_results():
             stocks[str(r["day"])] = r
 
+        daily_ext_ad: dict[str, Decimal] = defaultdict(Decimal)
+        daily_buyout_rev: dict[str, Decimal] = defaultdict(Decimal)
+        daily_buyout_extra: dict[str, Decimal] = defaultdict(Decimal)
+        if accounts:
+            try:
+                allowed_sku_keys: set[tuple[str, str, str]] | None = None
+                ym_allowed_aids: set[str] | None = None
+                if allowed_models:
+                    allowed_sku_keys = set()
+                    ym_allowed_aids = set()
+                    with_sales_models = self.ch.query(
+                        "SELECT DISTINCT marketplace, account_id, toString(product_id)"
+                        " FROM stg_sales FINAL"
+                        " WHERE day BETWEEN {dfrom:Date} AND {dto:Date}"
+                        " AND fulfillment_model IN {allowed_models:Array(String)}" + scope,
+                        parameters={**params, "dfrom": start, "dto": stop},
+                    ).result_rows
+                    for sr in with_sales_models:
+                        allowed_sku_keys.add((str(sr[0]), str(sr[1]), str(sr[2])))
+                    ym_aids = [aid for mp_c, aid in accounts if mp_c == "ym"]
+                    if ym_aids:
+                        try:
+                            for c_aid, c_type in self.ch.query(
+                                "SELECT account_id, campaign_type FROM raw_ym_campaigns FINAL"
+                                " WHERE account_id IN {ym_aids:Array(String)}",
+                                parameters={"ym_aids": ym_aids},
+                            ).result_rows:
+                                ym_m = (
+                                    normalize_fulfillment_model(c_type, marketplace="ym") or "FBY"
+                                )
+                                if ym_m in allowed_models:
+                                    ym_allowed_aids.add(str(c_aid))
+                        except Exception:
+                            if "FBY" in allowed_models:
+                                ym_allowed_aids.update(ym_aids)
+
+                adj_sql = (
+                    "SELECT event_date, marketplace, account_id, product_id,"
+                    " kind, qty, unit_buyout_rub, extra_cost_rub, total_amount_rub"
+                    " FROM dim_sku_adjustment FINAL"
+                    " WHERE organization_id = {oid:String} AND is_deleted = 0"
+                    " AND event_date BETWEEN {dfrom:Date} AND {dto:Date}" + scope
+                )
+                for adj_r in self.ch.query(
+                    adj_sql, parameters={**params, "dfrom": start, "dto": stop}
+                ).named_results():
+                    a_day = str(adj_r["event_date"])[:10]
+                    a_mp = str(adj_r.get("marketplace") or "")
+                    a_aid = str(adj_r.get("account_id") or "")
+                    a_pid = str(adj_r.get("product_id") or "").strip()
+                    a_kind = str(adj_r.get("kind") or "")
+                    if a_kind == "external_ad":
+                        ext_v = Decimal(str(adj_r.get("total_amount_rub") or 0))
+                        rev_v = Decimal(0)
+                        extra_v = Decimal(0)
+                    elif a_kind == "self_buyout":
+                        q_v = Decimal(str(adj_r.get("qty") or 0))
+                        unit_v = Decimal(str(adj_r.get("unit_buyout_rub") or 0))
+                        extra_v = Decimal(str(adj_r.get("extra_cost_rub") or 0))
+                        tot_v = Decimal(str(adj_r.get("total_amount_rub") or 0))
+                        rev_v = q_v * unit_v
+                        if extra_v == Decimal(0) and tot_v > rev_v:
+                            extra_v = tot_v - rev_v
+                        ext_v = Decimal(0)
+                    else:
+                        continue
+
+                    if allowed_models:
+                        if a_mp == "ym":
+                            in_scope = ym_allowed_aids is not None and a_aid in ym_allowed_aids
+                        else:
+                            in_scope = (
+                                allowed_sku_keys is not None
+                                and (a_mp, a_aid, a_pid) in allowed_sku_keys
+                            )
+                        if not in_scope:
+                            excluded_unattributed -= ext_v + extra_v
+                            continue
+
+                    daily_ext_ad[a_day] += ext_v
+                    daily_buyout_rev[a_day] += rev_v
+                    daily_buyout_extra[a_day] += extra_v
+            except Exception:
+                LOGGER.debug("daily_pnl_sku_adjustments_skipped", organization_id=self.org)
+
         requested_day_strs = [
             (start + timedelta(days=i)).isoformat() for i in range((stop - start).days + 1)
         ]
@@ -745,6 +830,25 @@ class DailyPnlService:
             else:
                 result["before_tax"] = None
                 result["profit"] = None
+
+            ext_ad = daily_ext_ad[day]
+            buyout_rev = daily_buyout_rev[day]
+            buyout_extra = daily_buyout_extra[day]
+            result["external_ad_rub"] = ext_ad
+            result["self_buyout_revenue_rub"] = buyout_rev
+            result["self_buyout_extra_cost_rub"] = buyout_extra
+            result["organic_revenue_rub"] = result["revenue"] - buyout_rev
+            result["total_ad_spend_rub"] = result["ads"] + ext_ad
+            result["total_drr_pct"] = (
+                (
+                    result["total_ad_spend_rub"] / result["organic_revenue_rub"] * Decimal("100")
+                ).quantize(CENT, rounding=ROUND_HALF_UP)
+                if result["organic_revenue_rub"] > Decimal(0)
+                else None
+            )
+            if result["before_tax"] is not None:
+                result["before_tax"] = result["before_tax"] - ext_ad - buyout_extra
+                result["profit"] = result["before_tax"] - result["tax"]
             result["missing_costs"] = sum(r["missing_costs"] for r in parts)
             result["stock"] = stocks.get(day, {}).get("stock")
             result["stock_cost"] = stocks.get(day, {}).get("stock_cost")
@@ -774,6 +878,9 @@ class DailyPnlService:
             or (item.get("qty") or 0) > 0
             or (item.get("cogs") or 0) > 0
             or (item.get("external") or 0) > 0
+            or (item.get("external_ad_rub") or 0) > 0
+            or (item.get("self_buyout_extra_cost_rub") or 0) > 0
+            or (item.get("self_buyout_revenue_rub") or 0) > 0
             or (item.get("profit") or 0) != 0
             for item in items
         )

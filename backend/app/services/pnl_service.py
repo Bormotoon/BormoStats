@@ -200,12 +200,198 @@ class PnlService:
         self._apply_financing(result, allowed_models)
         if not allowed_models:
             self._apply_cis(result)
+        self._apply_sku_adjustments(
+            result,
+            date_from=date_from,
+            date_to=date_to,
+            marketplace=marketplace,
+            account_id=account_id,
+            active_accounts=active_accounts,
+            allowed_models=allowed_models,
+        )
         self._apply_finance_completeness(result, allowed_models)
         if os.getenv(
             "PNL_REALIZATION_TAX_ENABLED", "false"
         ).lower() == "true" and self._org == os.getenv("PNL_TAX_ORGANIZATION_ID", "default"):
             self._apply_realization_tax(result, allowed_models)
         return result
+
+    def _apply_sku_adjustments(
+        self,
+        rows: list[PnlRow],
+        *,
+        date_from: date | None,
+        date_to: date | None,
+        marketplace: str,
+        account_id: str,
+        active_accounts: set[tuple[str, str]] | None,
+        allowed_models: tuple[str, ...] = (),
+    ) -> None:
+        where = [
+            "organization_id = {oid:String}",
+            "is_deleted = 0",
+            "(marketplace, account_id) IN ("
+            "SELECT marketplace, account_id FROM dim_account FINAL"
+            " WHERE organization_id = {oid:String})",
+        ]
+        params: dict[str, Any] = {"oid": self._org}
+        if date_from is not None:
+            where.append("event_date >= {dfrom:Date}")
+            params["dfrom"] = date_from
+        if date_to is not None:
+            where.append("event_date <= {dto:Date}")
+            params["dto"] = date_to
+        if marketplace:
+            where.append("marketplace = {mp:String}")
+            params["mp"] = marketplace
+        if account_id:
+            where.append("account_id = {aid:String}")
+            params["aid"] = account_id
+
+        adj_rows: list[dict[str, Any]] = []
+        try:
+            adj_rows = list(
+                self._ch.query(
+                    "SELECT formatDateTime(toStartOfMonth(event_date), '%Y-%m') AS m,"
+                    " marketplace, account_id, product_id, kind, qty,"
+                    " unit_buyout_rub, extra_cost_rub, total_amount_rub"
+                    " FROM dim_sku_adjustment FINAL"
+                    f" WHERE {' AND '.join(where)}",
+                    parameters=params,
+                ).named_results()
+            )
+        except Exception:
+            adj_rows = []
+
+        if adj_rows:
+            allowed_sku_keys: set[tuple[str, str, str]] | None = None
+            ym_allowed_aids: set[str] | None = None
+            if allowed_models:
+                allowed_sku_keys = set()
+                ym_allowed_aids = set()
+                try:
+                    sales_rows = self._ch.query(
+                        "SELECT DISTINCT marketplace, account_id, toString(product_id)"
+                        " FROM stg_sales FINAL"
+                        " WHERE fulfillment_model IN {allowed_models:Array(String)}"
+                        " AND (marketplace, account_id) IN ("
+                        "SELECT marketplace, account_id FROM dim_account FINAL"
+                        " WHERE organization_id = {oid:String})",
+                        parameters={"oid": self._org, "allowed_models": list(allowed_models)},
+                    ).result_rows
+                    for sr in sales_rows:
+                        allowed_sku_keys.add((str(sr[0]), str(sr[1]), str(sr[2])))
+                except Exception:
+                    allowed_sku_keys = None
+                try:
+                    from common.fulfillment import normalize_fulfillment_model
+
+                    for c_aid, c_type in self._ch.query(
+                        "SELECT account_id, campaign_type FROM raw_ym_campaigns FINAL"
+                        " WHERE (marketplace, account_id) IN ("
+                        "SELECT marketplace, account_id FROM dim_account FINAL"
+                        " WHERE organization_id = {oid:String} AND marketplace = 'ym')",
+                        parameters={"oid": self._org},
+                    ).result_rows:
+                        ym_m = normalize_fulfillment_model(c_type, marketplace="ym") or "FBY"
+                        if ym_m in allowed_models:
+                            ym_allowed_aids.add(str(c_aid))
+                except Exception:
+                    ym_allowed_aids = None
+
+            grouped: dict[tuple[str, str, str], dict[str, Decimal]] = {}
+            for r in adj_rows:
+                m_str = str(r.get("m") or r.get("event_date") or "")[:7]
+                if len(m_str) < 7:
+                    continue
+                mp = str(r["marketplace"])
+                aid = str(r["account_id"])
+                pid = str(r.get("product_id") or "").strip()
+                if active_accounts is not None and (mp, aid) not in active_accounts:
+                    continue
+                if allowed_models:
+                    if mp == "ym":
+                        if ym_allowed_aids is not None and aid not in ym_allowed_aids:
+                            continue
+                    elif allowed_sku_keys is not None and (mp, aid, pid) not in allowed_sku_keys:
+                        continue
+                bucket = grouped.setdefault(
+                    (m_str, mp, aid),
+                    {
+                        "ext_ad": Decimal(0),
+                        "buyout_rev": Decimal(0),
+                        "buyout_extra": Decimal(0),
+                    },
+                )
+                kind = str(r.get("kind") or "")
+                if kind == "external_ad":
+                    bucket["ext_ad"] += Decimal(str(r.get("total_amount_rub") or 0))
+                elif kind == "self_buyout":
+                    q_v = Decimal(str(r.get("qty") or 0))
+                    unit_v = Decimal(str(r.get("unit_buyout_rub") or 0))
+                    extra_v = Decimal(str(r.get("extra_cost_rub") or 0))
+                    tot_v = Decimal(str(r.get("total_amount_rub") or 0))
+                    rev_v = q_v * unit_v
+                    if extra_v == Decimal(0) and tot_v > rev_v:
+                        extra_v = tot_v - rev_v
+                    bucket["buyout_rev"] += rev_v
+                    bucket["buyout_extra"] += extra_v
+
+            row_by_key = {
+                (r.month[:7], r.marketplace, r.account_id): r for r in rows if r.marketplace
+            }
+            synthesized = False
+            for (m_str, mp, aid), vals in grouped.items():
+                row = row_by_key.get((m_str, mp, aid))
+                if row is None:
+                    row = PnlRow(
+                        month=m_str,
+                        organization_id=self._org,
+                        marketplace=mp,
+                        account_id=aid,
+                        revenue_rub=0.0,
+                        commission_rub=0.0,
+                        logistics_rub=0.0,
+                        returns_cost_rub=0.0,
+                        storage_rub=0.0,
+                        other_costs_rub=0.0,
+                        net_accrued_rub=0.0,
+                        cogs_rub=0.0,
+                        gross_profit_rub=0.0,
+                        ad_cost_rub=0.0,
+                        additional_expenses_rub=0.0,
+                        operating_profit_rub=0.0,
+                        ebitda_rub=0.0,
+                        net_profit_rub=0.0,
+                        margin_pct=0.0,
+                    )
+                    rows.append(row)
+                    row_by_key[(m_str, mp, aid)] = row
+                    synthesized = True
+                ext_ad = float(vals["ext_ad"])
+                buyout_rev = float(vals["buyout_rev"])
+                buyout_extra = float(vals["buyout_extra"])
+                deduction = ext_ad + buyout_extra
+                row.external_ad_rub = round(row.external_ad_rub + ext_ad, 2)
+                row.self_buyout_revenue_rub = round(row.self_buyout_revenue_rub + buyout_rev, 2)
+                row.self_buyout_extra_cost_rub = round(
+                    row.self_buyout_extra_cost_rub + buyout_extra, 2
+                )
+                row.operating_profit_rub = round(row.operating_profit_rub - deduction, 2)
+                row.ebitda_rub = round(row.ebitda_rub - deduction, 2)
+                if row.net_profit_rub is not None:
+                    row.net_profit_rub = round(row.net_profit_rub - deduction, 2)
+            if synthesized:
+                rows.sort(key=lambda r: (r.month[:7], r.marketplace), reverse=True)
+
+        for row in rows:
+            row.organic_revenue_rub = round(row.revenue_rub - row.self_buyout_revenue_rub, 2)
+            row.total_ad_spend_rub = round(row.ad_cost_rub + row.external_ad_rub, 2)
+            row.total_drr_pct = (
+                round((row.total_ad_spend_rub / row.organic_revenue_rub) * 100.0, 2)
+                if row.organic_revenue_rub > 0
+                else None
+            )
 
     def _apply_finance_completeness(
         self, rows: list[PnlRow], allowed_models: tuple[str, ...] = ()

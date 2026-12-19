@@ -87,3 +87,9 @@ class PnlRow(BaseModel):
     margin_pct: float
     finance_status: str = "complete"
     sales_revenue_rub: float | None = None
+    external_ad_rub: float = 0.0
+    self_buyout_revenue_rub: float = 0.0
+    self_buyout_extra_cost_rub: float = 0.0
+    organic_revenue_rub: float | None = None
+    total_ad_spend_rub: float = 0.0
+    total_drr_pct: float | None = None
