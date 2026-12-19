@@ -14,6 +14,7 @@ import structlog
 from app.api.v1 import (
     abc_xyz,
     accounts,
+    adjustments,
     admin,
     ads,
     ai,
@@ -32,6 +33,7 @@ from app.api.v1 import (
     kpis,
     login,
     marketplace_credentials,
+    notes,
     organizations,
     pim,
     plugin,
@@ -39,6 +41,7 @@ from app.api.v1 import (
     pricing,
     repricer,
     reviews,
+    rnp,
     sales,
     stocks,
     sync,
@@ -108,6 +111,9 @@ API_ROUTERS = (
     reviews,
     sync,
     bridge,
+    notes,
+    adjustments,
+    rnp,
 )
 
 
