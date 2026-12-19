@@ -191,8 +191,17 @@ def test_ym_business_reports_anti_duplication_and_foreign_drop(
                 ]
             if kind == "shows-boost":
                 return [
-                    {"SALE_CAMPAIGN_ID": "22222", "DATE": "2026-11-01", "COST": 40},
-                    {"DATE": "2026-11-01", "COST": 60},  # business-wide -> ONLY primary 11111!
+                    {
+                        "SALE_CAMPAIGN_ID": "22222",
+                        "DATE": "2026-11-01",
+                        "REAL_COST": 40,
+                        "COST": 55,
+                    },
+                    {
+                        "DATE": "2026-11-01",
+                        "REAL_COST": 60,
+                        "COST": 60,
+                    },  # business-wide -> ONLY primary 11111!
                 ]
             return []
 
@@ -250,20 +259,23 @@ def test_ym_business_reports_anti_duplication_and_foreign_drop(
     }  # t3 dropped, t4 NOT duplicated!
 
     svc_rows = [r for tbl, rows in inserted if tbl == "raw_ym_marketplace_services" for r in rows]
-    assert len(svc_rows) == 2  # foreign 33333 dropped, business-wide 150.0 written ONCE to 11111
-    assert sorted((r["account_id"], r["cost_after_netting"]) for r in svc_rows) == [
-        ("11111", 150.0),
-        ("22222", 75.0),
-    ]
+    # Номер кампании is ad_campaign_id (NOT shop_id): all business-level rows route to 11111.
+    assert len(svc_rows) == 3
+    assert all(
+        r["account_id"] == "11111" and r["attribution_level"] == "business" for r in svc_rows
+    )
+    assert sorted(r["ad_campaign_id"] for r in svc_rows) == ["", "22222", "33333"]
+    assert sorted(r["cost_after_netting"] for r in svc_rows) == [75.0, 150.0, 500.0]
 
-    # 2. Ads (shows-boost)
+    # 2. Ads (shows-boost): business-level rows route to primary 11111 with shop_id=""
     ads_res = ym_collect.ym_ads_recent()
     assert ads_res["status"] == "success"
     ads_rows = [r for tbl, rows in inserted if tbl == "raw_ym_ads" for r in rows]
-    assert sorted((r["account_id"], r["cost"]) for r in ads_rows) == [
-        ("11111", 60.0),
-        ("22222", 40.0),
+    assert sorted((r["account_id"], r["campaign_id"], r["cost"]) for r in ads_rows) == [
+        ("11111", "", 60.0),
+        ("11111", "22222", 40.0),
     ]
+    assert all(r["shop_id"] == "" and r["attribution_level"] == "business" for r in ads_rows)
     assert ("ym_ads", "11111") in watermarks_set
     assert ("ym_ads", "22222") in watermarks_set
 

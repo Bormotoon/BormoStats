@@ -80,25 +80,7 @@ def test_catalog_task_wires_fetch_and_parser(monkeypatch: pytest.MonkeyPatch) ->
 def test_business_wide_ads_are_not_assigned_to_one_of_multiple_shops(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    class Client:
-        def campaigns(self) -> list[dict[str, Any]]:
-            return [{"id": 222, "business": {"id": 111}}, {"id": 333, "business": {"id": 111}}]
-
-    def collect(*args: Any, **kwargs: Any) -> dict[str, Any]:
-        args[4](Client(), datetime(2026, 11, 2, tzinfo=UTC))
-        return {}
-
-    monkeypatch.setenv("YM_ALLOW_BUSINESS_WIDE_ADS", "false")
-    monkeypatch.setattr(ym_collect, "YM_BUSINESS_ID", "111")
-    monkeypatch.setattr(ym_collect, "YM_CAMPAIGN_ID", "222")
-    monkeypatch.setattr(ym_collect, "_collect", collect)
-    with pytest.raises(ValueError, match="business-wide"):
-        ym_collect._collect_report("ym_ads_recent", "shows-boost", 3, "raw_ym_ads", [], lambda x: x)
-
-
-def test_business_wide_ads_allowed_attributes_by_campaign_and_primary_shop(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+    """Multi-shop business loads shows-boost at business level without raising ValueError."""
     captured: list[dict[str, Any]] = []
 
     class Client:
@@ -106,6 +88,52 @@ def test_business_wide_ads_allowed_attributes_by_campaign_and_primary_shop(
             return [{"id": 222, "business": {"id": 111}}, {"id": 333, "business": {"id": 111}}]
 
         def generate_and_fetch_report(self, kind: str, body: dict[str, Any]) -> list[Any]:
+            assert kind == "shows-boost"
+            return [
+                {"SALE_CAMPAIGN_ID": "11263831", "date": "2026-11-01", "realCost": 300},
+                {"SALE_CAMPAIGN_ID": "11263847", "date": "2026-11-01", "realCost": 300},
+            ]
+
+    def collect(*args: Any, **kwargs: Any) -> dict[str, Any]:
+        captured.extend(args[4](Client(), datetime(2026, 11, 2, tzinfo=UTC)))
+        return {}
+
+    monkeypatch.setenv("YM_ALLOW_BUSINESS_WIDE_ADS", "false")
+    monkeypatch.setattr(ym_collect, "YM_BUSINESS_ID", "111")
+    monkeypatch.setattr(ym_collect, "YM_CAMPAIGN_ID", "222")
+    monkeypatch.setattr(ym_collect, "YM_ACCOUNT_ID", "222")
+    monkeypatch.setattr(ym_collect, "get_ch_client", lambda: object())
+    monkeypatch.setattr(
+        ym_collect,
+        "get_watermark",
+        lambda *_args, **_kwargs: datetime(2026, 11, 1, tzinfo=UTC),
+    )
+    monkeypatch.setattr(ym_collect, "_collect", collect)
+    ym_collect._collect_report("ym_ads_recent", "shows-boost", 3, "raw_ym_ads", [], lambda x: x)
+    assert len(captured) == 2
+    assert all(r.get("_accountId") == "222" for r in captured)
+    assert all(r.get("_businessId") == "111" for r in captured)
+    parsed = ym_collect.parse_shows_boost_campaigns(
+        captured, "run-1", "222", business_id="111", attribution_type="CLICKS"
+    )
+    assert len(parsed) == 2
+    assert all(r["shop_id"] == "" for r in parsed)
+    assert all(r["attribution_level"] == "business" for r in parsed)
+    assert {r["campaign_id"] for r in parsed} == {"11263831", "11263847"}
+
+
+def test_business_wide_ads_allowed_attributes_by_campaign_and_primary_shop(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """shows-boost always routes business-level rows to primary_aid without shop duplication."""
+    captured: list[dict[str, Any]] = []
+
+    class Client:
+        def campaigns(self) -> list[dict[str, Any]]:
+            return [{"id": 222, "business": {"id": 111}}, {"id": 333, "business": {"id": 111}}]
+
+        def generate_and_fetch_report(self, kind: str, body: dict[str, Any]) -> list[Any]:
+            assert kind == "shows-boost"
             return [
                 {"SALE_CAMPAIGN_ID": "222", "COST": 10},
                 {"SALE_CAMPAIGN_ID": "333", "COST": 20},
@@ -118,6 +146,7 @@ def test_business_wide_ads_allowed_attributes_by_campaign_and_primary_shop(
 
     monkeypatch.setenv("YM_ALLOW_BUSINESS_WIDE_ADS", "true")
     monkeypatch.setattr(ym_collect, "YM_BUSINESS_ID", "111")
+    monkeypatch.setattr(ym_collect, "YM_ACCOUNT_ID", "222")
     monkeypatch.setattr(ym_collect, "get_ch_client", lambda: object())
     monkeypatch.setattr(
         ym_collect,
@@ -126,16 +155,18 @@ def test_business_wide_ads_allowed_attributes_by_campaign_and_primary_shop(
     )
     monkeypatch.setattr(ym_collect, "_collect", collect)
 
-    # Primary shop (222 < 333) gets its own campaign rows + unattributed rows
+    # All shows-boost rows route to primary_aid (222 < 333) regardless of caller YM_CAMPAIGN_ID
+    # and never match saleCampaignId against shop IDs.
     monkeypatch.setattr(ym_collect, "YM_CAMPAIGN_ID", "222")
     ym_collect._collect_report("ym_ads_recent", "shows-boost", 3, "raw_ym_ads", [], lambda x: x)
-    assert [r.get("cost") for r in captured] == [10, 30]
+    assert [r.get("cost") for r in captured] == [10, 20, 30]
+    assert all(r.get("_accountId") == "222" for r in captured)
 
-    # Secondary shop (333) gets only its own campaign rows, not unattributed rows
     captured.clear()
     monkeypatch.setattr(ym_collect, "YM_CAMPAIGN_ID", "333")
     ym_collect._collect_report("ym_ads_recent", "shows-boost", 3, "raw_ym_ads", [], lambda x: x)
-    assert [r.get("cost") for r in captured] == [20]
+    assert [r.get("cost") for r in captured] == [10, 20, 30]
+    assert all(r.get("_accountId") == "222" for r in captured)
 
 
 def test_tariff_snapshot_builds_only_complete_offers(monkeypatch: pytest.MonkeyPatch) -> None:
