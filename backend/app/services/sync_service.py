@@ -68,6 +68,14 @@ YM_DATASETS: dict[str, dict[str, Any]] = {
         "backfill": True,
         "mandatory": True,
     },
+    "marketplace_services": {
+        "label": "Стоимость услуг (united-marketplace-services)",
+        "task": "tasks.ym_collect.ym_marketplace_services_collect",
+        "source": "ym_marketplace_services",
+        "default_interval": 180,
+        "backfill": True,
+        "mandatory": True,
+    },
     "funnel": {
         "label": "Воронка продаж (shows-sales)",
         "task": "tasks.ym_collect.ym_funnel_backfill_days",

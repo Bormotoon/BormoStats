@@ -11,10 +11,15 @@ SELECT
   sum(a.bonus_accrued) AS bonus_accrued,
   sum(a.bonus_compensated) AS bonus_compensated,
   any(a.promo_type) AS promo_type,
+  any(a.attribution_level) AS attribution_level,
+  any(a.shop_id) AS shop_id,
+  sum(a.calculated_cost) AS calculated_cost,
+  sum(a.cart_additions) AS cart_additions,
+  sum(a.joint_promo_discount) AS joint_promo_discount,
   sum(a.orders) AS orders,
   sum(a.revenue) AS revenue,
-  if(sum(a.revenue)=0, 0, sum(a.cost)/sum(a.revenue)) AS acos,
-  if(sum(a.cost)=0, 0, (sum(a.revenue)-sum(a.cost))/sum(a.cost)) AS romi
+  if(sum(a.revenue) > 0, sum(a.cost) / sum(a.revenue), NULL) AS acos,
+  NULL AS romi
 FROM mrt_ads_daily AS a FINAL
 WHERE a.day BETWEEN %(date_from)s AND %(date_to)s
   AND (%(marketplace)s = '' OR a.marketplace = %(marketplace)s)

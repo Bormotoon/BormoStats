@@ -2996,6 +2996,8 @@ class ArticleEconomicsService:
                     if r.get("total_cost") is None:
                         continue
                     aid_val = str(r.get("account_id") or ym_accounts[0])
+                    if aid_val in ym_boost_impressions_from_services:
+                        continue
                     tot_ads = number(r["total_cost"])
                     if allowed_models:
                         fin_ads = ym_fin_sku_marketing[aid_val] + ym_fin_unalloc_marketing[aid_val]
