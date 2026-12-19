@@ -6,6 +6,7 @@ import DateRangePicker from "./DateRangePicker.jsx";
 
 // pages whose figures cover a period; the marketplace is picked in the header
 const PERIOD_PAGES = new Set([
+  "rnp",
   "dashboard",
   "sales",
   "finance",

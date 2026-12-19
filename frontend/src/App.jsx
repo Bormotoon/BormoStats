@@ -14,6 +14,7 @@ import Ads from "./pages/Ads.jsx";
 import Bidder from "./pages/Bidder.jsx";
 import PnL from "./pages/PnL.jsx";
 import Economics from "./pages/Economics.jsx";
+import Rnp from "./pages/Rnp.jsx";
 import Finance from "./pages/Finance.jsx";
 import History from "./pages/History.jsx";
 import Login from "./pages/Login.jsx";
@@ -34,6 +35,7 @@ import { loadSettings, getTheme, getSettings, subscribeSettings } from "./utils/
 loadSettings();
 
 const PAGES = {
+  rnp: Rnp,
   economics: Economics,
   dashboard: Dashboard,
   sales: Sales,

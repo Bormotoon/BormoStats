@@ -20,6 +20,12 @@ const sync = [
 ];
 
 const pages = {
+  rnp: [
+    ["title", "Оперативный РНП", "Следите за темпом выполнения месячного плана, ежедневной матрицей и гипотезами по SKU.", "Operational RNP", "Track monthly plan pacing, daily SKU pulse matrix, and product hypotheses."],
+    ["tabs", "Четыре раздела РНП", "В «Мониторинге» виден темп месяца и окна вчера/неделя/MTD. В «Плане» задаются цели. «РНП по дням» показывает матрицу метрик, а четвёртая вкладка учитывает внешнюю рекламу и самовыкупы.", "Four RNP sections", "Use Monitoring for pacing and windows, Plan to set targets, Daily RNP for the pulse matrix, and the fourth tab for external ads and self-buyouts."],
+    ["pacing", "Темп выполнения (Pacing)", "Сравните процент выполнения плана с прошедшей долей месяца и проверьте нужный дневной темп.", "Plan pacing", "Compare plan attainment with elapsed month progress and check the required daily pace."],
+    ["notes", "Гипотезы и заметки", "Откройте журнал, чтобы привязать изменения цены, контента или ставок к датам и SKU.", "Hypotheses & notes", "Open the journal to attach price, content, or ad changes to dates and SKUs."],
+  ],
   dashboard: [
     ["title", "Как дела у магазина", "Начните с продаж и прибыли. Если цифры изменились, графики покажут, в какой день это произошло.", "Shop overview", "Start with sales and profit. Use the charts to find the day a change occurred."],
     ["tasks", "С чего начать день", "В каждой задаче указано, что стоит проверить и почему. Сначала разберите задачи с высоким приоритетом.", "Today’s tasks", "Read the reason under each task. Start with high priority items."],
@@ -265,7 +271,7 @@ export function pageSteps(page) {
   if (!entries) return [];
   const [intro, ...specific] = entries;
   if (page === "login") return [intro, ...specific];
-  const global = ["dashboard", "sales", "economics", "finance", "stocks", "funnel", "ads", "reviews", "kpis", "pnl", "taxes", "abcXyz", "salesMonthly", "pim", "integrations"];
+  const global = ["rnp", "dashboard", "sales", "economics", "finance", "stocks", "funnel", "ads", "reviews", "kpis", "pnl", "taxes", "abcXyz", "salesMonthly", "pim", "integrations"];
   const controls = global.includes(page) ? [account, period] : [];
   const tableHelp = specific.some(([anchor]) => anchor === "table") ? [] : [table];
   return [intro, ...controls, ...specific, empty, ...tableHelp, excel, more, freshness, warehouse, toolbar, settings, ...preferences];

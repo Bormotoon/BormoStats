@@ -6,6 +6,7 @@ const ru = {
   marketplace: { ym: "Яндекс Маркет", ymApiKey: "Ключ Yandex Market API (YM_API_KEY)", ymBusinessId: "ID кабинета (YM_BUSINESS_ID)", ymCampaignId: "ID магазина (YM_CAMPAIGN_ID)", ymWarehouse: "Склад Яндекс Маркета", ymCofinance: "Софинансирование Маркета" },
   brand: { name: "BormoStats", tagline: "Аналитика маркетплейсов" },
   nav: {
+    rnp: "РНП",
     economics: "Экономика по артикулам",
     dashboard: "Дашборд", sales: "Продажи", finance: "Финансы", stocks: "Остатки",
     funnel: "Воронка", ads: "Реклама", reviews: "Работа с отзывами", bidder: "Биддер",
@@ -19,6 +20,7 @@ const ru = {
     taskRuns: "Запуски задач", adminActions: "Админ", system: "Система",
   },
   pageTitles: {
+    rnp: "Оперативный РНП",
     economics: "Экономика по артикулам",
     dashboard: "Дашборд", sales: "Продажи", finance: "Финансы", stocks: "Остатки",
     funnel: "Воронка", ads: "Реклама", reviews: "Работа с отзывами", bidder: "Биддер",
@@ -32,6 +34,7 @@ const ru = {
     taskRuns: "Запуски задач", adminActions: "Действия админа", system: "Система",
   },
   pageSubtitles: {
+    rnp: "План-факт с темпом выполнения, ежедневная матрица, внешняя реклама, самовыкупы и гипотезы",
     economics: "Продажи, расходы и прибыль каждого артикула · вид как в Excel",
     history: "История версий данных маркетплейсов",
     bidder: "Управление ставками рекламных кампаний",
@@ -372,6 +375,7 @@ const en = {
   marketplace: { ym: "Yandex Market", ymApiKey: "Yandex Market API key (YM_API_KEY)", ymBusinessId: "Business ID (YM_BUSINESS_ID)", ymCampaignId: "Campaign ID (YM_CAMPAIGN_ID)", ymWarehouse: "Yandex Market warehouse", ymCofinance: "Yandex Market co-financing" },
   brand: { name: "BormoStats", tagline: "Marketplace Analytics" },
   nav: {
+    rnp: "RNP",
     economics: "Article Economics",
     dashboard: "Dashboard", sales: "Sales", finance: "Finance", stocks: "Stocks",
     funnel: "Funnel", ads: "Ads", reviews: "Reviews", bidder: "Bidder",
@@ -385,6 +389,7 @@ const en = {
     taskRuns: "Task Runs", adminActions: "Admin", system: "System",
   },
   pageTitles: {
+    rnp: "Operational RNP",
     economics: "Article Economics",
     dashboard: "Dashboard", sales: "Sales", finance: "Finance", stocks: "Stocks",
     funnel: "Funnel", ads: "Ads", reviews: "Reviews", bidder: "Bidder",
@@ -398,6 +403,7 @@ const en = {
     taskRuns: "Task Runs", adminActions: "Admin Actions", system: "System",
   },
   pageSubtitles: {
+    rnp: "Plan-fact pacing, daily pulse matrix, external ads, self-buyouts, and hypotheses",
     economics: "Sales, costs, and profit per SKU · Excel-style layout",
     history: "Marketplace data version history",
     bidder: "Ad campaign bid management",

@@ -9,12 +9,13 @@ import { getCurrentPrincipal, request } from "../utils/api.js";
 export const SHOP_RENAMED_EVENT = "bormostats:shop-renamed";
 export const BRIDGE_STATUS_CHANGED_EVENT = "bormostats:bridge-status-changed";
 import {
-  ChartLineUp, ShoppingCart, Warehouse, Funnel, Megaphone,
+  ChartLineUp, ShoppingCart, Warehouse, Funnel, Megaphone, ClipboardText,
   Target, Drop, ListChecks, ShieldCheck, Monitor, CurrencyCircleDollar, CurrencyRub, Tag, ChartBar, ChartPie,
   Gear, List, ArrowClockwise, ArrowSquareOut, Translate, Notepad, Plugs, Wallet, ClockCounterClockwise, Storefront, ChatCircleText,
 } from "@phosphor-icons/react";
 
 const NAV_ITEMS = [
+  { id: "rnp", icon: ClipboardText },
   { id: "economics", icon: CurrencyRub },
   { id: "dashboard", icon: ChartLineUp },
   { id: "sales", icon: ShoppingCart },

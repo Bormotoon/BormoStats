@@ -9,6 +9,7 @@ import {
   MinusCircle,
   Clock,
   Info,
+  NotePencil,
 } from "@phosphor-icons/react";
 import { request, downloadFile, safeCall } from "../utils/api.js";
 import {
@@ -324,6 +325,7 @@ export default function Ads() {
   const [searchParams, setSearchParams] = useSearchParams();
   const [overview, setOverview] = useState(null);
   const [freshness, setFreshness] = useState(null);
+  const [timelineNotes, setTimelineNotes] = useState([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
   const [activeTab, setActiveTab] = useState("impressions");
@@ -359,11 +361,22 @@ export default function Ads() {
     Promise.all([
       request("/api/v1/ads/overview", { query: apiQuery }),
       safeCall(() => request("/api/v1/freshness")),
+      safeCall(() =>
+        request("/api/v1/notes/timeline", {
+          query: {
+            date_from: dateFrom,
+            date_to: dateTo,
+            marketplace: marketplace || "all",
+            account_id: accountId || undefined,
+          },
+        }),
+      ),
     ])
-      .then(([res, freshRes]) => {
+      .then(([res, freshRes, notesRes]) => {
         if (!cancelled) {
           setOverview(res);
           setFreshness(freshRes.ok ? freshRes.data : null);
+          setTimelineNotes(notesRes.ok && Array.isArray(notesRes.data) ? notesRes.data : []);
           setLoading(false);
         }
       })
@@ -656,6 +669,33 @@ export default function Ads() {
           </div>
         )}
       </section>
+
+      {/* Notes timeline markers */}
+      {timelineNotes.length > 0 && (
+        <section className="md3-card p-3.5 space-y-2">
+          <div className="flex items-center gap-2 text-xs font-bold text-[var(--color-on-surface)]">
+            <NotePencil size={15} className="text-[var(--color-primary)]" aria-hidden="true" />
+            <span>Маркеры заметок и изменений за период ({timelineNotes.length})</span>
+          </div>
+          <div className="flex flex-wrap gap-2">
+            {timelineNotes.map((n) => (
+              <div
+                key={n.note_id}
+                className="inline-flex flex-wrap items-center gap-1.5 rounded-xl border border-[var(--color-outline-variant)] bg-[var(--color-surface)] px-2.5 py-1 text-xs"
+              >
+                <span className="font-mono font-semibold text-[var(--color-primary)]">{ruDate(n.note_date)}</span>
+                <Badge variant={n.ab_hold_enabled ? "warning" : "info"}>{n.note_type}</Badge>
+                <span className="font-medium text-[var(--color-on-surface)]">{n.title}</span>
+                {n.product_id && (
+                  <span className="font-mono text-[11px] text-[var(--color-on-surface-variant)]">
+                    · {n.product_id}
+                  </span>
+                )}
+              </div>
+            ))}
+          </div>
+        </section>
+      )}
 
       {/* Common cabinet expenses callout when at shop level */}
       {isShopLevel && cabinetCommonAmount > 0 && (

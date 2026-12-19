@@ -115,7 +115,7 @@ test("End-to-end fulfillment_model filter across Stocks, Sales, Economics (+dril
   await expect(page.getByRole("columnheader", { name: "Модель" })).toBeVisible();
   await page.getByRole("button", { name: "Склад продавца (FBS)" }).click();
   await expect(page).toHaveURL(/fulfillmentModel=fbs/);
-  expect(salesQueries).toContain("fbs");
+  await expect.poll(() => salesQueries.includes("fbs")).toBe(true);
   await expect(page.locator("tbody").getByText("WB-1").first()).toBeVisible();
   await expect(page.locator("tbody").getByText(/1\s*200/).first()).toBeVisible();
   await expect(page.locator("tbody").getByText("FBS", { exact: true }).first()).toBeVisible();
