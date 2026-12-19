@@ -18,9 +18,10 @@ from app.models.api import (
     get_date_range_query_params,
 )
 from app.models.organization import OrgMemberRole
+from app.services.funnel_compare_service import FunnelCompareService
 from app.services.metrics_service import MetricsService
 from app.services.tenancy import AccountAccessError, ensure_account_access
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel, Field, model_validator
 
 from common.funnel_economics import campaign_kind, finance_days, stock_metrics
@@ -928,3 +929,29 @@ def ozon_funnel_finance(
     filters: DateRangeQueryParams = Depends(get_date_range_query_params),
 ) -> dict[str, object]:
     return _query_funnel_finance(auth, client, filters, default_marketplace="ozon")
+
+
+@router.get("/compare")
+def funnel_compare(
+    *,
+    auth: AnalyticsReadAuth,
+    client: ChClientDependency,
+    period_a_from: date = Query(...),
+    period_a_to: date = Query(...),
+    period_b_from: date = Query(...),
+    period_b_to: date = Query(...),
+    marketplace: Literal["wb", "ozon", "ym", "all"] | None = Query(default=None),
+    account_id: str | None = Query(default=None, max_length=64),
+    product_id: str | None = Query(default=None, max_length=128),
+    offer_id: str | None = Query(default=None, max_length=300),
+) -> dict[str, Any]:
+    return FunnelCompareService(client, auth.organization_id).compare(
+        period_a_from=period_a_from,
+        period_a_to=period_a_to,
+        period_b_from=period_b_from,
+        period_b_to=period_b_to,
+        marketplace=marketplace,
+        account_id=account_id,
+        product_id=product_id,
+        offer_id=offer_id,
+    )
