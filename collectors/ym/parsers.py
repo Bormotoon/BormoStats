@@ -3,7 +3,11 @@
 from __future__ import annotations
 
 import hashlib
+import io
 import json
+import re
+import xml.etree.ElementTree as ET
+import zipfile
 from collections import defaultdict
 from datetime import UTC, date, datetime
 from decimal import Decimal, InvalidOperation
@@ -416,189 +420,402 @@ def _first(record: dict[str, Any], *keys: str) -> Any:
     return None
 
 
+def _is_summary_row(record: dict[str, Any]) -> bool:
+    """Return True for YM report subtotal (ИТОГО), repeated header, or empty footer rows."""
+    biz_raw = str(_first(record, "businessId", "ID бизнес-аккаунта") or "").strip().lower()
+    if biz_raw:
+        if biz_raw.startswith("итого") or biz_raw.startswith("чтобы отчёт отображался"):
+            return True
+        if biz_raw in {"информация о бизнесе", "id бизнес-аккаунта"}:
+            return True
+    date_val = _first(
+        record,
+        "transactionDate",
+        "date",
+        "eventDate",
+        "day",
+        "Дата транзакции",
+        "Дата и время транзакции",
+        "Дата",
+    )
+    if str(date_val or "").strip().lower() in {
+        "дата транзакции",
+        "дата и время транзакции",
+        "дата",
+    }:
+        return True
+    tx_type = _first(record, "transactionType", "Тип транзакции", "Тип")
+    if str(tx_type or "").strip().lower() in {"тип транзакции", "тип"}:
+        return True
+    order_raw = _first(record, "orderId", "Номер заказа или отгрузки", "Номер заказа", "Заказ")
+    offer_val = _first(record, "offerId", "shopSku", "offer_id", "Ваш SKU", "SKU")
+    tx_source = _first(record, "transactionSource", "Источник транзакции", "Источник")
+    has_date = date_val is not None and str(date_val).strip() != ""
+    has_order = order_raw is not None and str(order_raw).strip() != ""
+    has_offer = offer_val is not None and str(offer_val).strip() != ""
+    has_tx = (tx_type is not None and str(tx_type).strip() != "") or (
+        tx_source is not None and str(tx_source).strip() != ""
+    )
+    return not (has_date or has_order or has_offer or has_tx)
+
+
+def _normalize_id_list(val: Any) -> str:
+    s = str(val or "").strip()
+    if not s:
+        return ""
+    parts = [
+        norm
+        for p in s.replace(";", ",").split(",")
+        if (norm := _normalize_report_cid(p))
+    ]
+    return ",".join(parts)
+
+
+def _parse_single_report_row(
+    raw_record: dict[str, Any],
+    run_id: str,
+    account_id: str,
+    kind: str,
+    seen_fingerprints: dict[str, int],
+) -> dict[str, Any]:
+    record = normalize_report_row(raw_record)
+    day_value = _first(
+        record,
+        "transactionDate",
+        "date",
+        "eventDate",
+        "day",
+        "Дата транзакции",
+        "Дата и время транзакции",
+        "Дата",
+    )
+    if day_value is None or not str(day_value).strip():
+        LOGGER.warning(
+            "ym_report_invalid_date",
+            report_type=kind,
+            parameter="day",
+            expected_type="date|str",
+            actual_type=type(day_value).__name__,
+        )
+        raise YmReportValidationError(
+            f"Yandex report row has missing date: {day_value!r}",
+            report_type=kind,
+            parameter="day",
+            expected_type="date|str",
+            actual_type=type(day_value).__name__,
+        )
+    day = _parse_report_day(day_value)
+    if day is None:
+        LOGGER.warning(
+            "ym_report_invalid_date",
+            report_type=kind,
+            parameter="day",
+            expected_type="ISO8601|dd.mm.yyyy|dd-mm-yyyy",
+            actual_type=type(day_value).__name__,
+        )
+        raise YmReportValidationError(
+            f"Yandex report row has invalid date: {day_value!r}",
+            report_type=kind,
+            parameter="day",
+            expected_type="ISO8601|dd.mm.yyyy|dd-mm-yyyy",
+            actual_type=type(day_value).__name__,
+        )
+    cost_cash_rub, cost_bonuses, bonus_accrued, bonus_compensated = (
+        _split_ads_cash_and_bonuses(record) if kind == "ads" else (0.0, 0.0, 0.0, 0.0)
+    )
+    promo_type = _classify_promo_type(record, "boost") if kind == "ads" else ""
+    amount_val = (
+        cost_cash_rub
+        if kind == "ads"
+        else _float(
+            _first(
+                record,
+                "amount",
+                "transactionSum",
+                "realCost",
+                "cost",
+                "sum",
+                "Сумма транзакции",
+                "Сумма транзакции, ₽",
+                "Сумма со знаком",
+            )
+        )
+    )
+    tx_type = str(_first(record, "transactionType", "Тип транзакции", "Тип") or "")
+    tx_source = str(_first(record, "transactionSource", "Источник транзакции", "Источник") or "")
+    pay_status = str(
+        _first(
+            record,
+            "paymentStatus",
+            "transferStatus",
+            "bankOrderStatus",
+            "Статус перевода платежа",
+            "Статус",
+        )
+        or ""
+    )
+    bonus_ym = str(
+        _first(
+            record,
+            "bonusAccountYearMonth",
+            "Месяц формирования премии за участие в совместных акциях",
+            "Расчётный период премии за участие в совместных акциях",
+            "Расчётный период бонусного счёта",
+            "Расчетный период бонусного счета",
+            "Расчётный период",
+        )
+        or ""
+    )
+    svc_name = str(
+        _first(
+            record,
+            "offerOrServiceName",
+            "productName",
+            "Название товара (к начислению) или услуги (к удержанию)",
+            "Название товара (к начислению) или услуги (к удержанию)\n",
+            "Наименование товара или услуги",
+            "Название товара",
+        )
+        or ""
+    )
+    offer_val = str(_first(record, "offerId", "shopSku", "offer_id", "Ваш SKU", "SKU") or "")
+    order_raw = _first(record, "orderId", "Номер заказа или отгрузки", "Номер заказа", "Заказ")
+    business_id = _normalize_report_cid(_first(record, "businessId", "ID бизнес-аккаунта"))
+    partner_id = _normalize_id_list(
+        _first(
+            record,
+            "partnerId",
+            "campaignId",
+            "saleCampaignId",
+            "ID магазинов",
+            "ID магазина",
+            "Номер кампании",
+        )
+    )
+    contract_number = str(
+        _first(
+            record,
+            "contractNumber",
+            "placementContractNumber",
+            "Номера договоров на размещение",
+            "Номер договора на размещение",
+        )
+        or ""
+    ).strip()
+    fulfillment_model = (
+        str(
+            _first(record, "fulfillmentModel", "placementType", "Модели работы", "Модель работы")
+            or ""
+        )
+        .strip()
+        .upper()
+    )
+    bank_order_id = _normalize_report_cid(
+        _first(
+            record,
+            "bankOrderId",
+            "paymentOrderId",
+            "Номер платежного поручения",
+            "Номер платёжного поручения",
+        )
+    )
+    raw_bo_date = _first(
+        record,
+        "bankOrderDate",
+        "paymentOrderDate",
+        "Дата платежного поручения",
+        "Дата платёжного поручения",
+    )
+    bank_order_date = _parse_report_day(raw_bo_date) if raw_bo_date is not None else None
+    raw_bo_amt = _first(
+        record,
+        "bankOrderAmount",
+        "paymentOrderAmount",
+        "Сумма платежного поручения или удерживаемая за услуги сумма, ₽",
+        "Сумма платёжного поручения или удерживаемая за услуги сумма, ₽",
+        "Сумма платежного поручения",
+    )
+    bank_order_amount = (
+        _float(raw_bo_amt) if raw_bo_amt is not None and str(raw_bo_amt).strip() != "" else None
+    )
+    currency = str(_first(record, "currency", "Валюта") or "RUB").strip().upper() or "RUB"
+
+    raw_tx_id = _first(record, "transactionId", "id", "ID транзакции")
+    if raw_tx_id is not None and str(raw_tx_id).strip():
+        tx_id = str(raw_tx_id).strip()
+    else:
+        if kind in {"finance", "finance_bonuses"}:
+            # Exclude volatile payment/transfer status fields so status transitions
+            # (e.g. pending -> paid) replace the existing row instead of doubling it,
+            # while keeping `#occ` to preserve legitimate identical rows within a snapshot.
+            stable_identity = {
+                "day": day.isoformat(),
+                "order_id": _int(order_raw) or "",
+                "offer_id": offer_val,
+                "tx_type": tx_type,
+                "tx_source": tx_source,
+                "svc_name": svc_name,
+                "bonus_ym": bonus_ym,
+                "amount": f"{amount_val:.2f}",
+                "qty": _int(_first(record, "count", "quantity", "Количество") or 0),
+                "act": str(_first(record, "actNumber", "Номер акта или УПД") or "").strip(),
+                "comment": str(_first(record, "comment", "Комментарии") or "").strip(),
+            }
+            fingerprint = json.dumps(stable_identity, sort_keys=True, ensure_ascii=True)
+        else:
+            fingerprint = json.dumps(record, sort_keys=True, default=str)
+        occ = seen_fingerprints[fingerprint]
+        seen_fingerprints[fingerprint] += 1
+        tx_id = hashlib.sha256(f"{fingerprint}#{occ}".encode()).hexdigest()
+    row_base = _rows([record], run_id, account_id)[0]
+    if offer_val and not row_base["offer_id"]:
+        row_base["offer_id"] = offer_val
+    return {
+        **row_base,
+        "kind": kind,
+        "_campaignId": record.get("saleCampaignId") or record.get("_campaignId", ""),
+        "business_id": business_id,
+        "partner_id": partner_id,
+        "contract_number": contract_number,
+        "fulfillment_model": fulfillment_model,
+        "bank_order_id": bank_order_id,
+        "bank_order_date": bank_order_date,
+        "bank_order_amount": bank_order_amount,
+        "currency": currency,
+        "transaction_type": tx_type,
+        "transaction_source": tx_source,
+        "payment_status": pay_status,
+        "bonus_account_year_month": bonus_ym,
+        "service_name": svc_name,
+        "service_type": " ".join(
+            str(v)
+            for v in (
+                tx_source,
+                record.get("serviceType"),
+            )
+            if v
+        ),
+        "product_name": svc_name or None,
+        "order_id": _int(order_raw) or None,
+        "payout": _float(record.get("payout")),
+        "day": day,
+        "shows": _int(record.get("shows") or record.get("impressions")),
+        "clicks": _int(record.get("clicks")),
+        "to_cart": _int(record.get("toCart") or record.get("cart")),
+        "orders": _int(
+            record.get("orders") or record.get("orderItems") or record.get("orderedCount")
+        ),
+        "revenue": _float(
+            record.get("revenue")
+            or record.get("orderItemsTotalAmount")
+            or record.get("orderedAmount")
+        ),
+        "amount": amount_val,
+        "cost_cash_rub": cost_cash_rub,
+        "cost_bonuses": cost_bonuses,
+        "bonus_accrued": bonus_accrued,
+        "bonus_compensated": bonus_compensated,
+        "promo_type": promo_type,
+        "transaction_id": tx_id,
+        "payload": json.dumps(record, ensure_ascii=True, default=str),
+        "ingested_at": as_ch_datetime(datetime.now(UTC)),
+    }
+
+
 def _report_rows(
     records: list[dict[str, Any]], run_id: str, account_id: str, kind: str
 ) -> list[dict[str, Any]]:
     result = []
     seen_fingerprints: dict[str, int] = defaultdict(int)
-    for record in records:
-        record = normalize_report_row(record)
-        day_value = _first(
-            record,
-            "transactionDate",
-            "date",
-            "eventDate",
-            "day",
-            "Дата транзакции",
-            "Дата и время транзакции",
-            "Дата",
-        )
-        if day_value is None or not str(day_value).strip():
-            LOGGER.warning(
-                "ym_report_invalid_date",
-                report_type=kind,
-                parameter="day",
-                expected_type="date|str",
-                actual_type=type(day_value).__name__,
-            )
-            raise YmReportValidationError(
-                f"Yandex report row has missing date: {day_value!r}",
-                report_type=kind,
-                parameter="day",
-                expected_type="date|str",
-                actual_type=type(day_value).__name__,
-            )
-        day = _parse_report_day(day_value)
-        if day is None:
-            LOGGER.warning(
-                "ym_report_invalid_date",
-                report_type=kind,
-                parameter="day",
-                expected_type="ISO8601|dd.mm.yyyy|dd-mm-yyyy",
-                actual_type=type(day_value).__name__,
-            )
-            raise YmReportValidationError(
-                f"Yandex report row has invalid date: {day_value!r}",
-                report_type=kind,
-                parameter="day",
-                expected_type="ISO8601|dd.mm.yyyy|dd-mm-yyyy",
-                actual_type=type(day_value).__name__,
-            )
-        cost_cash_rub, cost_bonuses, bonus_accrued, bonus_compensated = (
-            _split_ads_cash_and_bonuses(record) if kind == "ads" else (0.0, 0.0, 0.0, 0.0)
-        )
-        promo_type = _classify_promo_type(record, "boost") if kind == "ads" else ""
-        amount_val = (
-            cost_cash_rub
-            if kind == "ads"
-            else _float(
-                _first(
-                    record,
-                    "amount",
-                    "transactionSum",
-                    "realCost",
-                    "cost",
-                    "sum",
-                    "Сумма транзакции",
-                    "Сумма транзакции, ₽",
-                    "Сумма со знаком",
-                )
-            )
-        )
-        tx_type = str(_first(record, "transactionType", "Тип транзакции", "Тип") or "")
-        tx_source = str(
-            _first(record, "transactionSource", "Источник транзакции", "Источник") or ""
-        )
-        pay_status = str(
-            _first(
-                record,
-                "paymentStatus",
-                "transferStatus",
-                "bankOrderStatus",
-                "Статус перевода платежа",
-                "Статус",
-            )
-            or ""
-        )
-        bonus_ym = str(
-            _first(
-                record,
-                "bonusAccountYearMonth",
-                "Расчётный период премии за участие в совместных акциях",
-                "Расчётный период бонусного счёта",
-                "Расчетный период бонусного счета",
-                "Расчётный период",
-            )
-            or ""
-        )
-        svc_name = str(
-            _first(
-                record,
-                "offerOrServiceName",
-                "productName",
-                "Название товара (к начислению) или услуги (к удержанию)",
-                "Название товара (к начислению) или услуги (к удержанию)\n",
-                "Наименование товара или услуги",
-            )
-            or ""
-        )
-        offer_val = str(_first(record, "offerId", "shopSku", "offer_id", "Ваш SKU", "SKU") or "")
-        order_raw = _first(record, "orderId", "Номер заказа или отгрузки", "Номер заказа", "Заказ")
-        raw_tx_id = _first(record, "transactionId", "id", "ID транзакции")
-        if raw_tx_id is not None and str(raw_tx_id).strip():
-            tx_id = str(raw_tx_id).strip()
-        else:
-            if kind in {"finance", "finance_bonuses"}:
-                # Exclude volatile payment/transfer status fields so status transitions
-                # (e.g. pending -> paid) replace the existing row instead of doubling it,
-                # while keeping `#occ` to preserve legitimate identical rows within a snapshot.
-                stable_identity = {
-                    "day": day.isoformat(),
-                    "order_id": _int(order_raw) or "",
-                    "offer_id": offer_val,
-                    "tx_type": tx_type,
-                    "tx_source": tx_source,
-                    "svc_name": svc_name,
-                    "bonus_ym": bonus_ym,
-                    "amount": f"{amount_val:.2f}",
-                    "qty": _int(_first(record, "count", "quantity", "Количество") or 0),
-                    "act": str(_first(record, "actNumber", "Номер акта или УПД") or "").strip(),
-                    "comment": str(_first(record, "comment", "Комментарии") or "").strip(),
-                }
-                fingerprint = json.dumps(stable_identity, sort_keys=True, ensure_ascii=True)
-            else:
-                fingerprint = json.dumps(record, sort_keys=True, default=str)
-            occ = seen_fingerprints[fingerprint]
-            seen_fingerprints[fingerprint] += 1
-            tx_id = hashlib.sha256(f"{fingerprint}#{occ}".encode()).hexdigest()
-        row_base = _rows([record], run_id, account_id)[0]
-        if offer_val and not row_base["offer_id"]:
-            row_base["offer_id"] = offer_val
+    for raw_record in records:
+        if isinstance(raw_record, dict):
+            normalized = normalize_report_row(raw_record)
+            if _is_summary_row(normalized):
+                continue
         result.append(
-            {
-                **row_base,
-                "kind": kind,
-                "_campaignId": record.get("saleCampaignId") or record.get("_campaignId", ""),
-                "transaction_type": tx_type,
-                "transaction_source": tx_source,
-                "payment_status": pay_status,
-                "bonus_account_year_month": bonus_ym,
-                "service_name": svc_name,
-                "service_type": " ".join(
-                    str(v)
-                    for v in (
-                        tx_source,
-                        record.get("serviceType"),
-                    )
-                    if v
-                ),
-                "product_name": svc_name or None,
-                "order_id": _int(order_raw) or None,
-                "payout": _float(record.get("payout")),
-                "day": day,
-                "shows": _int(record.get("shows") or record.get("impressions")),
-                "clicks": _int(record.get("clicks")),
-                "to_cart": _int(record.get("toCart") or record.get("cart")),
-                "orders": _int(
-                    record.get("orders") or record.get("orderItems") or record.get("orderedCount")
-                ),
-                "revenue": _float(
-                    record.get("revenue")
-                    or record.get("orderItemsTotalAmount")
-                    or record.get("orderedAmount")
-                ),
-                "amount": amount_val,
-                "cost_cash_rub": cost_cash_rub,
-                "cost_bonuses": cost_bonuses,
-                "bonus_accrued": bonus_accrued,
-                "bonus_compensated": bonus_compensated,
-                "promo_type": promo_type,
-                "transaction_id": tx_id,
-                "payload": json.dumps(record, ensure_ascii=True, default=str),
-                "ingested_at": as_ch_datetime(datetime.now(UTC)),
-            }
+            _parse_single_report_row(raw_record, run_id, account_id, kind, seen_fingerprints)
         )
     return result
+
+
+def _to_bonus_row(r: dict[str, Any], bonus_status: str) -> dict[str, Any]:
+    return {
+        "run_id": r["run_id"],
+        "account_id": r["account_id"],
+        "transaction_id": r["transaction_id"],
+        "event_date": r["day"],
+        "order_id": r["order_id"],
+        "offer_id": r["offer_id"],
+        "transaction_type": r["transaction_type"],
+        "transaction_source": r["transaction_source"],
+        "payment_status": r["payment_status"],
+        "bonus_status": bonus_status,
+        "bonus_account_year_month": r["bonus_account_year_month"],
+        "service_name": r["service_name"],
+        "amount": r["amount"],
+        "payload": r["payload"],
+        "ingested_at": r["ingested_at"],
+    }
+
+
+def parse_united_netting_with_stats(
+    records: list[dict[str, Any]], run_id: str, account_id: str
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], dict[str, Any]]:
+    """Parse united-netting records into (money_rows, bonus_rows, stats).
+
+    Accounting invariant:
+      accepted_money + accepted_bonus + cancelled_money + filtered_out + rejected == read_rows
+    """
+    money_rows: list[dict[str, Any]] = []
+    bonus_rows: list[dict[str, Any]] = []
+    rejected_reasons: dict[str, int] = {}
+    stats: dict[str, Any] = {
+        "read_rows": len(records),
+        "accepted_money": 0,
+        "accepted_bonus": 0,
+        "cancelled_money": 0,
+        "filtered_out": 0,
+        "rejected": 0,
+        "rejected_reasons": rejected_reasons,
+    }
+    seen_fingerprints: dict[str, int] = defaultdict(int)
+    for raw_record in records:
+        if not isinstance(raw_record, dict):
+            stats["rejected"] += 1
+            rejected_reasons["invalid_row_type"] = rejected_reasons.get("invalid_row_type", 0) + 1
+            continue
+        normalized = normalize_report_row(raw_record)
+        if _is_summary_row(normalized):
+            stats["filtered_out"] += 1
+            continue
+        try:
+            row = _parse_single_report_row(
+                raw_record, run_id, account_id, "finance", seen_fingerprints
+            )
+        except YmReportValidationError as exc:
+            msg = str(exc).lower()
+            reason = (
+                "missing_date"
+                if "missing date" in msg
+                else ("invalid_date" if "invalid date" in msg else "validation_error")
+            )
+            stats["rejected"] += 1
+            rejected_reasons[reason] = rejected_reasons.get(reason, 0) + 1
+            continue
+        contour, bonus_status = classify_ym_netting_contour(
+            row.get("transaction_source"), row.get("payment_status")
+        )
+        if contour == "money":
+            money_rows.append(row)
+            stats["accepted_money"] += 1
+        elif contour == "bonus":
+            bonus_rows.append(_to_bonus_row(row, bonus_status))
+            stats["accepted_bonus"] += 1
+        elif contour == "cancelled_money":
+            stats["cancelled_money"] += 1
+        else:
+            stats["filtered_out"] += 1
+    return money_rows, bonus_rows, stats
 
 
 def parse_united_netting(
@@ -624,25 +841,7 @@ def parse_united_netting_bonuses(
         )
         if contour != "bonus":
             continue
-        result.append(
-            {
-                "run_id": r["run_id"],
-                "account_id": r["account_id"],
-                "transaction_id": r["transaction_id"],
-                "event_date": r["day"],
-                "order_id": r["order_id"],
-                "offer_id": r["offer_id"],
-                "transaction_type": r["transaction_type"],
-                "transaction_source": r["transaction_source"],
-                "payment_status": r["payment_status"],
-                "bonus_status": bonus_status,
-                "bonus_account_year_month": r["bonus_account_year_month"],
-                "service_name": r["service_name"],
-                "amount": r["amount"],
-                "payload": r["payload"],
-                "ingested_at": r["ingested_at"],
-            }
-        )
+        result.append(_to_bonus_row(r, bonus_status))
     return result
 
 
@@ -1003,3 +1202,203 @@ def parse_united_marketplace_services(
                 }
             )
     return rows
+
+
+_AGENT_REPORT_SHEET_MAP: dict[str, str] = {
+    "получено от потребителей": "received_rub",
+    "возвращено потребителям": "returned_rub",
+    "удержано за услуги маркета": "services_rub",
+    "удержано штрафов": "penalties_rub",
+    "компенсации от маркета": "compensations_rub",
+    "премия": "premia_rub",
+    "подлежит перечислению вам": "payable_rub",
+    "перечислено на ваш счёт": "transferred_rub",
+    "перечислено на ваш счет": "transferred_rub",
+}
+
+_AGENT_REPORT_SUMMARY_PATTERNS: tuple[tuple[str, str], ...] = (
+    ("получено от потребителей", "received_rub"),
+    ("возвращено потребителям", "returned_rub"),
+    ("стоимость оказанных услуг", "services_rub"),
+    ("удержано за услуги", "services_rub"),
+    ("штраф за нарушение", "penalties_rub"),
+    ("удержано штрафов", "penalties_rub"),
+    ("компенсации исполнителя", "compensations_rub"),
+    ("компенсации от маркета", "compensations_rub"),
+    ("премия, предоставленная", "premia_rub"),
+    ("подлежит перечислению", "payable_rub"),
+    ("перечислено исполнителем", "transferred_rub"),
+    ("перечислено на ваш сч", "transferred_rub"),
+)
+
+
+def _read_xlsx_raw_sheets(content: bytes) -> dict[str, list[dict[str, str]]]:
+    """Read raw row dictionaries (column letter -> string value) for every XLSX worksheet."""
+    ns = {"m": "http://schemas.openxmlformats.org/spreadsheetml/2006/main"}
+    main_t = "{http://schemas.openxmlformats.org/spreadsheetml/2006/main}t"
+    rel_id_attr = "{http://schemas.openxmlformats.org/officeDocument/2006/relationships}id"
+    sheets: dict[str, list[dict[str, str]]] = {}
+    with zipfile.ZipFile(io.BytesIO(content)) as z:
+        sst: list[str] = []
+        if "xl/sharedStrings.xml" in z.namelist():
+            for si in ET.fromstring(z.read("xl/sharedStrings.xml")).findall("m:si", ns):
+                sst.append("".join(t.text or "" for t in si.iter(main_t)))
+        wb = ET.fromstring(z.read("xl/workbook.xml"))
+        rels = ET.fromstring(z.read("xl/_rels/workbook.xml.rels"))
+        rmap = {r.attrib["Id"]: r.attrib["Target"] for r in rels}
+        for sh in wb.findall(".//m:sheet", ns):
+            name = sh.attrib["name"]
+            rid = sh.attrib[rel_id_attr]
+            target = rmap[rid].lstrip("/")
+            sheet_path = target if target.startswith("xl/") else f"xl/{target}"
+            root = ET.fromstring(z.read(sheet_path))
+            rows: list[dict[str, str]] = []
+            for row in root.findall(".//m:sheetData/m:row", ns):
+                vals: dict[str, str] = {}
+                for c in row.findall("m:c", ns):
+                    col = "".join(ch for ch in c.attrib["r"] if ch.isalpha())
+                    t = c.attrib.get("t")
+                    v = c.find("m:v", ns)
+                    if v is not None and v.text is not None:
+                        vals[col] = sst[int(v.text)] if t == "s" else v.text
+                    else:
+                        is_el = c.find("m:is", ns)
+                        if is_el is not None:
+                            vals[col] = "".join(x.text or "" for x in is_el.iter(main_t))
+                if vals:
+                    rows.append(vals)
+            sheets[name] = rows
+    return sheets
+
+
+def _extract_period_month_from_text(text: str) -> str:
+    m = re.search(r"(\d{1,2})\.(\d{1,2})\.(\d{2,4})", text)
+    if not m:
+        return ""
+    month = int(m.group(2))
+    year_raw = int(m.group(3))
+    year = year_raw + 2000 if year_raw < 100 else year_raw
+    if 1 <= month <= 12:
+        return f"{year:04d}-{month:02d}"
+    return ""
+
+
+def parse_ym_agent_report_xlsx(
+    content: bytes,
+    *,
+    organization_id: str = "default",
+    account_id: str = "default",
+    period_month: str = "",
+) -> dict[str, Any]:
+    """Parse YM `period_closure_income_by_contract_*.xlsx` into a raw_ym_agent_reports dict."""
+    raw_sheets = _read_xlsx_raw_sheets(content)
+    checksum = hashlib.sha256(content).hexdigest()
+    business_id = ""
+    contract_number = ""
+    resolved_period = period_month.strip()
+    totals: dict[str, float] = {
+        "received_rub": 0.0,
+        "returned_rub": 0.0,
+        "services_rub": 0.0,
+        "penalties_rub": 0.0,
+        "compensations_rub": 0.0,
+        "premia_rub": 0.0,
+        "payable_rub": 0.0,
+        "transferred_rub": 0.0,
+    }
+    unknown_sections: list[dict[str, Any]] = []
+    sheets_meta: dict[str, dict[str, Any]] = {}
+    parsed_from_summary = False
+
+    summary_sheet_names = {
+        "Отчёт об исполнении поручения",  # noqa: RUF001
+        "Отчет об исполнении поручения",  # noqa: RUF001
+    }
+    summary_rows = next(
+        (raw_sheets[n] for n in summary_sheet_names if n in raw_sheets),
+        None,
+    )
+    if summary_rows:
+        in_table = False
+        for row in summary_rows:
+            a_val = str(row.get("A") or "").strip()
+            a_low = a_val.lower()
+            if not resolved_period and "период" in a_low:
+                resolved_period = _extract_period_month_from_text(a_val)
+            if a_low.startswith("id бизнес-аккаунта:"):
+                business_id = _normalize_report_cid(a_val.split(":", 1)[1])
+                continue
+            if a_low.startswith("номер договора на размещение:") or a_low.startswith(
+                "номера договоров на размещение:"
+            ):
+                contract_number = a_val.split(":", 1)[1].strip()
+                continue
+            if a_low == "платежи по отчёту" or a_low == "платежи по отчету":
+                in_table = True
+                continue
+            if not in_table or not a_val or a_val.startswith("*"):
+                continue
+            c_raw = row.get("C")
+            if c_raw is None or str(c_raw).strip() == "":
+                continue
+            amount = _float(c_raw, default=0.0)
+            matched_field = next(
+                (field for prefix, field in _AGENT_REPORT_SUMMARY_PATTERNS if prefix in a_low),
+                None,
+            )
+            if matched_field is not None:
+                totals[matched_field] = amount
+                parsed_from_summary = True
+            elif abs(amount) > 1e-9:
+                unknown_sections.append({"name": a_val, "amount": amount, "source": "summary"})
+
+    for sname, srows in raw_sheets.items():
+        if sname in summary_sheet_names or sname == "Описание":
+            continue
+        itogo_amount: float | None = None
+        for row in reversed(srows):
+            if str(row.get("A") or "").strip().upper() == "ИТОГО":
+                # Pick the last numeric cell in the ИТОГО row (column R or similar).
+                for col_key in sorted(row.keys(), reverse=True):
+                    if col_key == "A":
+                        continue
+                    candidate = str(row[col_key] or "").strip()
+                    if candidate:
+                        try:
+                            itogo_amount = _float(candidate, default=0.0)
+                            break
+                        except Exception:
+                            continue
+                break
+        data_row_count = max(0, len(srows) - 3) if itogo_amount is not None else len(srows)
+        sheets_meta[sname] = {"rows": data_row_count, "total": itogo_amount}
+        mapped_field = _AGENT_REPORT_SHEET_MAP.get(sname.strip().lower())
+        if mapped_field is not None:
+            if not parsed_from_summary and itogo_amount is not None:
+                totals[mapped_field] = itogo_amount
+        elif itogo_amount is not None and abs(itogo_amount) > 1e-9:
+            unknown_sections.append(
+                {"name": sname, "amount": itogo_amount, "source": "sheet"}
+            )
+
+    payload_obj = {
+        "business_id": business_id,
+        "contract_number": contract_number,
+        "period_month": resolved_period,
+        "totals": totals,
+        "unknown_sections": unknown_sections,
+        "sheets": sheets_meta,
+    }
+    return {
+        "organization_id": organization_id,
+        "account_id": account_id,
+        "business_id": business_id,
+        "contract_number": contract_number,
+        "period_month": resolved_period,
+        **totals,
+        "unknown_sections": unknown_sections,
+        "sheets": sheets_meta,
+        "source_checksum": checksum,
+        "payload": json.dumps(payload_obj, ensure_ascii=False, default=str),
+        "ingested_at": as_ch_datetime(datetime.now(UTC)),
+    }

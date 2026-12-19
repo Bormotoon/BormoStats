@@ -147,6 +147,11 @@ class YmClient:
                     status_code=420,
                 ) from exc
             if status in {401, 403}:
+                if "united-netting" in path or "reports/" in path:
+                    raise YmAuthError(
+                        f"Yandex Market API credentials rejected for {path} (HTTP {status}). "
+                        "Ensure the API key has the 'finance-and-accounting' permission scope."
+                    ) from exc
                 raise YmAuthError("Yandex Market API credentials rejected") from exc
             raise
 
@@ -509,16 +514,18 @@ class YmClient:
         if not sheets:
             return []
         if sheet_name:
-            if sheet_name in sheets:
-                return list(sheets[sheet_name])
             if sheet_name == "netting_bonuses":
-                for cand in ("Отчёт о платежах", "Сводка"):
+                for cand in ("Отчёт по баллам", "netting_bonuses", "Отчёт о платежах", "Сводка"):
                     if cand in sheets:
                         return list(sheets[cand])
+                return []
+            if sheet_name in sheets:
+                return list(sheets[sheet_name])
             return []
         if report_type == "united-netting":
-            if "Отчёт о платежах" in sheets:
-                return list(sheets["Отчёт о платежах"])
+            for cand in ("Отчёт о платежах", "Отчёт о платежном поручении", "Отчёт по баллам"):
+                if cand in sheets:
+                    return list(sheets[cand])
             for sname, srows in sheets.items():
                 if sname != "Сводка":
                     return list(srows)

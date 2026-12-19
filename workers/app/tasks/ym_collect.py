@@ -38,6 +38,7 @@ from collectors.ym.parsers import (
     parse_united_marketplace_services,
     parse_united_netting,
     parse_united_netting_bonuses,
+    parse_united_netting_with_stats,
 )
 from common.marketplace_credentials import ensure_ym_account_registered
 
@@ -271,6 +272,7 @@ def _handle_ym_rate_limit(
     backfill_days: int | None = None,
     extra_account_ids: list[str] | None = None,
     extra_meta: dict[str, Any] | None = None,
+    skip_watermark_if: Any = None,
 ) -> dict[str, Any]:
     status = "partial" if completed_to is not None else "rate_limited"
     wm_accounts = list(dict.fromkeys(extra_account_ids or [account_id]))
@@ -367,6 +369,8 @@ def _collect(
     bind_retry_account: bool = True,
     extra_account_ids: list[str] | None = None,
     extra_meta: dict[str, Any] | None = None,
+    skip_watermark_if: Any = None,
+    success_meta_fn: Any = None,
 ) -> dict[str, Any]:
     resolved_account = account_id or _account_id()
     task_name = f"tasks.ym_collect.{name}"
@@ -469,11 +473,48 @@ def _collect(
                 lock.ensure_held()
             elif state["total_inserted"] == 0:
                 observe_empty_payload(source)
-            if watermark:
+            guard = skip_watermark_if(ch, state) if skip_watermark_if is not None else None
+            if watermark and guard is None:
                 set_watermark(ch, source, resolved_account, now)
         with contextlib.suppress(Exception):
             redis_client.delete(f"ym:backfill:progress:{source}:{resolved_account}")
         inserted = int(state["total_inserted"])
+        if guard is not None:
+            guard_status = str(guard.get("status") or "partial")
+            guard_reason = str(guard.get("reason") or "")
+            guard_meta: dict[str, Any] = {
+                "account_id": resolved_account,
+                "published": False,
+                "rows": inserted,
+            }
+            if campaign_id:
+                guard_meta["campaign_id"] = campaign_id
+            if extra_account_ids:
+                guard_meta["account_ids"] = list(extra_account_ids)
+            if extra_meta:
+                guard_meta.update(extra_meta)
+            if guard.get("meta"):
+                guard_meta.update(guard["meta"])
+            if guard_reason:
+                guard_meta["reason"] = guard_reason
+            log_task_run(
+                ch,
+                task_name,
+                run_id,
+                started,
+                guard_status,
+                inserted,
+                guard_reason or f"{source} partial",
+                meta=guard_meta,
+            )
+            return {
+                "status": guard_status,
+                "reason": guard_reason,
+                "rows": inserted,
+                "run_id": run_id,
+                "account_id": resolved_account,
+                **dict(guard.get("result") or {}),
+            }
         success_meta: dict[str, Any] = {
             "account_id": resolved_account,
             "published": False,
@@ -485,6 +526,10 @@ def _collect(
             success_meta["account_ids"] = list(extra_account_ids)
         if extra_meta:
             success_meta.update(extra_meta)
+        if callable(success_meta_fn):
+            dynamic_meta = success_meta_fn(state)
+            if dynamic_meta:
+                success_meta.update(dynamic_meta)
         log_task_run(
             ch,
             task_name,
@@ -755,6 +800,14 @@ FINANCE_COLUMNS = [
     "event_date",
     "order_id",
     "offer_id",
+    "business_id",
+    "partner_id",
+    "contract_number",
+    "fulfillment_model",
+    "bank_order_id",
+    "bank_order_date",
+    "bank_order_amount",
+    "currency",
     "transaction_type",
     "service_type",
     "transaction_source",
@@ -1657,6 +1710,14 @@ def _format_finance_rows(
             "event_date": row["day"],
             "order_id": row.get("order_id"),
             "offer_id": row.get("offer_id", ""),
+            "business_id": str(row.get("business_id") or ""),
+            "partner_id": str(row.get("partner_id") or ""),
+            "contract_number": str(row.get("contract_number") or ""),
+            "fulfillment_model": str(row.get("fulfillment_model") or ""),
+            "bank_order_id": str(row.get("bank_order_id") or ""),
+            "bank_order_date": row.get("bank_order_date"),
+            "bank_order_amount": row.get("bank_order_amount"),
+            "currency": str(row.get("currency") or "RUB"),
             "transaction_type": str(row.get("transaction_type") or "accrual"),
             "service_type": str(row.get("service_type") or ""),
             "transaction_source": str(row.get("transaction_source") or ""),
@@ -1670,6 +1731,49 @@ def _format_finance_rows(
         }
         for row in parsed
     ]
+
+
+def _affected_year_months(start_d: date, end_d: date) -> list[tuple[int, int]]:
+    if end_d < start_d:
+        start_d, end_d = end_d, start_d
+    out: list[tuple[int, int]] = []
+    yr, mo = start_d.year, start_d.month
+    while (yr, mo) <= (end_d.year, end_d.month):
+        out.append((yr, mo))
+        if mo == 12:
+            yr, mo = yr + 1, 1
+        else:
+            mo += 1
+    return out
+
+
+def _account_has_orders_or_sales(
+    ch: Any, account_ids: list[str], start_d: date | None, end_d: date | None
+) -> bool:
+    if ch is None or not account_ids or start_d is None or end_d is None:
+        return False
+    if not hasattr(ch, "query"):
+        return False
+    params = {"aids": account_ids, "d1": start_d, "d2": end_d}
+    with contextlib.suppress(Exception):
+        rows = ch.query(
+            "SELECT count() FROM raw_ym_orders"
+            " WHERE account_id IN {aids:Array(String)}"
+            " AND toDate(created_at) BETWEEN {d1:Date} AND {d2:Date}",
+            parameters=params,
+        ).result_rows
+        if rows and int(rows[0][0] or 0) > 0:
+            return True
+    with contextlib.suppress(Exception):
+        rows = ch.query(
+            "SELECT count() FROM stg_sales"
+            " WHERE marketplace = 'ym' AND account_id IN {aids:Array(String)}"
+            " AND day BETWEEN {d1:Date} AND {d2:Date}",
+            parameters=params,
+        ).result_rows
+        if rows and int(rows[0][0] or 0) > 0:
+            return True
+    return False
 
 
 def _format_ads_rows(
@@ -1721,7 +1825,19 @@ def _collect_business_report(
     lock_aid = account_id or primary_aid
     aid_to_cid = {aid: cid for cid, aid in all_targets}
     cid_to_aid = {_normalize_campaign_id(cid): aid for cid, aid in all_targets}
-    parse_stats: dict[str, Any] = {"bonus_rows": 0, "min_event_date": None}
+    parse_stats: dict[str, Any] = {
+        "bonus_rows": 0,
+        "min_event_date": None,
+        "requested_from": None,
+        "requested_to": None,
+        "read_rows": 0,
+        "accepted_money": 0,
+        "accepted_bonus": 0,
+        "cancelled_money": 0,
+        "filtered_out": 0,
+        "rejected": 0,
+        "rejected_reasons": {},
+    }
     order_owners_cache: dict[int, str] = {}
 
     def fetch(client: YmClient, now: datetime) -> list[dict[str, Any]]:
@@ -1775,6 +1891,8 @@ def _collect_business_report(
         start = max(date(2022, 1, 1), min(start, end_limit))
         req_start = start
         req_end = end_limit
+        parse_stats["requested_from"] = req_start
+        parse_stats["requested_to"] = req_end
         flush = _WINDOW_FLUSH_CTX.get()
         result: list[dict[str, Any]] = []
         window_index = 0
@@ -1787,8 +1905,6 @@ def _collect_business_report(
                 "dateTo": end.isoformat(),
                 "businessId": int(_business_id()),
             }
-            if report_type == "united-netting":
-                body["campaignIds"] = [int(cid) for cid, _ in active_targets]
             if report_type == "shows-boost":
                 body["attributionType"] = "CLICKS"
             report_rows = [
@@ -1849,17 +1965,35 @@ def _collect_business_report(
 
         formatted_all: list[dict[str, Any]] = []
         for aid, aid_records in grouped.items():
-            parsed = parser(aid_records, run_id=run_id, account_id=aid)
             if table == "raw_ym_finance":
+                if parser is parse_united_netting:
+                    parsed, bonus_rows, stats = parse_united_netting_with_stats(
+                        aid_records, run_id=run_id, account_id=aid
+                    )
+                    for k in (
+                        "read_rows",
+                        "accepted_money",
+                        "accepted_bonus",
+                        "cancelled_money",
+                        "filtered_out",
+                        "rejected",
+                    ):
+                        parse_stats[k] += int(stats.get(k) or 0)
+                    for rk, rv in (stats.get("rejected_reasons") or {}).items():
+                        parse_stats["rejected_reasons"][rk] = (
+                            parse_stats["rejected_reasons"].get(rk, 0) + int(rv)
+                        )
+                else:
+                    parsed = parser(aid_records, run_id=run_id, account_id=aid)
+                    bonus_rows = parse_united_netting_bonuses(
+                        aid_records, run_id=run_id, account_id=aid
+                    )
                 for r in parsed:
                     ev = r.get("day")
                     if isinstance(ev, date) and (
                         parse_stats["min_event_date"] is None or ev < parse_stats["min_event_date"]
                     ):
                         parse_stats["min_event_date"] = ev
-                bonus_rows = parse_united_netting_bonuses(
-                    aid_records, run_id=run_id, account_id=aid
-                )
                 if bonus_rows:
                     for br in bonus_rows:
                         ev = br.get("event_date")
@@ -1899,6 +2033,66 @@ def _collect_business_report(
     business_meta = {
         "accounts": {aid: {"campaign_id": cid, "status": "success"} for cid, aid in active_targets}
     }
+
+    def _build_ingestion_stats() -> dict[str, Any]:
+        return {
+            "read_rows": parse_stats["read_rows"],
+            "accepted_money": parse_stats["accepted_money"],
+            "accepted_bonus": parse_stats["accepted_bonus"],
+            "cancelled_money": parse_stats["cancelled_money"],
+            "filtered_out": parse_stats["filtered_out"],
+            "rejected": parse_stats["rejected"],
+            "rejected_reasons": dict(parse_stats["rejected_reasons"]),
+        }
+
+    def _netting_success_meta(state: dict[str, Any]) -> dict[str, Any]:
+        req_from = state.get("requested_from") or parse_stats["requested_from"]
+        req_to = state.get("requested_to") or parse_stats["requested_to"]
+        meta: dict[str, Any] = {"ingestion_stats": _build_ingestion_stats()}
+        if isinstance(req_from, date):
+            meta["requested_from"] = req_from.isoformat()
+        if isinstance(req_to, date):
+            meta["requested_to"] = req_to.isoformat()
+        return meta
+
+    def _empty_netting_guard(ch: Any, state: dict[str, Any]) -> dict[str, Any] | None:
+        if table != "raw_ym_finance" or int(state.get("total_inserted") or 0) > 0:
+            return None
+        req_from = state.get("requested_from") or parse_stats["requested_from"]
+        req_to = state.get("requested_to") or parse_stats["requested_to"]
+        if not _account_has_orders_or_sales(ch, active_aids_list, req_from, req_to):
+            return None
+        ingestion_stats = _build_ingestion_stats()
+        return {
+            "status": "partial",
+            "reason": "empty_netting_with_sales",
+            "meta": {
+                "ingestion_stats": ingestion_stats,
+                "requested_from": req_from.isoformat() if isinstance(req_from, date) else None,
+                "requested_to": req_to.isoformat() if isinstance(req_to, date) else None,
+            },
+            "result": {"ingestion_stats": ingestion_stats},
+        }
+
+    collect_kwargs: dict[str, Any] = {
+        "account_id": lock_aid,
+        "watermark": recent,
+        "backfill_days": None if recent else safe,
+        "retry_kwargs": {"account_id": account_id}
+        if (recent and account_id)
+        else (
+            {"days": safe, **({"account_id": account_id} if account_id else {})}
+            if not recent
+            else {}
+        ),
+        "bind_retry_account": account_id is not None,
+        "extra_account_ids": active_aids_list if len(active_aids_list) > 1 else None,
+        "extra_meta": business_meta if len(active_aids_list) > 1 else None,
+    }
+    if table == "raw_ym_finance":
+        collect_kwargs["skip_watermark_if"] = _empty_netting_guard
+        collect_kwargs["success_meta_fn"] = _netting_success_meta
+
     out = _collect(
         name,
         source,
@@ -1906,19 +2100,7 @@ def _collect_business_report(
         columns,
         fetch,
         parse,
-        account_id=lock_aid,
-        watermark=recent,
-        backfill_days=None if recent else safe,
-        retry_kwargs={"account_id": account_id}
-        if (recent and account_id)
-        else (
-            {"days": safe, **({"account_id": account_id} if account_id else {})}
-            if not recent
-            else {}
-        ),
-        bind_retry_account=account_id is not None,
-        extra_account_ids=active_aids_list if len(active_aids_list) > 1 else None,
-        extra_meta=business_meta if len(active_aids_list) > 1 else None,
+        **collect_kwargs,
     )
     if (
         isinstance(out, dict)
@@ -1933,6 +2115,11 @@ def _collect_business_report(
                 set_watermark(ch, source, aid, now_wm)
     if table == "raw_ym_finance" and isinstance(out, dict):
         out["bonus_rows"] = parse_stats["bonus_rows"]
+        out.setdefault("ingestion_stats", _build_ingestion_stats())
+        if parse_stats["requested_from"] is not None:
+            out.setdefault("requested_from", parse_stats["requested_from"].isoformat())
+        if parse_stats["requested_to"] is not None:
+            out.setdefault("requested_to", parse_stats["requested_to"].isoformat())
         if parse_stats["min_event_date"] is not None:
             out["min_event_date"] = parse_stats["min_event_date"].isoformat()
     return out
@@ -2136,7 +2323,6 @@ def ym_netting_bonuses_month(
         ) as lock:
             body: dict[str, Any] = {
                 "businessId": int(_business_id()),
-                "campaignIds": [int(cid) for cid, _ in active_targets],
                 "monthOfYear": {"year": target_year, "month": target_month},
             }
             raw_rows = [
@@ -2350,6 +2536,26 @@ def ym_marketplace_services_collect(
         client.close()
 
 
+def _sync_bonuses_for_window(
+    start_d: date, end_d: date, *, account_id: str | None = None
+) -> list[dict[str, Any]]:
+    results: list[dict[str, Any]] = []
+    for yr, mo in _affected_year_months(start_d, end_d):
+        try:
+            sub = ym_netting_bonuses_month(year=yr, month=mo, account_id=account_id)
+            results.append({"year": yr, "month": mo, **(sub if isinstance(sub, dict) else {})})
+        except Exception as exc:
+            LOGGER.warning(
+                "ym_netting_bonuses_month_sync_failed",
+                year=yr,
+                month=mo,
+                account_id=account_id,
+                exc_info=True,
+            )
+            results.append({"year": yr, "month": mo, "status": "failed", "error": str(exc)})
+    return results
+
+
 @shared_task(name="tasks.ym_collect.ym_finance_recent")
 @credentials.marketplace_task("ym")
 def ym_finance_recent(account_id: str | None = None) -> dict[str, Any]:
@@ -2367,8 +2573,15 @@ def ym_finance_recent(account_id: str | None = None) -> dict[str, Any]:
             res["services_sync"] = ym_marketplace_services_collect(days=7, account_id=account_id)
         except Exception:
             LOGGER.warning("ym_marketplace_services_recent_sync_failed", exc_info=True)
+        today = datetime.now(UTC).date()
         min_ev = _parse_optional_date(res.get("min_event_date"))
-        if min_ev is not None and (datetime.now(UTC).date() - min_ev).days > 3:
+        req_from = _parse_optional_date(res.get("requested_from")) or (today - timedelta(days=3))
+        req_to = _parse_optional_date(res.get("requested_to")) or today
+        win_start = min(req_from, min_ev) if min_ev is not None else req_from
+        res["bonuses_months_sync"] = _sync_bonuses_for_window(
+            win_start, req_to, account_id=account_id
+        )
+        if min_ev is not None and (today - min_ev).days > 3:
             trigger_post_backfill_rebuild(3, get_redis_client(), start_day=min_ev)
     return res
 
@@ -2403,6 +2616,10 @@ def ym_finance_backfill_days(
         min_ev = _parse_optional_date(res.get("min_event_date"))
         if min_ev is not None and min_ev < start_day:
             start_day = min_ev
+        end_day = _parse_optional_date(date_to) or datetime.now(UTC).date()
+        res["bonuses_months_sync"] = _sync_bonuses_for_window(
+            start_day, end_day, account_id=account_id
+        )
         trigger_post_backfill_rebuild(days, get_redis_client(), start_day=start_day)
     return res
 

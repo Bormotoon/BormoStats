@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
 import logging
 import os
@@ -386,6 +387,36 @@ def _accrual_type_names(ozon: OzonApiClient) -> dict[int, str]:
         return {}
 
 
+def _ozon_account_has_orders_or_sales(
+    ch_client: Any,
+    account_id: str,
+    start_day: date,
+    end_day: date,
+) -> bool:
+    if ch_client is None or not account_id or not hasattr(ch_client, "query"):
+        return False
+    params = {"aid": account_id, "d1": start_day, "d2": end_day}
+    with contextlib.suppress(Exception):
+        rows = ch_client.query(
+            "SELECT count() FROM stg_sales"
+            " WHERE marketplace = 'ozon' AND account_id = {aid:String}"
+            " AND day BETWEEN {d1:Date} AND {d2:Date}",
+            parameters=params,
+        ).result_rows
+        if rows and int(rows[0][0] or 0) > 0:
+            return True
+    with contextlib.suppress(Exception):
+        rows = ch_client.query(
+            "SELECT count() FROM raw_ozon_postings"
+            " WHERE account_id = {aid:String}"
+            " AND toDate(created_at, 'Europe/Moscow') BETWEEN {d1:Date} AND {d2:Date}",
+            parameters=params,
+        ).result_rows
+        if rows and int(rows[0][0] or 0) > 0:
+            return True
+    return False
+
+
 def _collect_finance(
     account_id: str,
     from_day: date | None = None,
@@ -423,6 +454,7 @@ def _collect_finance(
         else:
             start_day = min(max(from_day, endpoints.FINANCE_ACCRUAL_EARLIEST_DAY), end_day)
 
+        read_rows = 0
         inserted = 0
         completed_from: date | None = None
         completed_to: date | None = None
@@ -431,6 +463,7 @@ def _collect_finance(
             day = start_day
             while day <= end_day:
                 records = ozon.finance_accruals_for_day(day)
+                read_rows += len(records)
                 rows = parse_finance_accruals(
                     records, run_id=run_id, account_id=account_id, type_names=type_names
                 )
@@ -445,13 +478,44 @@ def _collect_finance(
                 completed_to = day
                 day += timedelta(days=1)
 
+            ingestion_stats = {
+                "read_rows": read_rows,
+                "accepted_rows": inserted,
+                "filtered_out": max(0, read_rows - inserted),
+                "rejected": 0,
+            }
+            if inserted == 0:
+                observe_empty_payload("ozon_finance")
+                if _ozon_account_has_orders_or_sales(ch_client, account_id, start_day, end_day):
+                    log_task_run(
+                        ch_client,
+                        task_name,
+                        run_id,
+                        started_at,
+                        "partial",
+                        0,
+                        "ozon finance accruals returned 0 rows with existing orders/sales",
+                        meta={
+                            "from_day": start_day.isoformat(),
+                            "to_day": end_day.isoformat(),
+                            "reason": "empty_finance_with_sales",
+                            "ingestion_stats": ingestion_stats,
+                        },
+                    )
+                    return {
+                        "status": "partial",
+                        "reason": "empty_finance_with_sales",
+                        "rows": 0,
+                        "from_day": start_day.isoformat(),
+                        "to_day": end_day.isoformat(),
+                        "ingestion_stats": ingestion_stats,
+                    }
+
             # written once: watermarks share a second-precision updated_at, so several
             # writes per run would be ambiguous; re-reading after a failure is idempotent
             end_start = datetime.combine(end_day, datetime.min.time(), tzinfo=OZON_TZ)
             set_watermark(ch_client, "ozon_finance", account_id, end_start.astimezone(UTC))
 
-            if inserted == 0:
-                observe_empty_payload("ozon_finance")
             log_task_run(
                 ch_client,
                 task_name,
@@ -460,13 +524,18 @@ def _collect_finance(
                 "success",
                 inserted,
                 "ozon finance accruals collected",
-                meta={"from_day": start_day.isoformat(), "to_day": end_day.isoformat()},
+                meta={
+                    "from_day": start_day.isoformat(),
+                    "to_day": end_day.isoformat(),
+                    "ingestion_stats": ingestion_stats,
+                },
             )
             return {
                 "status": "success",
                 "rows": inserted,
                 "from_day": start_day.isoformat(),
                 "to_day": end_day.isoformat(),
+                "ingestion_stats": ingestion_stats,
             }
         except httpx.HTTPStatusError as exc:
             if exc.response is not None and exc.response.status_code == 429:

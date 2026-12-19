@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
 import logging
 import os
@@ -742,6 +743,36 @@ def _moscow_today() -> date:
     return datetime.now(MOSCOW_TZ).date()
 
 
+def _wb_account_has_orders_or_sales(
+    ch_client: Any,
+    account_id: str,
+    start_day: date,
+    end_day: date,
+) -> bool:
+    if ch_client is None or not account_id or not hasattr(ch_client, "query"):
+        return False
+    params = {"aid": account_id, "d1": start_day, "d2": end_day}
+    with contextlib.suppress(Exception):
+        rows = ch_client.query(
+            "SELECT count() FROM stg_sales"
+            " WHERE marketplace = 'wb' AND account_id = {aid:String}"
+            " AND day BETWEEN {d1:Date} AND {d2:Date}",
+            parameters=params,
+        ).result_rows
+        if rows and int(rows[0][0] or 0) > 0:
+            return True
+    with contextlib.suppress(Exception):
+        rows = ch_client.query(
+            "SELECT count() FROM raw_wb_orders"
+            " WHERE account_id = {aid:String}"
+            " AND toDate(event_ts, 'Europe/Moscow') BETWEEN {d1:Date} AND {d2:Date}",
+            parameters=params,
+        ).result_rows
+        if rows and int(rows[0][0] or 0) > 0:
+            return True
+    return False
+
+
 def _collect_sales_report(
     account_id: str,
     from_day: date,
@@ -763,6 +794,7 @@ def _collect_sales_report(
     end_day = min(to_day or today, today)
     start_day = min(max(from_day, endpoints.SALES_REPORT_EARLIEST_DAY), end_day)
 
+    read_rows = 0
     inserted = 0
     completed_from: date | None = None
     completed_to: date | None = None
@@ -777,6 +809,7 @@ def _collect_sales_report(
             for chunk_from, chunk_to in date_chunks(start_day, end_day, chunk_days=7):
                 lock.ensure_held()
                 lines = wb.sales_report_lines(chunk_from, chunk_to)
+                read_rows += len(lines)
                 rows = parse_sales_report_lines(lines, run_id=run_id, account_id=account_id)
                 if not rows:
                     observe_empty_payload("wb_finance_report")
@@ -786,6 +819,39 @@ def _collect_sales_report(
                 if completed_from is None:
                     completed_from = chunk_from
                 completed_to = chunk_to
+
+            ingestion_stats = {
+                "read_rows": read_rows,
+                "accepted_rows": inserted,
+                "filtered_out": max(0, read_rows - inserted),
+                "rejected": 0,
+            }
+            if inserted == 0 and _wb_account_has_orders_or_sales(
+                ch_client, account_id, start_day, end_day
+            ):
+                log_task_run(
+                    ch_client,
+                    task_name,
+                    run_id,
+                    started_at,
+                    "partial",
+                    0,
+                    "wb realization report returned 0 rows with existing orders/sales",
+                    meta={
+                        "from_day": start_day.isoformat(),
+                        "to_day": end_day.isoformat(),
+                        "reason": "empty_finance_with_sales",
+                        "ingestion_stats": ingestion_stats,
+                    },
+                )
+                return {
+                    "status": "partial",
+                    "reason": "empty_finance_with_sales",
+                    "rows": 0,
+                    "from_day": start_day.isoformat(),
+                    "to_day": end_day.isoformat(),
+                    "ingestion_stats": ingestion_stats,
+                }
 
             set_watermark(
                 ch_client,
@@ -801,13 +867,18 @@ def _collect_sales_report(
                 "success",
                 inserted,
                 "wb realization report collected",
-                meta={"from_day": start_day.isoformat(), "to_day": end_day.isoformat()},
+                meta={
+                    "from_day": start_day.isoformat(),
+                    "to_day": end_day.isoformat(),
+                    "ingestion_stats": ingestion_stats,
+                },
             )
             return {
                 "status": "success",
                 "rows": inserted,
                 "from_day": start_day.isoformat(),
                 "to_day": end_day.isoformat(),
+                "ingestion_stats": ingestion_stats,
             }
     except LockNotAcquiredError:
         return {"status": "skipped", "reason": "lock_not_acquired"}
