@@ -213,6 +213,152 @@ export function downloadXlsx(fileName, sheetName, columns, rows) {
   setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
 
+function sanitizeSheetName(rawName, index, usedNames) {
+  const fallback = `Лист${index + 1}`;
+  const cleaned = String(rawName || fallback).replace(/[[\]:*?/\\]/g, " ").trim() || fallback;
+  let candidate = cleaned.slice(0, 31);
+  let suffix = 2;
+  while (usedNames.has(candidate.toLowerCase())) {
+    const tail = ` (${suffix})`;
+    candidate = `${cleaned.slice(0, 31 - tail.length)}${tail}`;
+    suffix += 1;
+  }
+  usedNames.add(candidate.toLowerCase());
+  return candidate;
+}
+
+function multiSheetCellXml(ref, value, type) {
+  if (value === null || value === undefined || value === "") return "";
+  if (type === "date") {
+    const serial = excelDay(value);
+    if (serial !== null) return `<c r="${ref}" s="${STYLE.date}"><v>${serial}</v></c>`;
+  }
+  if (["money", "number", "integer", "percent"].includes(type)) {
+    const num = Number(value);
+    if (Number.isFinite(num)) {
+      const style = type === "number" && Number.isInteger(num) ? STYLE.integer : STYLE[type];
+      return `<c r="${ref}" s="${style}"><v>${num}</v></c>`;
+    }
+  }
+  const styleAttr = (type ?? "text") === "text" ? ` s="${STYLE.textColumn}"` : "";
+  return `<c r="${ref}"${styleAttr} t="inlineStr"><is><t xml:space="preserve">${xmlEscape(value)}</t></is></c>`;
+}
+
+/**
+ * Build a multi-sheet workbook.
+ * `sheets`: [{ name, columns: [{ label, type, width? }], rows: Array<Array<any>> }, ...]
+ * Each sheet has a frozen bold header row, autofilter, explicit text format ("@", style 7)
+ * for text columns (so IDs/SKUs stay text in Excel), Excel serial dates, and numeric formats.
+ */
+export function buildMultiSheetXlsx(sheets) {
+  const list = Array.isArray(sheets) && sheets.length ? sheets : [{ name: "Лист1", columns: [], rows: [] }];
+  const usedNames = new Set();
+  const sheetEntries = list.map((sheet, index) => {
+    const safeName = sanitizeSheetName(sheet?.name, index, usedNames);
+    const xmlName = xmlEscape(safeName);
+    const columns = Array.isArray(sheet?.columns) ? sheet.columns : [];
+    const rows = Array.isArray(sheet?.rows) ? sheet.rows : [];
+    const lastCol = columnName(Math.max(columns.length - 1, 0));
+    const lastRow = rows.length + 1;
+    const colsXml = columns
+      .map((col, i) => {
+        const style = COLUMN_STYLE[col.type ?? "text"];
+        const width = col.width || (col.type === "text" ? 28 : 14);
+        return `<col min="${i + 1}" max="${i + 1}" width="${width}"${style ? ` style="${style}"` : ""} customWidth="1"/>`;
+      })
+      .join("");
+    const headerXml = `<row r="1">${columns
+      .map((col, i) => `<c r="${columnName(i)}1" s="${STYLE.header}" t="inlineStr"><is><t>${xmlEscape(col.label)}</t></is></c>`)
+      .join("")}</row>`;
+    const bodyXml = rows
+      .map((row, r) => `<row r="${r + 2}">${row.map((value, c) => multiSheetCellXml(`${columnName(c)}${r + 2}`, value, columns[c]?.type)).join("")}</row>`)
+      .join("");
+    const worksheetXml = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+<sheetViews><sheetView workbookViewId="0"><pane ySplit="1" topLeftCell="A2" activePane="bottomLeft" state="frozen"/></sheetView></sheetViews>
+<cols>${colsXml}</cols>
+<sheetData>${headerXml}${bodyXml}</sheetData>
+<autoFilter ref="A1:${lastCol}${lastRow}"/>
+</worksheet>`;
+    return {
+      sheetId: index + 1,
+      relId: `rId${index + 1}`,
+      path: `xl/worksheets/sheet${index + 1}.xml`,
+      target: `worksheets/sheet${index + 1}.xml`,
+      xmlName,
+      lastCol,
+      lastRow,
+      worksheetXml,
+    };
+  });
+
+  const contentOverrides = sheetEntries
+    .map((e) => `<Override PartName="/${e.path}" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>`)
+    .join("");
+  const workbookSheets = sheetEntries
+    .map((e) => `<sheet name="${e.xmlName}" sheetId="${e.sheetId}" r:id="${e.relId}"/>`)
+    .join("");
+  const filterDefinedNames = sheetEntries
+    .map((e, i) => `<definedName name="_xlnm._FilterDatabase" localSheetId="${i}" hidden="1">'${e.xmlName.replace(/'/g, "''")}'!$A$1:$${e.lastCol}$${e.lastRow}</definedName>`)
+    .join("");
+  const worksheetRels = sheetEntries
+    .map((e) => `<Relationship Id="${e.relId}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="${e.target}"/>`)
+    .join("");
+  const stylesRelId = `rId${sheetEntries.length + 1}`;
+
+  return zipStore([
+    {
+      name: "[Content_Types].xml",
+      data: `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
+<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
+<Default Extension="xml" ContentType="application/xml"/>
+<Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/>
+${contentOverrides}
+<Override PartName="/xl/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml"/>
+</Types>`,
+    },
+    {
+      name: "_rels/.rels",
+      data: `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/>
+</Relationships>`,
+    },
+    {
+      name: "xl/workbook.xml",
+      data: `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
+<sheets>${workbookSheets}</sheets>
+<definedNames>${filterDefinedNames}</definedNames>
+</workbook>`,
+    },
+    {
+      name: "xl/_rels/workbook.xml.rels",
+      data: `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+${worksheetRels}
+<Relationship Id="${stylesRelId}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/>
+</Relationships>`,
+    },
+    { name: "xl/styles.xml", data: STYLES_XML },
+    ...sheetEntries.map((e) => ({ name: e.path, data: e.worksheetXml })),
+  ]);
+}
+
+/** Save a multi-sheet workbook under `fileName` (".xlsx" is added when missing). */
+export function downloadMultiSheetXlsx(fileName, sheets) {
+  const blob = buildMultiSheetXlsx(sheets);
+  const url = URL.createObjectURL(blob);
+  const link = document.createElement("a");
+  link.href = url;
+  link.download = /\.xlsx$/i.test(fileName) ? fileName : `${fileName}.xlsx`;
+  document.body.appendChild(link);
+  link.click();
+  link.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
 // -- reading --
 
 const MAX_XLSX_FILE_BYTES = 15 * 1024 * 1024; // 15 MB compressed file limit
