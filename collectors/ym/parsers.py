@@ -367,6 +367,7 @@ def _split_ads_cash_and_bonuses(record: dict[str, Any]) -> tuple[float, float, f
     )
     bonuses_raw = (
         record.get("costBonuses")
+        or record.get("deductedBonuses")
         or record.get("bonusSpend")
         or record.get("bonusesSpent")
         or record.get("spentBonuses")
@@ -463,11 +464,7 @@ def _normalize_id_list(val: Any) -> str:
     s = str(val or "").strip()
     if not s:
         return ""
-    parts = [
-        norm
-        for p in s.replace(";", ",").split(",")
-        if (norm := _normalize_report_cid(p))
-    ]
+    parts = [norm for p in s.replace(";", ",").split(",") if (norm := _normalize_report_cid(p))]
     return ",".join(parts)
 
 
@@ -655,7 +652,13 @@ def _parse_single_report_row(
                 "tx_type": tx_type,
                 "tx_source": tx_source,
                 "svc_name": svc_name,
-                "bonus_ym": bonus_ym,
+                # Order-linked points acquire a settlement month on confirmation.
+                # Keep it as metadata, not part of the pending transaction key.
+                "bonus_ym": (
+                    ""
+                    if kind == "finance_bonuses" and order_raw and "балл" in tx_source.lower()
+                    else bonus_ym
+                ),
                 "amount": f"{amount_val:.2f}",
                 "qty": _int(_first(record, "count", "quantity", "Количество") or 0),
                 "act": str(_first(record, "actNumber", "Номер акта или УПД") or "").strip(),
@@ -1377,9 +1380,7 @@ def parse_ym_agent_report_xlsx(
             if not parsed_from_summary and itogo_amount is not None:
                 totals[mapped_field] = itogo_amount
         elif itogo_amount is not None and abs(itogo_amount) > 1e-9:
-            unknown_sections.append(
-                {"name": sname, "amount": itogo_amount, "source": "sheet"}
-            )
+            unknown_sections.append({"name": sname, "amount": itogo_amount, "source": "sheet"})
 
     payload_obj = {
         "business_id": business_id,
