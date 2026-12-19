@@ -722,7 +722,7 @@ def test_ym_campaign_filter_handles_xlsx_scientific_notation() -> None:
 def test_ym_netting_bonuses_month_passes_campaign_and_filters_scientific_id(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """ym_netting_bonuses_month must scope request to campaignIds and filter scientific IDs."""
+    """ym_netting_bonuses_month omits campaignIds per TZ 3.0 and filters scientific IDs locally."""
     captured_bodies: list[dict[str, Any]] = []
     inserted: list[tuple[str, list[dict[str, Any]]]] = []
 
@@ -788,7 +788,9 @@ def test_ym_netting_bonuses_month_passes_campaign_and_filters_scientific_id(
 
     res = ym_collect.ym_netting_bonuses_month(year=2026, month=11)
     assert res["status"] == "success"
-    assert captured_bodies and captured_bodies[0]["campaignIds"] == [217081369]
+    assert captured_bodies and "campaignIds" not in captured_bodies[0]
+    assert captured_bodies[0]["businessId"] == 111
+    assert captured_bodies[0]["monthOfYear"] == {"year": 2026, "month": 11}
     assert len(inserted) == 1
     assert inserted[0][0] == "raw_ym_netting_bonuses"
     assert len(inserted[0][1]) == 1
