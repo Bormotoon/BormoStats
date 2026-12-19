@@ -654,11 +654,11 @@ class ArticleEconomicsService:
                                 )
                                 if not isinstance(payload, dict):
                                     continue
-                                op_day_parsed = _parse_event_date(payload.get("date"))
+                                ext_op_day = _parse_event_date(payload.get("date"))
                                 if (
-                                    op_day_parsed is None
-                                    or op_day_parsed <= date_to
-                                    or op_day_parsed > delivery_cutoff
+                                    ext_op_day is None
+                                    or ext_op_day <= date_to
+                                    or ext_op_day > delivery_cutoff
                                 ):
                                     continue
                                 posting = payload.get("posting") or {}
@@ -1150,8 +1150,12 @@ class ArticleEconomicsService:
                             wb_ext_sql,
                             parameters={**wb_params, "wb_srids": all_wb_srids},
                         ).named_results():
-                            day_val = _parse_event_date(r.get("day"))
-                            if day_val is None or day_val <= date_to or day_val > delivery_cutoff:
+                            ext_day_val = _parse_event_date(r.get("day"))
+                            if (
+                                ext_day_val is None
+                                or ext_day_val <= date_to
+                                or ext_day_val > delivery_cutoff
+                            ):
                                 continue
                             aid_val = str(r["account_id"])
                             raw_p = r["payload"]
@@ -1178,7 +1182,7 @@ class ArticleEconomicsService:
                                 continue
                             eng_wb = engines[("wb", aid_val)]
                             raw_before = eng_wb.raw_total
-                            eng_wb.add_wb_realization_row(p, default_day=day_val.isoformat())
+                            eng_wb.add_wb_realization_row(p, default_day=ext_day_val.isoformat())
                             if not nm_id_raw or nm_id_raw == "0":
                                 unalloc_impact = raw_before - eng_wb.raw_total
                                 if unalloc_impact != ZERO:
@@ -1190,7 +1194,7 @@ class ArticleEconomicsService:
                                         or "Прочая операция WB"
                                     ).strip()
                                     unattributed_ops[("wb", aid_val)][
-                                        f"{oper_name} ({day_val.isoformat()})"
+                                        f"{oper_name} ({ext_day_val.isoformat()})"
                                     ] += unalloc_impact
                         wb_delivery_applied = True
                     except Exception:

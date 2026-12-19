@@ -254,7 +254,7 @@ def _iso_or_none(value: Any) -> str | None:
     if isinstance(value, datetime):
         if value.tzinfo is None:
             value = value.replace(tzinfo=UTC)
-        return value.astimezone(_MOSCOW_TZ).isoformat()
+        return str(value.astimezone(_MOSCOW_TZ).isoformat())
     if isinstance(value, date):
         return value.isoformat()
     text = str(value).strip()
@@ -1494,12 +1494,13 @@ class FinanceSummaryService:
                     closing_balance = sum(closings, ZERO)
                 elif debt_delta is not None:
                     closing_balance = opening_balance + debt_delta
-            elif by_mp_opening.get("ozon") is not None:
-                opening_balance = by_mp_opening["ozon"]
+            elif (ozon_open := by_mp_opening.get("ozon")) is not None:
+                opening_balance = ozon_open
+                ozon_close = by_mp_closing.get("ozon")
                 closing_balance = (
-                    by_mp_closing.get("ozon")
-                    if by_mp_closing.get("ozon") is not None
-                    else (opening_balance + debt_delta if debt_delta is not None else None)
+                    ozon_close
+                    if ozon_close is not None
+                    else (ozon_open + debt_delta if debt_delta is not None else None)
                 )
 
         # Bonuses & agent reconciliation (YM contour, explicit N/A for WB/Ozon).
@@ -1536,6 +1537,7 @@ class FinanceSummaryService:
         else:
             finance_status = "complete"
 
+        effective_net: Decimal | None
         if mode == "bank_orders" and payouts_total is not None:
             effective_net = payouts_total
         else:
