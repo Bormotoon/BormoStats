@@ -27,7 +27,24 @@ export function moneyFmt(value) {
 }
 
 export function percentFmt(value) {
-  return `${numberFmt(value * 100, 2)}%`;
+  if (value === null || value === undefined || value === "" || !Number.isFinite(Number(value))) {
+    return "—";
+  }
+  return `${numberFmt(Number(value) * 100, 2)}%`;
+}
+
+export function nullableMoneyFmt(value) {
+  if (value === null || value === undefined || value === "" || !Number.isFinite(Number(value))) {
+    return "—";
+  }
+  return moneyFmt(Number(value));
+}
+
+export function nullableNumberFmt(value, digits = 0) {
+  if (value === null || value === undefined || value === "" || !Number.isFinite(Number(value))) {
+    return "—";
+  }
+  return numberFmt(Number(value), digits);
 }
 
 /**
@@ -115,7 +132,7 @@ export function isSafeImageUrl(url) {
 }
 
 export function formatCell(key, value) {
-  if (value === null || value === undefined || value === "") return "-";
+  if (value === null || value === undefined || value === "") return "—";
   const keyLower = key.toLowerCase();
   if (typeof value === "number") {
     if (isMoneyColumn(key)) {
@@ -144,6 +161,12 @@ export function sum(rows, key) {
 export function ratio(rows, numeratorKey, denominatorKey) {
   const denominator = sum(rows, denominatorKey);
   return denominator ? sum(rows, numeratorKey) / denominator : 0;
+}
+
+/** Like `ratio`, but returns `null` when the denominator is 0 instead of a misleading 0%. */
+export function ratioOrNull(rows, numeratorKey, denominatorKey) {
+  const denominator = sum(rows, denominatorKey);
+  return denominator ? sum(rows, numeratorKey) / denominator : null;
 }
 
 /** Rows summed per key, e.g. one row per product over a period of day × product rows. */

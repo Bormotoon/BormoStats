@@ -11,7 +11,7 @@ const PAGE_SCOPE = {
   "/pnl": { label: "P&L", marts: ["mrt_finance_daily", "mrt_sales_daily"], sources: ["ym_finance", "united-netting", "ym_orders"] },
   "/sales": { label: "Продажи", marts: ["mrt_sales_daily"], sources: ["ym_orders"] },
   "/salesMonthly": { label: "Продажи по месяцам", marts: ["mrt_sales_daily"], sources: ["ym_orders"] },
-  "/ads": { label: "Реклама", marts: ["mrt_ads_daily"], sources: ["ym_ads", "shows-boost"] },
+  "/ads": { label: "Реклама", marts: ["mrt_ads_daily"], sources: ["ym_ads", "shows-boost", "ym_marketplace_services"] },
   "/economics": { label: "Экономика по артикулам", marts: ["mrt_sales_daily", "mrt_finance_daily", "mrt_ads_daily"], sources: ["ym_orders", "ym_finance", "ym_ads"] },
   "/stocks": { label: "Остатки", marts: ["mrt_stock_daily"], sources: ["ym_stocks"] },
   "/funnel": { label: "Воронка", marts: ["mrt_funnel_daily"], sources: ["ym_funnel"] },
