@@ -80,9 +80,13 @@ starts in **dry-run**, and requires an explicit global switch (`MARKETPLACE_ACTI
 - **Universal Funnel & Cohort Economics (`/#/funnel`)**: 50+ funnel, ad (Auto vs. CPC), stock turnover, 90-day buyout rate, and unit-economics forecast metrics, plus manual `.xlsx`/`.csv` funnel report import
 - **Finance & Historical Valuation (`as_of`)**: cabinet balances, daily accruals broken down by commission, acquiring, logistics, reverse logistics, storage, acceptance, penalties, and payouts; point-in-time stock and COGS valuation (`as_of`)
 - **Daily & Monthly P&L + Realization Taxes (`/#/pnl`, `/#/taxes`, `/#/sales-monthly`)**: dated and monthly indirect expenses, Ozon factoring adjustments, realization tax calculation (`confirmed` closed reports vs. `estimated` open days), USN 6% + 1% over 300k RUB calculator, and monthly sales summary up to 730 days
-- **ABC/XYZ** assortment matrix (revenue share × weekly demand stability) & **30-day KPIs**
+- **Operational RNP & Plan-Fact Pacing (`/#/rnp`)**: monthly SKU plans (margin, avg check, buyout rate, ACOS/DRR), month pacing monitor with dynamic remaining-day re-plan, daily SKU pulse matrix (order & buyout DRR), product hypotheses/notes journal, SKU-level external ads & self-buyouts, and 4-sheet XLSX export
+- **Double ABC/XYZ Matrix (`/#/abc-xyz`)**: **Revenue × Margin** classification (with loss marker `D`), stock valuation, `ROI`, `GMROI`, turnover days, `.xlsx` export, and **30-day KPIs**
+- **Before/After Funnel Comparison (`/#/funnel`)**: two-period delta analysis across funnel steps with linked product hypotheses
+- **Multi-Tab Ads (`/#/ads`)**: unified campaign, promotion services, and reconciliation overview across WB, Ozon, and YM with 6-sheet XLSX export and hypothesis overlays
+- **CFO Financial Suite (`/#/cashflow`, `/#/balance`, supply batches in `#/stocks`, `Owner`/`Admin` only)**: batch **Landed Cost / FIFO / Weighted Avg** COGS (with BormoSklad sync), Cashflow (DDS) ledger with automated marketplace payouts, payment calendar with **cash-gap detection** & Telegram alerts, loan/investment schedules (interest → P&L, principal + interest → Cashflow), and **Management Balance Sheet** (assets, 3-marketplace receivables, liabilities, equity, `k × EBITDA` capitalization)
 - **Excel everywhere**: per-column filters (`> 100`, `10-20`), sorting, and instant `.xlsx` export of any table
-- **Built-in guided tours (RU/EN)**: role-aware interactive walkthroughs on the sign-in screen and all 23 sections with `?` shortcut, arrow-key navigation, and local completion progress (`X of 23`)
+- **Built-in guided tours (RU/EN)**: role-aware interactive walkthroughs on the sign-in screen and all 27 sections with `?` shortcut, arrow-key navigation, and local completion progress (`X of 27`)
 
 </td>
 <td width="50%" valign="top">
@@ -95,7 +99,7 @@ starts in **dry-run**, and requires an explicit global switch (`MARKETPLACE_ACTI
   - **Ozon Price Index & Limit Price**: automatically steps down when Ozon's price index turns `RED`, holds on `YELLOW`, and syncs `min_price` so auto-promotions cannot sell cards at deep unauthorized discounts
   - **No-sales fallback**: price new cards as `seller_price` or `account_median` until their first sale
   - **WB Safety Documents Check**: warns when any WB card is missing the "safety documents not required" tick
-- **Ad Bidder (`/#/bidder`)**: CPM / bid rules for WB, Ozon, and Yandex Market campaigns with two-phase action verification
+- **Smart Ad Bidder v2 (`/#/bidder`)**: algorithmic bid management across **WB** (CPM + search clusters & auto-minus `FULL/PFO/GAP`), **Ozon** (Ozon Performance CPC/CPM & budget), and **Yandex Market** (boost %) — `DRR → CPO` controller grounded in actual order value & unit margin, adaptive windows + Bayesian CTR/CR smoothing, RNP plan pacing, 7×24 schedules, standby bid, out-of-stock guard, `A/B Hold` mode, extension-backed SERP position rules, and explainable decision memory (`fct_bidder_decisions`)
 - **Reviews (`/#/reviews`)**: unanswered reviews across WB, Ozon, and YM, AI / local `llama.cpp` reply drafts, rating templates (`{имя}`, `{товар}`), and optional auto-replies by rating (1–5) and comment text
 - **Actionable Insights & YAML Rules**: daily anomaly detection (low turnover, high ACOS, stagnant stock) → dashboard tasks and morning Telegram digest (no `eval`)
 
@@ -107,7 +111,7 @@ starts in **dry-run**, and requires an explicit global switch (`MARKETPLACE_ACTI
 ### 🗄️ Data Platform & Integrations
 
 - **Incremental collectors** with watermarks (`sys_watermarks`), exponential retries, circuit breaker, resumable backfill on API rate limits (`HTTP 429`/`420`), per-account sync controls, and secret redaction across `wb`, `ozon`, and `ym` Celery queues
-- **Three-layer ClickHouse warehouse**: `raw_*` → `stg_*` → `mrt_*` (61 versioned migrations with verified rollback scripts)
+- **Three-layer ClickHouse warehouse**: `raw_*` → `stg_*` → `mrt_*` (78 versioned migrations with verified rollback scripts)
 - **Git-like History Store (`/#/history`)**: append-only archive (`hist_objects`, `hist_commits`, `hist_refs`, `hist_changes`) of every product-card snapshot and every ingested raw row — inspect the exact state of any card or report at any Moscow timestamp
 - **PIM (`/#/pim`)**: product catalog, brands, categories, inline editing, and AI SEO description generator for WB, Ozon, and YM
 - **Integrations (`/#/integrations`)**: unified stock push endpoint (`POST /api/v1/integrations/stock/update`) for 1C / МойСклад (supporting YM `grouped` and `partner` warehouse modes) and HMAC-signed webhooks
@@ -305,7 +309,7 @@ BormoStats/
 ├── workers/            Celery app, beat schedule, tasks, SQL transforms and marts
 ├── collectors/         WB, Ozon, Yandex Market and competitor API clients, parsers, retry/circuit breaker
 ├── common/             Shared engines: article unit economics, P&L realization tax, finance mapping, XLSX parser
-├── warehouse/          ClickHouse migrations (0001–0061 with rollbacks) and reference DDL
+├── warehouse/          ClickHouse migrations (0001–0078 with rollbacks) and reference DDL
 ├── frontend/           React 19 SPA, Playwright E2E tests, unit tests, README screenshot generator
 ├── automation/         YAML rules engine and Telegram actions
 ├── browser_extension/  Competitor & SERP overlay for WB, Ozon, and Yandex Market product pages

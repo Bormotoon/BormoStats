@@ -5,6 +5,36 @@
 All notable changes to this project are documented here. The project follows
 [Semantic Versioning](https://semver.org/); database migrations are listed per release.
 
+## [1.8.0] — 2026-12-20
+
+**Mega-release: Operational RNP & Plan-Fact Pacing (Wave 1), Smart Ad Bidder v2 across WB/Ozon/YM (Wave 2), CFO Financial Suite with Cashflow/Balance/FIFO (Wave 3), plus TZ 2.0/3.0 Finance & Ads Parity (migrations `0068`–`0078`).**
+
+### Added
+
+- **Wave 1 — Operational RNP, Plan-Fact Pacing, Double ABC+GMROI & Hypotheses (migrations `0070`–`0072`):**
+  - **Sales Plans, Pacing & Daily RNP Pulse Matrix (`/#/rnp`, `/api/v1/rnp/*`):** pure pacing math (`common/rnp_math.py`), `/plans`, `/copy-previous`, `/autofill`, `/monitoring`, `/pulse` (daily SKU & account matrix with order-level and buyout-level ACOS/DRR), and 4-sheet XLSX export `/api/v1/rnp/export.xlsx`.
+  - **Double ABC (Revenue × Margin) + `ROI` & `GMROI` (`/#/abc-xyz`, `GET /api/v1/abc-xyz/export.xlsx`):** 11 additive columns on `mrt_abc_xyz_analysis` (revenue × margin classes with loss marker `D`, stock valuation, 60d COGS & net profit, `ROI`, `GMROI`, `gmroi_annualized`, turnover days) plus margin-drainer quick filters.
+  - **Before/After Funnel Comparison (`GET /api/v1/funnel/compare`):** compare any two periods with absolute and percentage deltas across funnel steps and linked product hypotheses on `Funnel` and `OzonFunnel`.
+  - **Product Hypotheses & Notes Journal (`/api/v1/notes`, `/api/v1/notes/timeline`):** `dim_product_notes` (including `ab_hold_enabled` hook for Bidder v2) overlaid on Ads, Funnel, and RNP views.
+  - **SKU-level External Ads & Self-Buyouts (`/api/v1/adjustments`, CSV/XLSX bulk import):** `dim_sku_adjustment` integrated into `ArticleEconomicsService`, `DailyPnlService`, and `PnlService`, splitting `organic_revenue_rub` and `self_buyout_revenue_rub` without double-counting and preserving exact cent-level parity when no adjustments exist.
+- **Wave 2 — Smart Ad Bidder v2 across WB, Ozon & Yandex Market (migrations `0073`–`0075`):**
+  - **Deterministic Algorithmic Core (`common/bidder_engine.py`, `bidder_forecast.py`, `bidder_clusters.py`):** adaptive windows `(7, 14, 30, 60, 90)` + Bayesian CTR/CR smoothing, hierarchical `DRR → CPO` controller grounded in actual order value and unit margin, RNP plan pacing (`resolve CPO`), 7×24 schedules, `standby_bid`, out-of-stock turnover guard, `A/B Hold` mode, and `FULL/PFO/GAP` cluster lifecycle with auto-minus rules, cooldowns, and protective pauses.
+  - **3-Marketplace Write Adapters & Browser Extension v1.4.0:** new `OzonAdsActionsClient` (Ozon Performance CPC/CPM bids, daily budget, pause/resume), extended WB cluster/minus-phrase client (`wb_ad_clusters_daily`), YM boost % parity; `browser_extension` v1.4.0 separating `organic_position` vs `ad_position` and competitor SERP positions (`raw_serp_positions`).
+  - **Explainable Decision Memory & Bidder v2 UI (`/#/bidder`, `fct_bidder_decisions`):** full `reason_code`/`reason_human` & metrics snapshots, `dry_run=true` default, kill switch, strategy builder, 7×24 schedule grid, cluster table, decision timeline, and `A/B Hold` badges.
+- **Wave 3 — CFO Financial Suite (migrations `0076`–`0078`, `Owner`/`Admin` RBAC):**
+  - **Batch Landed Cost / FIFO / Weighted Avg (`/api/v1/supplies`, tab in `#/stocks`):** `dim_supply_batch`, `common/cogs_resolver.py` (`flat` default for 100% backward compatibility, plus `fifo` and `weighted_avg` with return restoration and `BormoBridge` sync with BormoSklad).
+  - **Cashflow (DDS), Payment Calendar & Loans (`/#/cashflow`, `/api/v1/cashflow/*`, `workers/app/tasks/cashflow.py`):** cash accounts (`dim_cash_account`), ledger with automatic WB/Ozon/YM payout sync and CSV/1C import, 30/60/90-day cash projection with **cash-gap detection** and Telegram alerts, and loan/investment schedules (`common/financing_math.py`: interest booked to P&L, principal + interest booked to Cashflow).
+  - **Management Balance Sheet (`/#/balance`, `/api/v1/balance/*`):** consolidated assets (cash + WB/Ozon/YM receivables + inventory at landed cost across MP warehouses, own stock, and in-transit), liabilities (loans + accrued unpaid taxes/VAT), equity, 12m EBITDA, capitalization (`k × EBITDA`), team efficiency KPIs, and multi-sheet XLSX export.
+- **TZ 2.0/3.0 Finance & Ads Parity (migrations `0068`–`0069`):**
+  - YM bank payment orders & agent reports (`0068`), non-sale order and return bonus fixes, `recognition_mode` (`operations` / `delivery`), multi-sheet Economics export with `Operations` sheet, and upgraded Finance summary.
+  - Business-wide shows-boost dual datasets & shop/campaign services split (`0069`), `AdsService` overview, 6-sheet Ads XLSX export, null-safe DRR, and multi-tab Ads view with full WB / Ozon / YM parity.
+
+### Changed & Fixed
+
+- **Strict 4-mode parity (`wb`, `ozon`, `ym`, combined `all`):** enforced across all new and updated APIs, UI views, and XLSX exports with zero single-marketplace terminology leaks; platform-unique mechanics return `null` / `—` / `"N/A"`.
+- **Guided tours & E2E:** expanded interactive tours to all 27 pages and added Playwright specs `rnp-wave1.spec.js`, `bidder-v2.spec.js`, and `finance-wave3.spec.js` (28 E2E scenarios).
+- **Code quality & test stabilization:** fixed `mypy` strict errors in `finance_ym_service.py` (0 errors across 233 files), stabilized `test_history_store.py`, `test_ym_multi_campaign_workers.py`, `test_ym_ads_acceptance.py`, and `smoke.spec.js`, formatted all 458 Python files with `ruff`, and git-ignored `docs/collaborators`.
+
 ## [1.7.5] — 2026-12-16
 
 **End-to-end fulfillment model slice (`FBO/FBW/FBY` | `FBS` | `DBS/rFBS`), Yandex Market multi-Campaign ID (#128), WB/Ozon seller warehouses, and Unit Economics v2.**
