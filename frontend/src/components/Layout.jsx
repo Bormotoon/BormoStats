@@ -12,6 +12,7 @@ import {
   ChartLineUp, ShoppingCart, Warehouse, Funnel, Megaphone, ClipboardText,
   Target, Drop, ListChecks, ShieldCheck, Monitor, CurrencyCircleDollar, CurrencyRub, Tag, ChartBar, ChartPie,
   Gear, List, ArrowClockwise, ArrowSquareOut, Translate, Notepad, Plugs, Wallet, ClockCounterClockwise, Storefront, ChatCircleText,
+  Bank, Scales,
 } from "@phosphor-icons/react";
 
 const NAV_ITEMS = [
@@ -20,6 +21,8 @@ const NAV_ITEMS = [
   { id: "dashboard", icon: ChartLineUp },
   { id: "sales", icon: ShoppingCart },
   { id: "finance", icon: Wallet },
+  { id: "cashflow", icon: Bank },
+  { id: "balance", icon: Scales },
   { id: "stocks", icon: Warehouse },
   { id: "funnel", icon: Funnel },
   { id: "ads", icon: Megaphone },
@@ -43,6 +46,8 @@ const NAV_ITEMS = [
 
 // pages served by /api/v1/admin, which only the platform master key may call
 const PLATFORM_ONLY = new Set(["watermarks", "taskRuns", "adminActions"]);
+// financial director sections restricted to organization Owner / Admin (hidden from Manager, Analyst, Viewer)
+const ADMIN_ONLY = new Set(["cashflow", "balance"]);
 
 const GLOBAL_FILTER_KEYS = ["dateFrom", "dateTo", "marketplace", "accountId"];
 
@@ -52,6 +57,7 @@ export default function Layout({ children, onReload, onRestoreHelp }) {
   const [searchParams] = useSearchParams();
   const currentPath = location.pathname.replace(/^\/+/, "").split("/")[0] || "dashboard";
   const [platformAdmin, setPlatformAdmin] = useState(false);
+  const [adminOrOwner, setAdminOrOwner] = useState(false);
   const [shopName, setShopName] = useState("");
   const [skladUrl, setSkladUrl] = useState("");
   const { t, lang, setLang } = useI18n();
@@ -69,10 +75,16 @@ export default function Layout({ children, onReload, onRestoreHelp }) {
   useEffect(() => {
     getCurrentPrincipal()
       .then((me) => {
-        setPlatformAdmin(me?.auth_method === "admin_key");
+        const isMaster = me?.auth_method === "admin_key";
+        const role = String(me?.role || "").toLowerCase();
+        setPlatformAdmin(isMaster);
+        setAdminOrOwner(isMaster || role === "owner" || role === "admin");
         setShopName(me?.organization_name || "");
       })
-      .catch(() => setPlatformAdmin(false));
+      .catch(() => {
+        setPlatformAdmin(false);
+        setAdminOrOwner(false);
+      });
     // the settings panel renames the shop
     const onRename = (e) => setShopName(e.detail || "");
     window.addEventListener(SHOP_RENAMED_EVENT, onRename);
@@ -127,7 +139,11 @@ export default function Layout({ children, onReload, onRestoreHelp }) {
         </div>
 
         <nav className="min-h-20 flex-1 overflow-y-auto overscroll-contain px-2 py-3 space-y-0.5">
-          {NAV_ITEMS.filter((item) => platformAdmin || !PLATFORM_ONLY.has(item.id)).map((item) => {
+          {NAV_ITEMS.filter(
+            (item) =>
+              (platformAdmin || !PLATFORM_ONLY.has(item.id)) &&
+              (adminOrOwner || !ADMIN_ONLY.has(item.id))
+          ).map((item) => {
             const Icon = item.icon;
             const isActive = currentPath === item.id;
             return (

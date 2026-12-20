@@ -418,7 +418,7 @@ test("question mark opens the tour menu outside inputs and completed tours persi
   await page.keyboard.press("?");
   const menu = page.getByRole("group", { name: "Продажи" });
   await expect(menu).toBeVisible();
-  await expect(menu).toContainText("Пройдено: 0 из 25");
+  await expect(menu).toContainText("Пройдено: 0 из 27");
   await menu.getByRole("button", { name: "Пройти обучение по странице" }).click();
 
   for (let i = 0; i < 20; i++) {
@@ -429,16 +429,16 @@ test("question mark opens the tour menu outside inputs and completed tours persi
   }
 
   await page.getByRole("button", { name: "Пройти обучение", exact: true }).click();
-  await expect(menu).toContainText("Пройдено: 1 из 25");
+  await expect(menu).toContainText("Пройдено: 1 из 27");
   await expect(menu).toContainText("Пройдено");
   await expect(menu.getByRole("button", { name: "Пройти ещё раз" })).toBeVisible();
 
   await page.reload();
   await page.getByRole("button", { name: "Пройти обучение", exact: true }).click();
-  await expect(menu).toContainText("Пройдено: 1 из 25");
+  await expect(menu).toContainText("Пройдено: 1 из 27");
 
   await menu.getByRole("button", { name: "Сбросить" }).click();
-  await expect(menu).toContainText("Пройдено: 0 из 25");
+  await expect(menu).toContainText("Пройдено: 0 из 27");
   await expect(menu.getByRole("button", { name: "Пройти обучение по странице" })).toBeVisible();
 });
 

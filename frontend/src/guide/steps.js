@@ -56,6 +56,20 @@ const pages = {
     ["chart", "Начисления на графике", "Наведите указатель на день, чтобы увидеть сумму после удержаний.", "Daily accruals", "Hover over a day to see the amount after deductions."],
     ["daily", "Сверка за день", "Найдите нужную дату и сравните начисления, удержания и выплаты по одному кабинету.", "Daily reconciliation", "Find a date and compare accruals, deductions and payouts for one account."],
   ],
+  cashflow: [
+    ["title", "ДДС и платёжный календарь", "Отслеживайте движение денег по месяцам, ведите журнал операций, прогнозируйте кассовые разрывы и учитывайте займы.", "Cashflow & Payment Calendar", "Track monthly cash movements, maintain the operations ledger, forecast cash gaps, and manage financing instruments."],
+    ["tabs", "Четыре раздела ДДС", "Переключайтесь между отчётом по месяцам, журналом операций с импортом выписок, платёжным календарём на 30/60/90 дней и займами.", "Four cashflow sections", "Switch between monthly DDS, operations ledger with statement import, 30/60/90-day payment calendar, and loans."],
+    ["sync-payouts", "Автовыплаты площадок", "Загружайте фактические выплаты маркетплейсов в журнал с автоматической защитой от дублей.", "Sync marketplace payouts", "Import actual marketplace payouts into the ledger with automatic duplicate protection."],
+    ["cash-gap-alert", "Контроль кассовых разрывов", "На вкладке календаря система заранее подсветит дни с отрицательным остатком денежных средств.", "Cash gap alerts", "On the calendar tab, the system highlights projected days with negative cash balances in advance."],
+    ["excel", "Многолистовой экспорт", "Выгрузите ДДС по месяцам, журнал операций, платёжный календарь и займы в один файл XLSX.", "Multi-sheet export", "Export monthly cashflow, operations ledger, payment calendar, and loans into a single XLSX workbook."],
+  ],
+  balance: [
+    ["title", "Управленческий баланс", "Оценивайте активы, обязательства, собственный капитал, капитализацию бизнеса и ключевые показатели команды на выбранную дату.", "Management Balance Sheet", "Evaluate assets, liabilities, owner's equity, business valuation, and team KPIs as of the selected date."],
+    account,
+    ["summary", "Капитал и капитализация", "Сверху отображаются собственный капитал, его динамика MoM, оценка стоимости бизнеса по EBITDA, кредитная нагрузка и KPI на сотрудника.", "Equity and valuation", "The top cards show owner's equity, MoM growth, EBITDA-based valuation, debt-to-assets ratio, and per-employee KPIs."],
+    ["balance-reconciliation", "Сверка P&L ↔ ДДС ↔ Баланс", "Проверьте равенство активов пассивам и капиталу, сверку денежных остатков и мост между прибылью и операционным ДДС.", "P&L ↔ DDS ↔ Balance check", "Verify that assets equal liabilities plus equity, cash matches the ledger, and net profit reconciles with operating cashflow."],
+    ["save-snapshot", "Снимки по месяцам", "Сохраняйте снимок баланса, чтобы отслеживать динамику собственного капитала от месяца к месяцу.", "Monthly snapshots", "Save a balance sheet snapshot to track month-over-month equity growth."],
+  ],
 stocks: [
     ["title", "Что пора пополнить", "Здесь показан последний снимок запасов. Сначала сравните склады, затем найдите товары, которых осталось мало.", "What to replenish", "This is the latest stock snapshot. Compare warehouses, then find items running low."],
     ["summary", "Сколько единиц доступно", "Сравните общий остаток с количеством на каждой площадке. Один артикул может храниться на нескольких складах.", "Available units", "Compare totals by marketplace. One product may be stored in several warehouses."],
@@ -133,13 +147,13 @@ login: [
     ["star", "Создайте заготовку", "Выберите число звёзд и добавьте текст. Сохранённые варианты можно изменить или удалить здесь же.", "Write a template", "Choose a star rating and add a message. Edit or remove saved replies here."],
   ],
   bidder: [
-    ["title", "Ставки на рекламу", "У каждой кампании свои параметры. Для начала возьмите одну и проверьте правило в симуляции. Для Ozon доступен просмотр.", "Ad bids", "Start with a single campaign in simulation mode. Ozon campaigns are read-only."],
+    ["title", "Автобиддер v2", "Управляйте ставками в простом режиме (фиксированная ставка) или переключитесь в «Профи» для стратегий по ДРР, CPO, позициям, расписания 7×24 и памяти решений.", "Ad Bidder v2", "Manage bids in Simple mode (fixed bid) or switch to Pro for DRR, CPO, positional strategies, 7×24 schedules, and decision memory."],
     ["accounts", "Кабинет", "Выберите рекламный кабинет, в котором запущена кампания.", "Account", "Pick the ad account running this campaign."],
-    ["campaign", "Проверьте кампанию", "Сверьте название, площадку и текущий статус. У разных кампаний могут быть похожие названия.", "Check the campaign", "Check its name, marketplace and status before changing bids."],
-    ["article", "Товар для правила", "Укажите код товара на площадке. Проверьте его до сохранения правила.", "Product ID", "Enter and verify the marketplace product ID before saving."],
-    ["bid", "Целевая ставка", "CPM — цена тысячи показов. Для Маркета задайте процент буста. Изменения ползунка сохраняются, когда вы его отпускаете.", "Target bid", "CPM means cost per thousand impressions. Market uses a boost percentage. Release the slider to save."],
+    ["campaign", "Проверьте кампанию", "Сверьте название, площадку, статус, режим ставок и активные защитные ограничения.", "Check the campaign", "Check its name, marketplace, status, bid mode, and active safety guards."],
+    ["article", "Товар для правила", "Укажите артикул или SKU продавца на выбранной площадке до сохранения правила.", "Product ID", "Enter and verify the marketplace product ID or seller SKU before saving."],
+    ["bid", "Целевая ставка", "Укажите целевую ставку в рублях (CPM/CPC) или процентах буста для Яндекс Маркета. Изменения ползунка сохраняются, когда вы его отпускаете.", "Target bid", "Set the target bid in RUB (CPM/CPC) or boost percentage for Yandex Market. Release the slider to save."],
     ["max", "Верхняя граница", "Установите сумму или процент, выше которых ставка подниматься не должна.", "Maximum bid", "Set the highest permitted amount or percentage."],
-    ["position", "Желаемая позиция", "Выберите место, к которому стремитесь в выдаче. Учитывайте ограничение максимальной ставки.", "Target position", "Set the desired ranking while keeping the maximum bid in mind."],
+    ["position", "Желаемая позиция", "Выберите место, к которому стремитесь в выдаче на поддерживаемых площадках. Учитывайте ограничение максимальной ставки.", "Target position", "Set the desired ranking on supported marketplaces while keeping the maximum bid in mind."],
     dry,
     ["delete", "Удаление правила", "Корзина удаляет правило для выбранной кампании. Если хотите только проверить расчёты, используйте симуляцию.", "Remove rule", "The bin removes the rule for this campaign. Use simulation to test calculations."],
     log,
@@ -271,7 +285,7 @@ export function pageSteps(page) {
   if (!entries) return [];
   const [intro, ...specific] = entries;
   if (page === "login") return [intro, ...specific];
-  const global = ["rnp", "dashboard", "sales", "economics", "finance", "stocks", "funnel", "ads", "reviews", "kpis", "pnl", "taxes", "abcXyz", "salesMonthly", "pim", "integrations"];
+  const global = ["rnp", "dashboard", "sales", "economics", "finance", "cashflow", "stocks", "funnel", "ads", "reviews", "kpis", "pnl", "taxes", "abcXyz", "salesMonthly", "pim", "integrations"];
   const controls = global.includes(page) ? [account, period] : [];
   const tableHelp = specific.some(([anchor]) => anchor === "table") ? [] : [table];
   return [intro, ...controls, ...specific, empty, ...tableHelp, excel, more, freshness, warehouse, toolbar, settings, ...preferences];

@@ -16,6 +16,8 @@ import PnL from "./pages/PnL.jsx";
 import Economics from "./pages/Economics.jsx";
 import Rnp from "./pages/Rnp.jsx";
 import Finance from "./pages/Finance.jsx";
+import Cashflow from "./pages/Cashflow.jsx";
+import Balance from "./pages/Balance.jsx";
 import History from "./pages/History.jsx";
 import Login from "./pages/Login.jsx";
 import Repricer from "./pages/Repricer.jsx";
@@ -40,6 +42,8 @@ const PAGES = {
   dashboard: Dashboard,
   sales: Sales,
   finance: Finance,
+  cashflow: Cashflow,
+  balance: Balance,
   history: History,
   stocks: Stocks,
   funnel: Funnel,

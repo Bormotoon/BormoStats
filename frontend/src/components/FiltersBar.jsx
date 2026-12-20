@@ -10,6 +10,7 @@ const PERIOD_PAGES = new Set([
   "dashboard",
   "sales",
   "finance",
+  "cashflow",
   "funnel",
   "ads",
   "economics",

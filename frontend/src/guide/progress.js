@@ -6,6 +6,8 @@ export const TOUR_PAGES = [
   "sales",
   "economics",
   "finance",
+  "cashflow",
+  "balance",
   "stocks",
   "funnel",
   "ads",
