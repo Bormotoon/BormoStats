@@ -17,8 +17,19 @@ import httpx
 
 from collectors.common.http_client import CircuitOpenError, JsonHttpClient
 from collectors.ozon import endpoints as ozon_endpoints
+from collectors.ozon.performance_actions import OzonAdsActionsClient as OzonAdsActionsClient
 from collectors.wb import endpoints as wb_endpoints
 from collectors.ym import endpoints as ym_endpoints
+
+__all__ = [
+    "OZON_STOCKS_BATCH",
+    "WB_BIDS_BATCH",
+    "ActionResult",
+    "OzonActionsClient",
+    "OzonAdsActionsClient",
+    "WbActionsClient",
+    "YmActionsClient",
+]
 
 OZON_STOCKS_BATCH = 100
 WB_BIDS_BATCH = 50
@@ -145,6 +156,69 @@ class WbActionsClient:
         except Exception as exc:
             return ActionResult.failure(exc)
         return ActionResult.success(None, status_code=204)
+
+    def set_minus_phrases(
+        self,
+        advert_id: int,
+        phrases: Sequence[str],
+        *,
+        campaign_type: str = "auto",
+    ) -> ActionResult:
+        """Update excluded (minus) search phrases for an auto or search WB campaign."""
+        if advert_id <= 0:
+            return ActionResult.failure(ValueError("advert_id must be positive"))
+        normalized_type = str(campaign_type or "").strip().lower()
+        if normalized_type == "auto":
+            path = wb_endpoints.ADVERT_AUTO_SET_EXCLUDED_PATH
+        elif normalized_type == "search":
+            path = wb_endpoints.ADVERT_SEARCH_SET_EXCLUDED_PATH
+        else:
+            return ActionResult(
+                ok=False,
+                status_code=400,
+                body=f"unsupported: campaign_type={campaign_type}",
+            )
+        cleaned = list(
+            dict.fromkeys(str(phrase).strip() for phrase in phrases if str(phrase).strip())
+        )
+        try:
+            payload = self._advert.post(
+                path,
+                headers={"Authorization": self._promotion_token},
+                params={"id": advert_id},
+                json={"excluded": cleaned},
+            )
+        except Exception as exc:
+            return ActionResult.failure(exc)
+        return ActionResult.success(payload)
+
+    def pause_campaign(self, advert_id: int) -> ActionResult:
+        """Pause a WB promotion campaign via ``GET /adv/v0/pause``."""
+        if advert_id <= 0:
+            return ActionResult.failure(ValueError("advert_id must be positive"))
+        try:
+            payload = self._advert.get(
+                wb_endpoints.ADVERT_PAUSE_PATH,
+                headers={"Authorization": self._promotion_token},
+                params={"id": advert_id},
+            )
+        except Exception as exc:
+            return ActionResult.failure(exc)
+        return ActionResult.success(payload)
+
+    def start_campaign(self, advert_id: int) -> ActionResult:
+        """Start/resume a WB promotion campaign via ``GET /adv/v0/start``."""
+        if advert_id <= 0:
+            return ActionResult.failure(ValueError("advert_id must be positive"))
+        try:
+            payload = self._advert.get(
+                wb_endpoints.ADVERT_START_PATH,
+                headers={"Authorization": self._promotion_token},
+                params={"id": advert_id},
+            )
+        except Exception as exc:
+            return ActionResult.failure(exc)
+        return ActionResult.success(payload)
 
 
 class OzonActionsClient:
@@ -362,6 +436,41 @@ class YmActionsClient:
         except Exception as exc:
             return ActionResult.failure(exc)
         return _ym_result(payload)
+
+    def pause_campaign(self, campaign_id: str | int = "") -> ActionResult:
+        """YM Partner API does not support pausing ad campaigns."""
+        return ActionResult(
+            ok=False,
+            status_code=0,
+            body=(
+                "unsupported: Yandex Market Partner API does not support pausing ad campaigns"
+                + (f" (campaign_id={campaign_id})" if str(campaign_id).strip() else "")
+            ),
+        )
+
+    def start_campaign(self, campaign_id: str | int = "") -> ActionResult:
+        """YM Partner API does not support starting ad campaigns."""
+        return ActionResult(
+            ok=False,
+            status_code=0,
+            body=(
+                "unsupported: Yandex Market Partner API does not support starting ad campaigns"
+                + (f" (campaign_id={campaign_id})" if str(campaign_id).strip() else "")
+            ),
+        )
+
+    def set_minus_phrases(
+        self, campaign_id: str | int = "", phrases: Sequence[str] = (), **_: Any
+    ) -> ActionResult:
+        """YM Partner API does not support search minus phrases."""
+        return ActionResult(
+            ok=False,
+            status_code=0,
+            body=(
+                "unsupported: Yandex Market Partner API does not support search minus phrases"
+                + (f" (campaign_id={campaign_id})" if str(campaign_id).strip() else "")
+            ),
+        )
 
 
 def _ym_result(payload: Any) -> ActionResult:

@@ -100,3 +100,56 @@ test("preserves Yandex marketplace for root host, positions and overlay", async 
   await dispatch({ v: 1, type: "product_overlay", data: { marketplace: "ym", product_id: 123 } }, sender);
   assert.match(fetchCalls[1].url, /\/product\/ym\/123$/);
 });
+
+test("forwards v1.4.0 SERP organic/ad/competitor fields when present and keeps v1.3.0 payloads clean", async () => {
+  const manifest = JSON.parse(source("manifest.json"));
+  assert.equal(manifest.version, "1.4.0");
+
+  const { dispatch, fetchCalls } = loadBackground({ storage: configured });
+  const sender = { id: "ext-id", tab: { id: 1 }, url: "https://www.ozon.ru/search/?text=mug" };
+  const result = await dispatch(
+    {
+      v: 1,
+      type: "serp_positions",
+      data: [
+        {
+          marketplace: "ozon",
+          keyword: "mug",
+          product_id: 555,
+          position: 3,
+          organic_position: null,
+          ad_position: 1,
+          is_promoted: true,
+          competitor_positions: [
+            { product_id: 111, position: 1, organic_position: 1, is_promoted: false },
+            { product_id: "bad", position: 2 },
+          ],
+        },
+        {
+          marketplace: "wb",
+          keyword: "mug",
+          product_id: 777,
+          position: 4,
+        },
+      ],
+    },
+    sender,
+  );
+  assert.equal(result.ok, true);
+  const body = JSON.parse(fetchCalls[0].init.body);
+  assert.equal(body.length, 2);
+  assert.equal(body[0].ad_position, 1);
+  assert.equal(body[0].is_promoted, true);
+  assert.equal(Object.hasOwn(body[0], "organic_position"), false);
+  assert.deepEqual(body[0].competitor_positions, [
+    { product_id: 111, position: 1, organic_position: 1, is_promoted: false },
+  ]);
+  // v1.3.0 item without optional fields remains clean
+  assert.deepEqual(body[1], {
+    account_id: "shop-1",
+    marketplace: "wb",
+    keyword: "mug",
+    product_id: 777,
+    position: 4,
+  });
+});
