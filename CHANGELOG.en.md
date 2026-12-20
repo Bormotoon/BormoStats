@@ -26,14 +26,21 @@ All notable changes to this project are documented here. The project follows
   - **Cashflow (DDS), Payment Calendar & Loans (`/#/cashflow`, `/api/v1/cashflow/*`, `workers/app/tasks/cashflow.py`):** cash accounts (`dim_cash_account`), ledger with automatic WB/Ozon/YM payout sync and CSV/1C import, 30/60/90-day cash projection with **cash-gap detection** and Telegram alerts, and loan/investment schedules (`common/financing_math.py`: interest booked to P&L, principal + interest booked to Cashflow).
   - **Management Balance Sheet (`/#/balance`, `/api/v1/balance/*`):** consolidated assets (cash + WB/Ozon/YM receivables + inventory at landed cost across MP warehouses, own stock, and in-transit), liabilities (loans + accrued unpaid taxes/VAT), equity, 12m EBITDA, capitalization (`k × EBITDA`), team efficiency KPIs, and multi-sheet XLSX export.
 - **TZ 2.0/3.0 Finance & Ads Parity (migrations `0068`–`0069`):**
-  - YM bank payment orders & agent reports (`0068`), non-sale order and return bonus fixes, `recognition_mode` (`operations` / `delivery`), multi-sheet Economics export with `Operations` sheet, and upgraded Finance summary.
-  - Business-wide shows-boost dual datasets & shop/campaign services split (`0069`), `AdsService` overview, 6-sheet Ads XLSX export, null-safe DRR, and multi-tab Ads view with full WB / Ozon / YM parity.
+  - YM bank payment orders, bank-order deduplication & agent reports (`0068`), 3-marketplace empty-finance guards (`empty_*_with_sales`), non-sale order & return bonus fixes, `recognition_mode` (`operations` / `delivery`), multi-sheet Economics export with `Operations` sheet, and upgraded Finance summary.
+  - Business-wide shows-boost dual datasets & shop/campaign services split (`0069`), `AdsService` overview, 6-sheet Ads XLSX export, null-safe DRR, multi-tab Ads view with full WB / Ozon / YM parity, and TZ 2.0/3.0 acceptance suites.
 
 ### Changed & Fixed
 
+- **Yandex Market & Migrations:**
+  - Validated united-netting CSV exports and preserved bonus transaction identity (#138).
+  - Fixed migration `0067` rollback aggregation and YM worker edge cases.
 - **Strict 4-mode parity (`wb`, `ozon`, `ym`, combined `all`):** enforced across all new and updated APIs, UI views, and XLSX exports with zero single-marketplace terminology leaks; platform-unique mechanics return `null` / `—` / `"N/A"`.
 - **Guided tours & E2E:** expanded interactive tours to all 27 pages and added Playwright specs `rnp-wave1.spec.js`, `bidder-v2.spec.js`, and `finance-wave3.spec.js` (28 E2E scenarios).
-- **Code quality & test stabilization:** fixed `mypy` strict errors in `finance_ym_service.py` (0 errors across 233 files), stabilized `test_history_store.py`, `test_ym_multi_campaign_workers.py`, `test_ym_ads_acceptance.py`, and `smoke.spec.js`, formatted all 458 Python files with `ruff`, and git-ignored `docs/collaborators`.
+- **Security, Dependencies & Infrastructure:**
+  - Waived `CVE-2026-147483` pending the upstream Python 3.16 fix.
+  - Updated dependencies and container images: `lucide-react` `0.460.0 → 1.93.0` (#135), `frontend-minor` (#134), `python-minor` (#137), `docs-minor` Starlight (#136), `github/codeql-action/upload-sarif` (#129), `redis` `8.12.1 → 8.12.2` (#131), `nginx` (#130), and `python` base images for `backend` (#132) and `workers` (#133).
+  - Added external PR attribution rules and mandatory 3-marketplace parity policy; git-ignored `docs/collaborators`.
+- **Code quality & test stabilization:** fixed `mypy` strict errors in `finance_ym_service.py` and `article_economics_service.py` (0 errors across 233 files), stabilized `test_history_store.py`, `test_ym_multi_campaign_workers.py`, `test_ym_ads_acceptance.py`, and `smoke.spec.js`, and formatted all 459 Python files with `ruff`.
 
 ## [1.7.5] — 2026-12-16
 
