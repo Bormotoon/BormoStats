@@ -590,6 +590,7 @@ export default function Ads() {
           <div className="flex flex-wrap items-center gap-2">
             {showAttributionToggle && (
               <div
+                data-tour="attribution"
                 className="inline-flex rounded-full border border-[var(--color-outline-variant)] bg-[var(--color-surface-container)] p-0.5 text-xs"
                 role="group"
                 aria-label="Тип атрибуции"
@@ -621,6 +622,7 @@ export default function Ads() {
 
             <button
               type="button"
+              data-tour="excel"
               onClick={handleExportXlsx}
               disabled={exporting}
               className="inline-flex items-center gap-1.5 rounded-full border border-[var(--color-outline-variant)] px-3 py-1.5 text-xs font-medium text-[var(--color-on-surface)] hover:bg-[var(--color-surface-container)] disabled:opacity-50 focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--color-primary)]"
@@ -639,7 +641,7 @@ export default function Ads() {
 
         {/* Independent source status chips */}
         {sources.length > 0 && (
-          <div className="flex flex-wrap items-center gap-2 pt-1 border-t border-[var(--color-outline-variant)]/60">
+          <div data-tour="sources" className="flex flex-wrap items-center gap-2 pt-1 border-t border-[var(--color-outline-variant)]/60">
             {sources.map((src) => {
               const meta = normalizeStatus(src.status);
               const Icon = meta.icon;
@@ -802,7 +804,7 @@ export default function Ads() {
       </section>
 
       {/* Tabs */}
-      <div className="flex flex-wrap gap-1 border-b border-[var(--color-outline-variant)]" role="tablist" aria-label="Разделы рекламы">
+      <div data-tour="tabs" className="flex flex-wrap gap-1 border-b border-[var(--color-outline-variant)]" role="tablist" aria-label="Разделы рекламы">
         {TABS.map((tab) => {
           const active = activeTab === tab.id;
           return (

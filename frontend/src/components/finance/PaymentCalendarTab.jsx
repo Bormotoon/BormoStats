@@ -144,7 +144,7 @@ export default function PaymentCalendarTab({
     <div className="space-y-4">
       {/* Horizon controls & Loan toggle */}
       <section className="md3-card-elevated p-4 flex flex-wrap items-center justify-between gap-3">
-        <div className="flex flex-wrap items-center gap-2" role="group" aria-label={lang === "en" ? "Forecast horizon" : "Горизонт прогноза"}>
+        <div data-tour="calendar-horizon" className="flex flex-wrap items-center gap-2" role="group" aria-label={lang === "en" ? "Forecast horizon" : "Горизонт прогноза"}>
           {[30, 60, 90].map((days) => (
             <button
               key={days}

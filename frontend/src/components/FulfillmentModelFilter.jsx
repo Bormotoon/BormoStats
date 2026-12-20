@@ -67,6 +67,7 @@ export function FulfillmentModelFilter({ value, onChange, className = "" }) {
 
   return (
     <div
+      data-tour="fulfillment"
       className={`flex flex-wrap items-center gap-1.5 ${className}`.trim()}
       role="group"
       aria-label={t("columns.fulfillment_model")}

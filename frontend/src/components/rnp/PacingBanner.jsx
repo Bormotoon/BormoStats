@@ -275,14 +275,14 @@ export default function PacingBanner({ monitoring, loading, error, onGoToPlan })
       </section>
 
       {/* 3 windows: Yesterday / 7 days / Month MTD */}
-      <section className="grid grid-cols-1 lg:grid-cols-3 gap-4">
+      <section data-tour="windows" className="grid grid-cols-1 lg:grid-cols-3 gap-4">
         <WindowCard title="Вчера (опорный день)" win={monitoring.windows?.yesterday} />
         <WindowCard title="Последние 7 дней" win={monitoring.windows?.week} />
         <WindowCard title="С начала месяца (MTD)" win={monitoring.windows?.month} />
       </section>
 
       {/* SKU monitoring table */}
-      <section className="md3-card-elevated p-4 space-y-3">
+      <section data-tour="sku-monitoring" className="md3-card-elevated p-4 space-y-3">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <h3 className="text-sm font-bold text-[var(--color-on-surface)]">
             Мониторинг по SKU ({skuRows.length})

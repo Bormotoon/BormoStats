@@ -421,12 +421,12 @@ export default function Economics() {
       <button data-tour="columns" className={button} onClick={()=>setPicker(!picker)} aria-expanded={picker}>Столбцы · {visibleCols.length}/{ALL_ECONOMICS_COLUMNS.length}</button>
       <button data-tour="filters" className={button} onClick={()=>setFiltersOpen(!filtersOpen)} aria-pressed={filtersOpen}>Фильтры</button>
       <button data-tour="download" className={button} onClick={()=>exportView(false)} disabled={!data?.items?.length || exporting}>Скачать текущий вид в Excel</button>
-      <button className={button} onClick={()=>exportView(true)} disabled={!data?.items?.length || exporting}>{exporting ? 'Формирование Excel…' : 'Скачать полный Excel (CA/CB + расшифровка)'}</button>
+      <button data-tour="full-export" className={button} onClick={()=>exportView(true)} disabled={!data?.items?.length || exporting}>{exporting ? 'Формирование Excel…' : 'Скачать полный Excel (CA/CB + расшифровка)'}</button>
       <select aria-label="Версия расчёта" className="min-h-[40px] rounded-lg border px-2 py-1 text-sm" value={calcVersion} onChange={e=>setCalcVersion(e.target.value)}>
         <option value="v2">Расчёт: Новая версия (v2)</option>
         <option value="legacy">Расчёт: Прежняя версия (legacy)</option>
       </select>
-      <select aria-label="Режим признания" title="По операциям — по дате события; По доставке — полный жизненный цикл заказа" className="min-h-[40px] rounded-lg border px-2 py-1 text-sm" value={recognitionMode} onChange={e=>setRecognitionMode(e.target.value)}>
+      <select data-tour="recognition" aria-label="Режим признания" title="По операциям — по дате события; По доставке — полный жизненный цикл заказа" className="min-h-[40px] rounded-lg border px-2 py-1 text-sm" value={recognitionMode} onChange={e=>setRecognitionMode(e.target.value)}>
         <option value="operations">Признание: По операциям</option>
         <option value="delivery">Признание: По доставке</option>
       </select>

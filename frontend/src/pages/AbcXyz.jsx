@@ -135,7 +135,7 @@ export default function AbcXyz() {
       {/* Filter & Export Bar */}
       <section className="md3-card-elevated p-4 space-y-3">
         <div className="flex flex-wrap items-center justify-between gap-3">
-          <div className="flex flex-wrap items-center gap-2 text-xs">
+          <div data-tour="filters" className="flex flex-wrap items-center gap-2 text-xs">
             <Badge variant="default">
               {mp === "all" ? "Все площадки" : marketplaceName(mp)}
               {aid ? ` · ${aid}` : ""}

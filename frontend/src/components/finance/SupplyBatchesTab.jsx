@@ -427,7 +427,7 @@ export default function SupplyBatchesTab({
       <section className="md3-card-elevated p-4 space-y-3">
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div className="flex flex-wrap items-center gap-2">
-            <label className="inline-flex items-center gap-2 text-xs font-semibold text-[var(--color-on-surface)]">
+            <label data-tour="cogs-method" className="inline-flex items-center gap-2 text-xs font-semibold text-[var(--color-on-surface)]">
               <span>{str.cogsMethod}:</span>
               <select
                 aria-label={str.cogsMethod}

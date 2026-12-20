@@ -88,7 +88,7 @@ export default function CashflowMonthlyTab({ data, loading, error }) {
 
   return (
     <div className="space-y-4">
-      <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-3 tabular-nums">
+      <div data-tour="summary" className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-3 tabular-nums">
         <MetricCard label={str.openingCash} value={moneyFmt(opening)} />
         <MetricCard label={str.inflows} value={moneyFmt(inflows)} accent="success" />
         <MetricCard label={str.outflows} value={moneyFmt(outflows)} accent="error" />
@@ -101,7 +101,7 @@ export default function CashflowMonthlyTab({ data, loading, error }) {
       </div>
 
       {/* DDS Mathematical Identity + 3 Activities + Marketplace Breakdown */}
-      <div className="grid grid-cols-1 lg:grid-cols-3 gap-3">
+      <div data-tour="activities" className="grid grid-cols-1 lg:grid-cols-3 gap-3">
         <section className="md3-card-elevated p-4 space-y-2.5 lg:col-span-2">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <h3 className="text-sm font-semibold text-[var(--color-on-surface)] text-balance">

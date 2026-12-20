@@ -387,7 +387,7 @@ export default function Balance() {
           </div>
 
           {/* Assets vs Liabilities + Equity */}
-          <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+          <div data-tour="assets-liabilities" className="grid grid-cols-1 lg:grid-cols-2 gap-4">
             {/* Left: Assets */}
             <section className="md3-card-elevated p-4 space-y-2">
               <div className="flex items-center justify-between gap-2 pb-2 border-b border-[var(--color-outline-variant)]">

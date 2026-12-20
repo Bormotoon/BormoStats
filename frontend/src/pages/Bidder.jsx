@@ -355,7 +355,7 @@ export default function Bidder() {
       {/* Top Toolbar */}
       <section className="md3-card-elevated p-3.5 space-y-3">
         <div className="flex flex-wrap items-center justify-between gap-3">
-          <div className="flex flex-wrap items-center gap-1.5" role="tablist" aria-label={ru ? "Разделы биддера" : "Bidder sections"}>
+          <div data-tour="tabs" className="flex flex-wrap items-center gap-1.5" role="tablist" aria-label={ru ? "Разделы биддера" : "Bidder sections"}>
             {TABS.map((tab) => {
               const Icon = tab.icon;
               const active = activeTab === tab.id;
@@ -380,6 +380,7 @@ export default function Bidder() {
           </div>
 
           <div
+            data-tour="mode"
             role="group"
             aria-label={ru ? "Режим интерфейса биддера" : "Bidder interface mode"}
             className="inline-flex rounded-xl border border-[var(--color-outline-variant)] bg-[var(--color-surface-container-low)] p-0.5"
@@ -719,6 +720,7 @@ export default function Bidder() {
                       {rule && canSimulate && (
                         <button
                           type="button"
+                          data-tour="simulate"
                           disabled={isSimulating}
                           onClick={() => simulateRule(campaign, rule)}
                           className="inline-flex items-center gap-1.5 rounded-xl border border-[var(--color-outline-variant)] px-3 py-1.5 text-xs font-semibold text-[var(--color-on-surface)] hover:bg-[var(--color-surface-container)] active:scale-[0.96] transition-transform disabled:opacity-50"
