@@ -47,6 +47,8 @@ FULL_TO = date(2026, 12, 18)
 
 def _read_semicolon_csv(filename: str) -> list[dict[str, str]]:
     path = FIXTURES_DIR / filename
+    if not path.exists():
+        pytest.skip(f"External control fixture not present: {path}")
     with path.open("r", encoding="utf-8-sig", newline="") as f:
         return list(csv.DictReader(f, delimiter=";"))
 

@@ -511,9 +511,7 @@ class YmClient:
     ) -> dict[str, Any]:
         """Generate and fetch a shows-boost report returning BOTH campaigns and offers datasets."""
         sanitized_body: dict[str, Any] = {
-            k: body[k]
-            for k in ("businessId", "dateFrom", "dateTo", "attributionType")
-            if k in body
+            k: body[k] for k in ("businessId", "dateFrom", "dateTo", "attributionType") if k in body
         }
         if "attributionType" not in sanitized_body:
             sanitized_body["attributionType"] = "CLICKS"

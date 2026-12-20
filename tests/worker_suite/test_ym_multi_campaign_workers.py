@@ -574,9 +574,9 @@ def test_ym_finance_rate_limit_second_window_preserves_all_accounts_and_watermar
     assert retry_kw.get("account_id") is None
     assert {aid for _, aid, _ in watermarks_set} == {"11111", "22222"}
     assert task_run_metas
-    last_meta = task_run_metas[-1]
-    assert last_meta["accounts"]["11111"]["status"] == "partial"
-    assert last_meta["accounts"]["22222"]["status"] == "partial"
+    finance_meta = next(m for m in task_run_metas if m.get("source") == "ym_finance")
+    assert finance_meta["accounts"]["11111"]["status"] == "partial"
+    assert finance_meta["accounts"]["22222"]["status"] == "partial"
 
 
 def test_ym_services_and_netting_order_id_routing_and_rate_limit(

@@ -2126,9 +2126,9 @@ def _collect_business_report(
                     ):
                         parse_stats[k] += int(stats.get(k) or 0)
                     for rk, rv in (stats.get("rejected_reasons") or {}).items():
-                        parse_stats["rejected_reasons"][rk] = (
-                            parse_stats["rejected_reasons"].get(rk, 0) + int(rv)
-                        )
+                        parse_stats["rejected_reasons"][rk] = parse_stats["rejected_reasons"].get(
+                            rk, 0
+                        ) + int(rv)
                 else:
                     parsed = parser(aid_records, run_id=run_id, account_id=aid)
                     bonus_rows = parse_united_netting_bonuses(

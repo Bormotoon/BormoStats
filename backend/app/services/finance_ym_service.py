@@ -173,7 +173,7 @@ def _parse_json(raw: Any) -> dict[str, Any]:
     try:
         parsed = json.loads(raw)
         return parsed if isinstance(parsed, dict) else {}
-    except (TypeError, ValueError):
+    except TypeError, ValueError:
         return {}
 
 
@@ -254,7 +254,7 @@ def _iso_or_none(value: Any) -> str | None:
     if isinstance(value, datetime):
         if value.tzinfo is None:
             value = value.replace(tzinfo=UTC)
-        return value.astimezone(_MOSCOW_TZ).isoformat()
+        return str(value.astimezone(_MOSCOW_TZ).isoformat())
     if isinstance(value, date):
         return value.isoformat()
     text = str(value).strip()
@@ -296,8 +296,10 @@ def _classify_bonus_bucket(row: dict[str, Any]) -> str:
         return "return_accrual"
     if "баллы за скидку" in tx_src or b_status == "confirmed_accrual":
         return "confirmed_accrual"
-    if "возврат скидки" in tx_src or "возврат списания" in tx_type or (
-        "совместных акциях" in tx_src and amt > ZERO
+    if (
+        "возврат скидки" in tx_src
+        or "возврат списания" in tx_type
+        or ("совместных акциях" in tx_src and amt > ZERO)
     ):
         return "restoration"
     if "совместных акциях" in tx_src or b_status == "confirmed_netting":
@@ -594,9 +596,7 @@ class FinanceSummaryService:
                     if not any(tok in src for tok in ("finance", "netting", "accrual", "balance")):
                         continue
                     upd = row.get("updated_at")
-                    if isinstance(upd, datetime) and (
-                        last_complete is None or upd > last_complete
-                    ):
+                    if isinstance(upd, datetime) and (last_complete is None or upd > last_complete):
                         last_complete = upd
             except Exception:
                 pass
@@ -732,9 +732,7 @@ class FinanceSummaryService:
         lookahead_to = date_to + timedelta(days=_BANK_ORDER_LOOKAHEAD_DAYS)
         or_bo_clause = ""
         if "bank_order_date" in fin_cols:
-            or_bo_clause = (
-                " OR bank_order_date BETWEEN {date_from:Date} AND {date_to:Date}"
-            )
+            or_bo_clause = " OR bank_order_date BETWEEN {date_from:Date} AND {date_to:Date}"
         try:
             raw_rows = self._query_dicts(
                 f"SELECT {', '.join(query_cols)} FROM raw_ym_finance FINAL"
@@ -792,9 +790,11 @@ class FinanceSummaryService:
             contract = str(
                 r.get("contract_number") or _first_present(payload, _YM_CONTRACT_KEYS) or ""
             ).strip()
-            currency = str(
-                r.get("currency") or _first_present(payload, _YM_CURRENCY_KEYS) or "RUB"
-            ).strip().upper()
+            currency = (
+                str(r.get("currency") or _first_present(payload, _YM_CURRENCY_KEYS) or "RUB")
+                .strip()
+                .upper()
+            )
             dedupe_key = (biz_id, contract, bo_date.isoformat(), bo_id, currency)
 
             tx_id = str(r.get("transaction_id") or "")
@@ -905,9 +905,7 @@ class FinanceSummaryService:
             opening = _to_decimal_opt(r.get("opening_balance"))
             closing = _to_decimal_opt(r.get("closing_balance"))
             payout = _to_decimal_opt(r.get("payouts"))
-            entry = balances.setdefault(
-                aid, {"opening": None, "closing": None, "payouts": ZERO}
-            )
+            entry = balances.setdefault(aid, {"opening": None, "closing": None, "payouts": ZERO})
             if entry["opening"] is None and opening is not None:
                 entry["opening"] = opening
             if closing is not None:
@@ -1061,8 +1059,7 @@ class FinanceSummaryService:
                 )
             elif s_val == ZERO and b_val != ZERO:
                 reason = (
-                    "Списание/возврат бонусов проведены в другую дату "
-                    "относительно оказания услуги."
+                    "Списание/возврат бонусов проведены в другую дату относительно оказания услуги."
                 )
             else:
                 reason = "Частичное расхождение по дате/статусу зачёта бонусов."
@@ -1130,8 +1127,7 @@ class FinanceSummaryService:
                 "status": "Нет отчётов",
                 "months": [],
                 "note": (
-                    "Таблица raw_ym_agent_reports пока не инициализирована "
-                    "или отчёты не загружены."
+                    "Таблица raw_ym_agent_reports пока не инициализирована или отчёты не загружены."
                 ),
             }, 0
 
@@ -1464,9 +1460,7 @@ class FinanceSummaryService:
                 payout_known = True
         if ozon_accounts:
             if ozon_balances:
-                ozon_p_sum = sum(
-                    (b["payouts"] or ZERO for b in ozon_balances.values()), ZERO
-                )
+                ozon_p_sum = sum((b["payouts"] or ZERO for b in ozon_balances.values()), ZERO)
                 payouts_total = (payouts_total or ZERO) + ozon_p_sum
                 payout_known = True
             elif by_mp_mart_payouts.get("ozon") is not None:
@@ -1500,12 +1494,13 @@ class FinanceSummaryService:
                     closing_balance = sum(closings, ZERO)
                 elif debt_delta is not None:
                     closing_balance = opening_balance + debt_delta
-            elif by_mp_opening.get("ozon") is not None:
-                opening_balance = by_mp_opening["ozon"]
+            elif (ozon_open := by_mp_opening.get("ozon")) is not None:
+                opening_balance = ozon_open
+                ozon_close = by_mp_closing.get("ozon")
                 closing_balance = (
-                    by_mp_closing.get("ozon")
-                    if by_mp_closing.get("ozon") is not None
-                    else (opening_balance + debt_delta if debt_delta is not None else None)
+                    ozon_close
+                    if ozon_close is not None
+                    else (ozon_open + debt_delta if debt_delta is not None else None)
                 )
 
         # Bonuses & agent reconciliation (YM contour, explicit N/A for WB/Ozon).
@@ -1542,10 +1537,11 @@ class FinanceSummaryService:
         else:
             finance_status = "complete"
 
-        if mode == "bank_orders" and payouts_total is not None:
-            effective_net = payouts_total
-        else:
-            effective_net = net_accrued_total
+        effective_net: Decimal | None = (
+            payouts_total
+            if mode == "bank_orders" and payouts_total is not None
+            else net_accrued_total
+        )
 
         profit_before_tax = (
             self._compute_profit_before_tax(
@@ -1726,8 +1722,10 @@ class FinanceSummaryService:
                         pay_st = str(r.get("payment_status") or "")
                         contour, _ = classify_ym_netting_contour(tx_src, pay_st)
                         is_premia = _is_premia_row(tx_src, svc_type, svc_name, tx_type)
-                        cat = "premia" if is_premia else classify_ym_finance(
-                            tx_type, f"{svc_type} {svc_name}".strip()
+                        cat = (
+                            "premia"
+                            if is_premia
+                            else classify_ym_finance(tx_type, f"{svc_type} {svc_name}".strip())
                         )
                         participates = contour == "money" and cat not in {"payouts", "premia"}
                         amt = _to_decimal_opt(r.get("amount"))
@@ -1902,9 +1900,7 @@ class FinanceSummaryService:
                                     "sku": _normalize_str_id(r.get("offer_id") or r.get("sku")),
                                     "event_date": ev_date.isoformat() if ev_date else "",
                                     "category": str(r.get("service_group") or "other").lower(),
-                                    "source": str(
-                                        r.get("source") or "raw_ozon_accrual_snapshots"
-                                    ),
+                                    "source": str(r.get("source") or "raw_ozon_accrual_snapshots"),
                                     "status": "confirmed",
                                     **_money_fields("amount", amt),
                                     "bank_order_id": None,
