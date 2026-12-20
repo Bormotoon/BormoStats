@@ -288,3 +288,105 @@ def test_stocks_current_accepts_as_of_param(client: TestClient, as_role: Any) ->
     assert res.json()["as_of"] == "2026-10-15"
     _sql, params = ch.queries[-1]
     assert params["as_of"] == date(2026, 10, 15)
+
+
+def test_wave3_routes_registered_in_api_inventory() -> None:
+    paths = {path for _method, path in _api_routes()}
+    for expected in (
+        "/api/v1/supplies/batches",
+        "/api/v1/supplies/settings",
+        "/api/v1/cashflow/monthly",
+        "/api/v1/cashflow/operations",
+        "/api/v1/cashflow/loans",
+        "/api/v1/cashflow/calendar",
+        "/api/v1/cashflow/export.xlsx",
+        "/api/v1/balance",
+        "/api/v1/balance/snapshot",
+        "/api/v1/balance/history",
+        "/api/v1/balance/export.xlsx",
+    ):
+        assert expected in paths
+
+
+@pytest.mark.parametrize(
+    ("method", "path", "payload"),
+    [
+        ("GET", "/api/v1/cashflow/monthly", None),
+        ("GET", "/api/v1/cashflow/operations", None),
+        ("GET", "/api/v1/cashflow/loans", None),
+        ("GET", "/api/v1/cashflow/calendar", None),
+        ("GET", "/api/v1/cashflow/export.xlsx", None),
+        ("GET", "/api/v1/balance", None),
+        ("POST", "/api/v1/balance/snapshot", {}),
+        ("GET", "/api/v1/balance/history", None),
+        ("GET", "/api/v1/balance/export.xlsx", None),
+    ],
+)
+def test_wave3_cashflow_and_balance_admin_owner_only_rbac(
+    client: TestClient,
+    as_role: Any,
+    method: str,
+    path: str,
+    payload: dict[str, Any] | None,
+) -> None:
+    for denied_role in (OrgMemberRole.manager, OrgMemberRole.analyst, OrgMemberRole.viewer):
+        as_role(denied_role)
+        resp = client.request(
+            method,
+            path,
+            headers={"X-API-Key": "user-key"},
+            json=payload,
+        )
+        assert resp.status_code == 403, (denied_role, method, path, resp.text)
+
+    for allowed_role in (OrgMemberRole.owner, OrgMemberRole.admin):
+        as_role(allowed_role)
+        resp = client.request(
+            method,
+            path,
+            headers={"X-API-Key": "user-key"},
+            json=payload,
+        )
+        assert resp.status_code not in (401, 403), (allowed_role, method, path, resp.text)
+        assert resp.status_code == 200, (allowed_role, method, path, resp.text)
+
+
+@pytest.mark.parametrize(
+    ("method", "path", "payload"),
+    [
+        ("GET", "/api/v1/supplies/batches", None),
+        ("GET", "/api/v1/supplies/settings", None),
+        (
+            "POST",
+            "/api/v1/supplies/batches",
+            {"offer_id": "SKU-1", "batch_date": "2026-10-01", "qty_initial": 5},
+        ),
+        ("PUT", "/api/v1/supplies/settings", {"cogs_method": "flat"}),
+        ("PATCH", "/api/v1/supplies/batches/b1", {"qty_remaining": 3}),
+        ("DELETE", "/api/v1/supplies/batches/b1", None),
+    ],
+)
+def test_wave3_supplies_rbac_matrix(
+    client: TestClient,
+    as_role: Any,
+    method: str,
+    path: str,
+    payload: dict[str, Any] | None,
+) -> None:
+    for low_role in (OrgMemberRole.viewer, OrgMemberRole.analyst):
+        as_role(low_role)
+        resp = client.request(method, path, headers={"X-API-Key": "user-key"}, json=payload)
+        assert resp.status_code == 403, (low_role, method, path, resp.text)
+
+    as_role(OrgMemberRole.manager)
+    mgr_resp = client.request(method, path, headers={"X-API-Key": "user-key"}, json=payload)
+    if method == "GET":
+        assert mgr_resp.status_code not in (401, 403), (method, path, mgr_resp.text)
+        assert mgr_resp.status_code == 200
+    else:
+        assert mgr_resp.status_code == 403, (method, path, mgr_resp.text)
+
+    for admin_role in (OrgMemberRole.owner, OrgMemberRole.admin):
+        as_role(admin_role)
+        resp = client.request(method, path, headers={"X-API-Key": "user-key"}, json=payload)
+        assert resp.status_code not in (401, 403), (admin_role, method, path, resp.text)

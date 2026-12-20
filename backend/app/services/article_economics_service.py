@@ -14,6 +14,7 @@ from typing import Any
 
 import structlog
 from app.services.daily_pnl_service import DailyPnlService, allocate
+from app.services.supply_batch_service import SupplyBatchService
 from app.services.tenancy import filter_active_accounts
 from clickhouse_connect.driver import Client
 
@@ -24,6 +25,11 @@ from common.article_economics import (
     AccrualEconomics,
     metric_row,
     number,
+)
+from common.cogs_resolver import (
+    CogsResolutionResult,
+    InventoryEvent,
+    resolve_cogs_multi_sku,
 )
 from common.finance import classify_ym_finance, classify_ym_netting_contour
 from common.fulfillment import expand_fulfillment_filter, normalize_fulfillment_model
@@ -150,7 +156,11 @@ class ArticleEconomicsService:
         collect_operations: bool = False,
         fulfillment_model: str = "",
         recognition_mode: str = "operations",
+        cogs_method: str | None = None,
     ) -> dict[str, Any]:
+        resolved_cogs_method = SupplyBatchService(self.ch, self.org).resolve_cogs_method(
+            cogs_method
+        )
         allowed_models = expand_fulfillment_filter(fulfillment_model)
         sku_models: dict[tuple[str, str, str], set[str]] = defaultdict(set)
         excluded_unattributed_rub = ZERO
@@ -385,6 +395,8 @@ class ArticleEconomicsService:
         ozon_finance_rows_by_acc: dict[str, int] = defaultdict(int)
         ozon_sales_loaded_by_acc: set[str] = set()
         ozon_ads_loaded = False
+        ozon_cis_events: dict[tuple[str, str], list[tuple[date, str, Decimal]]] = defaultdict(list)
+        ozon_cis_seen: set[tuple[str, str, str]] = set()
         if ozon_accounts:
             ozon_params = {**params, "ozon_accounts": ozon_accounts}
             ozon_posting_models: dict[tuple[str, str], str] = {}
@@ -770,6 +782,17 @@ class ArticleEconomicsService:
                             ]
                         }
                         engines[("ozon", acc_str)].add_buyouts(day_val, p_line, mode=eaeu_mode)
+                        if resolved_cogs_method != "flat" and eaeu_mode != "exclude":
+                            for rec in parse_buyouts(p_line):
+                                ident = (rec["posting_number"], rec["sku"])
+                                if (
+                                    ident not in engines[("ozon", acc_str)].domestic_sales
+                                    and (acc_str, *ident) not in ozon_cis_seen
+                                ):
+                                    ozon_cis_seen.add((acc_str, *ident))
+                                    ozon_cis_events[(acc_str, rec["sku"])].append(
+                                        (day_val, rec["posting_number"], rec["quantity"])
+                                    )
                         sku_cards_fallback.setdefault(
                             ("ozon", str(sku_col).strip()),
                             {"offer_id": str(offer_col or ""), "title": str(title_col or "")},
@@ -790,6 +813,16 @@ class ArticleEconomicsService:
                     engines[("ozon", acc_str)].add_buyouts(day_val, payload, mode=eaeu_mode)
                     for record in parse_buyouts(payload):
                         sku_str = str(record["sku"])
+                        if resolved_cogs_method != "flat" and eaeu_mode != "exclude":
+                            ident = (record["posting_number"], sku_str)
+                            if (
+                                ident not in engines[("ozon", acc_str)].domestic_sales
+                                and (acc_str, *ident) not in ozon_cis_seen
+                            ):
+                                ozon_cis_seen.add((acc_str, *ident))
+                                ozon_cis_events[(acc_str, sku_str)].append(
+                                    (day_val, record["posting_number"], record["quantity"])
+                                )
                         sku_cards_fallback.setdefault(
                             ("ozon", sku_str),
                             {"offer_id": record["offer_id"], "title": record["title"]},
@@ -3090,7 +3123,7 @@ class ArticleEconomicsService:
                 any_tax_enabled = True
                 try:
                     daily_res = DailyPnlService(self.ch, self.org).build(
-                        date_from, date_to, mp, aid
+                        date_from, date_to, mp, aid, cogs_method="flat"
                     )
                     target_tax = sum((number(r["tax"]) for r in daily_res["items"]), ZERO)
                     if any(r.get("tax_status") == "estimated" for r in daily_res["items"]):
@@ -3294,6 +3327,151 @@ class ArticleEconomicsService:
             _ = engines[(a_mp, a_aid)].rows[a_sku]
 
         # 8. Assemble result rows
+        batch_results: dict[Any, CogsResolutionResult] = {}
+        has_supply_lots = False
+        if resolved_cogs_method in ("fifo", "weighted_avg"):
+            supply_lots = SupplyBatchService(self.ch, self.org).load_lots_for_period(date_to)
+            has_supply_lots = bool(supply_lots)
+            if has_supply_lots:
+                events_with_keys: list[tuple[Any, InventoryEvent]] = []
+                flat_costs_map: dict[Any, Decimal | None] = {}
+                for mp_k, aid_k in accounts:
+                    eng_k = engines[(mp_k, aid_k)]
+                    for sku_k, src_k in eng_k.rows.items():
+                        if sku_k == "unallocated":
+                            continue
+                        card_k = (
+                            cards.get((mp_k, aid_k, sku_k))
+                            or sku_cards_fallback.get((mp_k, sku_k))
+                            or all_cards_fallback.get(sku_k, {})
+                        )
+                        offer_k = card_k.get("offer_id") or f"SKU {sku_k}"
+                        flat_c = resolve_cost(mp_k, aid_k, offer_k, sku_k, on_day=date_to)
+                        if (
+                            flat_c == ZERO
+                            and offer_k not in confirmed_zero_offers
+                            and calc_version == "v2"
+                        ):
+                            flat_c = None
+                        dom_key = (mp_k, aid_k, sku_k, "dom")
+                        cis_key = (mp_k, aid_k, sku_k, "cis")
+                        flat_costs_map[dom_key] = flat_c
+                        flat_costs_map[cis_key] = flat_c
+
+                        dom_added = False
+                        for s_day_str, p_num, s_sku, s_qty in eng_k.sale_events:
+                            if s_sku != sku_k or s_qty == ZERO:
+                                continue
+                            ev_d = (
+                                date.fromisoformat(s_day_str) if len(s_day_str) == 10 else date_to
+                            )
+                            events_with_keys.append(
+                                (
+                                    dom_key,
+                                    InventoryEvent(
+                                        event_date=ev_d,
+                                        marketplace=mp_k,
+                                        account_id=aid_k,
+                                        product_id=sku_k,
+                                        offer_id=offer_k,
+                                        qty=s_qty,
+                                        is_return=False,
+                                        order_id=p_num,
+                                    ),
+                                )
+                            )
+                            dom_added = True
+                        for r_day_str, r_posting, r_sku, r_qty in eng_k.return_events:
+                            if r_sku != sku_k or r_qty == ZERO:
+                                continue
+                            ev_d = (
+                                date.fromisoformat(r_day_str) if len(r_day_str) == 10 else date_to
+                            )
+                            events_with_keys.append(
+                                (
+                                    dom_key,
+                                    InventoryEvent(
+                                        event_date=ev_d,
+                                        marketplace=mp_k,
+                                        account_id=aid_k,
+                                        product_id=sku_k,
+                                        offer_id=offer_k,
+                                        qty=abs(r_qty),
+                                        is_return=True,
+                                        order_id=r_posting,
+                                    ),
+                                )
+                            )
+                            dom_added = True
+
+                        cis_q_k = src_k.get("sales_cis", ZERO)
+                        cis_added = False
+                        if mp_k == "ozon" and cis_q_k != ZERO:
+                            cis_evs = ozon_cis_events.get((aid_k, sku_k), [])
+                            if cis_evs:
+                                for c_day, c_post, c_qty in cis_evs:
+                                    events_with_keys.append(
+                                        (
+                                            cis_key,
+                                            InventoryEvent(
+                                                event_date=c_day,
+                                                marketplace=mp_k,
+                                                account_id=aid_k,
+                                                product_id=sku_k,
+                                                offer_id=offer_k,
+                                                qty=abs(c_qty),
+                                                is_return=(c_qty < ZERO),
+                                                order_id=c_post,
+                                            ),
+                                        )
+                                    )
+                                    cis_added = True
+                            else:
+                                events_with_keys.append(
+                                    (
+                                        cis_key,
+                                        InventoryEvent(
+                                            event_date=date_to,
+                                            marketplace=mp_k,
+                                            account_id=aid_k,
+                                            product_id=sku_k,
+                                            offer_id=offer_k,
+                                            qty=abs(cis_q_k),
+                                            is_return=(cis_q_k < ZERO),
+                                            order_id="",
+                                        ),
+                                    )
+                                )
+                                cis_added = True
+
+                        units_k = (
+                            src_k.get("sales_qty", ZERO) + src_k.get("returns_qty", ZERO) + cis_q_k
+                        )
+                        if units_k != ZERO and not dom_added and not cis_added:
+                            events_with_keys.append(
+                                (
+                                    dom_key,
+                                    InventoryEvent(
+                                        event_date=date_to,
+                                        marketplace=mp_k,
+                                        account_id=aid_k,
+                                        product_id=sku_k,
+                                        offer_id=offer_k,
+                                        qty=abs(units_k),
+                                        is_return=(units_k < ZERO),
+                                        order_id="",
+                                    ),
+                                )
+                            )
+
+                if events_with_keys:
+                    batch_results = resolve_cogs_multi_sku(
+                        events_with_keys,
+                        supply_lots,
+                        method=resolved_cogs_method,
+                        flat_unit_costs=flat_costs_map,
+                    )
+
         items: list[dict[str, Any]] = []
         missing: list[str] = []
         missing_by_mp: dict[str, list[str]] = defaultdict(list)
@@ -3378,10 +3556,44 @@ class ArticleEconomicsService:
                 sku_sales = [e for e in mp_engine.sale_events if e[2] == sku]
                 sku_returns = [e for e in mp_engine.return_events if e[2] == sku]
                 unlinked_return = False
+                eaeu_cogs_override: Decimal | None = None
 
                 if sku == "unallocated" or units == ZERO:
                     r["cogs"] = cost * units if (cost is not None and units != ZERO) else ZERO
                     cost_status = "not_applicable" if units == ZERO else "confirmed"
+                elif (
+                    resolved_cogs_method in ("fifo", "weighted_avg")
+                    and has_supply_lots
+                    and (
+                        (mp, aid, sku, "dom") in batch_results
+                        or (mp, aid, sku, "cis") in batch_results
+                    )
+                ):
+                    dom_res = batch_results.get((mp, aid, sku, "dom"))
+                    cis_res = batch_results.get((mp, aid, sku, "cis"))
+                    missing_dom = dom_res is not None and dom_res.total_cogs_rub is None
+                    missing_cis = cis_res is not None and cis_res.total_cogs_rub is None
+                    if missing_dom or missing_cis:
+                        r["cogs"] = None
+                        cost_status = (
+                            "unconfirmed_zero"
+                            if cost == ZERO and not is_zero_confirmed and calc_version == "v2"
+                            else "missing"
+                        )
+                    else:
+                        dom_c = (
+                            dom_res.total_cogs_rub
+                            if dom_res is not None and dom_res.total_cogs_rub is not None
+                            else ZERO
+                        )
+                        cis_c = (
+                            cis_res.total_cogs_rub
+                            if cis_res is not None and cis_res.total_cogs_rub is not None
+                            else ZERO
+                        )
+                        r["cogs"] = dom_c + cis_c
+                        eaeu_cogs_override = cis_c if r["cis_qty"] != ZERO else ZERO
+                        cost_status = "confirmed_zero" if r["cogs"] == ZERO else "confirmed"
                 elif (sku_sales or sku_returns) and offer in history_cost_series:
                     series = history_cost_series[offer]
                     distinct_rates = {entry[1] for entry in series}
@@ -3545,7 +3757,13 @@ class ArticleEconomicsService:
                 r["preliminary_profit"] = prelim_operating - r["external"] - r["tax"]
                 r["eaeu_qty"] = r["cis_qty"]
                 r["eaeu_cogs"] = (
-                    (cost * r["cis_qty"]) if (cost is not None and r["cis_qty"] != ZERO) else ZERO
+                    eaeu_cogs_override
+                    if eaeu_cogs_override is not None
+                    else (
+                        (cost * r["cis_qty"])
+                        if (cost is not None and r["cis_qty"] != ZERO)
+                        else ZERO
+                    )
                 )
                 r["cogs_c"] = r["cogs"]
                 r["tax_amount"] = r["tax"]
@@ -3977,6 +4195,7 @@ class ArticleEconomicsService:
         result = {
             "status": overall_status,
             "calc_version": calc_version,
+            "cogs_method": resolved_cogs_method,
             "eaeu_mode": eaeu_mode,
             "recognition_mode": recognition_mode,
             "recognition_mode_applied": recognition_mode_applied,
@@ -4096,6 +4315,7 @@ class ArticleEconomicsService:
         ad_mode: str = "strict",
         fulfillment_model: str = "",
         recognition_mode: str = "operations",
+        cogs_method: str | None = None,
     ) -> dict[str, Any]:
         """Return drill-down operations for a SKU/bucket across Ozon, WB, and YM."""
         allowed_models = expand_fulfillment_filter(fulfillment_model)
@@ -4110,6 +4330,7 @@ class ArticleEconomicsService:
             collect_operations=True,
             fulfillment_model=fulfillment_model,
             recognition_mode=recognition_mode,
+            cogs_method=cogs_method,
         )
         engines = getattr(self, "_last_engines", {})
         ops: list[dict[str, Any]] = []

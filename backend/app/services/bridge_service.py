@@ -704,6 +704,141 @@ class BridgeService:
         items = [BridgeOpexPushItem.model_validate(item) for item in raw_items]
         return self.ingest_opex_batch(items, cache=cache)
 
+    def pull_batches_from_sklad(
+        self,
+        *,
+        cache: QueryCache | None = None,
+        transport: httpx.BaseTransport | None = None,
+    ) -> dict[str, Any]:
+        """Pull supply batches from BormoSklad (/batches with fallback to /cogs)."""
+        from app.services.supply_batch_service import SupplyBatchService
+
+        _, peer_url, secrets_dict = self._require_active_peer()
+        headers = self._peer_headers(secrets_dict)
+        raw_items: list[dict[str, Any]] = []
+        used_fallback_cogs = False
+
+        with httpx.Client(timeout=30.0, transport=transport) as client:
+            resp = client.get(
+                f"{peer_url}/api/v2/integrations/bridge/batches",
+                headers=headers,
+            )
+            if resp.status_code in (404, 405, 501):
+                used_fallback_cogs = True
+                cogs_resp = client.get(
+                    f"{peer_url}/api/v2/integrations/bridge/cogs",
+                    headers=headers,
+                )
+                cogs_resp.raise_for_status()
+                payload = cogs_resp.json()
+                raw_items = payload.get("items", []) if isinstance(payload, dict) else payload
+            else:
+                resp.raise_for_status()
+                payload = resp.json()
+                raw_items = payload.get("items", []) if isinstance(payload, dict) else payload
+
+        def _norm_sklad_mp(val: Any) -> str:
+            s = str(val or "").strip().lower()
+            if s in ("", "*", "all", "none"):
+                return ""
+            return s if s in ("wb", "ozon", "ym") else ""
+
+        today = datetime.now(UTC).date()
+        normalized: list[dict[str, Any]] = []
+        if used_fallback_cogs:
+            cogs_items = [BridgeCogsPushItem.model_validate(item) for item in raw_items]
+            for it in cogs_items:
+                mp = _norm_sklad_mp(it.marketplace)
+                b_date = it.effective_day or today
+                unit_cost = float(it.cost_price_rub)
+                if it.erp_available_qty > 0:
+                    normalized.append(
+                        {
+                            "marketplace": mp,
+                            "account_id": "",
+                            "product_id": "",
+                            "offer_id": it.offer_id,
+                            "batch_date": b_date,
+                            "stage": "own_warehouse",
+                            "qty_initial": float(it.erp_available_qty),
+                            "qty_remaining": float(it.erp_available_qty),
+                            "purchase_rub": round(float(it.erp_available_qty) * unit_cost, 2),
+                            "unit_landed_cost_rub": unit_cost,
+                            "external_ref": f"bormosklad:{it.offer_id}:own_warehouse",
+                            "comment": "Синхронизация из BormoSklad (COGS/остатки)",
+                        }
+                    )
+                if it.erp_intransit_qty > 0:
+                    normalized.append(
+                        {
+                            "marketplace": mp,
+                            "account_id": "",
+                            "product_id": "",
+                            "offer_id": it.offer_id,
+                            "batch_date": b_date,
+                            "stage": "in_transit",
+                            "qty_initial": float(it.erp_intransit_qty),
+                            "qty_remaining": float(it.erp_intransit_qty),
+                            "purchase_rub": round(float(it.erp_intransit_qty) * unit_cost, 2),
+                            "unit_landed_cost_rub": unit_cost,
+                            "external_ref": f"bormosklad:{it.offer_id}:in_transit",
+                            "comment": "Синхронизация из BormoSklad (в пути)",
+                        }
+                    )
+        else:
+            for item in raw_items:
+                offer_id = str(item.get("offer_id") or "").strip()
+                if not offer_id:
+                    continue
+                stage = str(item.get("stage") or "own_warehouse").strip().lower()
+                ext_ref = str(
+                    item.get("external_ref")
+                    or item.get("batch_id")
+                    or f"bormosklad:{offer_id}:{stage}"
+                ).strip()
+                normalized.append(
+                    {
+                        "marketplace": _norm_sklad_mp(item.get("marketplace")),
+                        "account_id": str(item.get("account_id") or "").strip(),
+                        "product_id": str(item.get("product_id") or "").strip(),
+                        "offer_id": offer_id,
+                        "size": str(item.get("size") or "").strip(),
+                        "batch_date": item.get("batch_date") or today,
+                        "stage": stage,
+                        "qty_initial": float(item.get("qty_initial") or 0),
+                        "qty_remaining": (
+                            float(item["qty_remaining"])
+                            if item.get("qty_remaining") is not None
+                            else float(item.get("qty_initial") or 0)
+                        ),
+                        "purchase_rub": float(item.get("purchase_rub") or 0),
+                        "inbound_logistics_rub": float(item.get("inbound_logistics_rub") or 0),
+                        "fulfillment_rub": float(item.get("fulfillment_rub") or 0),
+                        "packaging_rub": float(item.get("packaging_rub") or 0),
+                        "other_cost_rub": float(item.get("other_cost_rub") or 0),
+                        "unit_landed_cost_rub": item.get("unit_landed_cost_rub"),
+                        "external_ref": ext_ref,
+                        "comment": str(item.get("comment") or "Синхронизация из BormoSklad"),
+                    }
+                )
+
+        svc = SupplyBatchService(self._ch, self._org)
+        created, updated = svc.upsert_external_batches(normalized, source="bormosklad_bridge")
+        if cache is not None:
+            cache.invalidate()
+        synced = created + updated
+        return {
+            "synced": synced,
+            "created": created,
+            "updated": updated,
+            "status": "ok",
+            "detail": (
+                f"Синхронизировано партий: {synced} (новых: {created}, обновлено: {updated})"
+                if synced
+                else "Новых партий в BormoSklad не найдено"
+            ),
+        }
+
     def push_fbo_stocks_to_sklad(
         self,
         *,

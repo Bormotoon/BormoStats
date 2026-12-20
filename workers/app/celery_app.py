@@ -85,6 +85,7 @@ celery_app = Celery(
         "app.tasks.history",
         "app.tasks.reviews",
         "app.tasks.bridge",
+        "app.tasks.cashflow",
     ],
 )
 

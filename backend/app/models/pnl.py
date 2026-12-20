@@ -70,6 +70,7 @@ class PnlRow(BaseModel):
     # what the marketplace accrued to the balance: revenue minus every marketplace charge
     net_accrued_rub: float = 0.0
     financing_adjustment_rub: float = 0.0
+    loan_interest_rub: float = 0.0
     cogs_rub: float = 0.0
     gross_profit_rub: float
     ad_cost_rub: float

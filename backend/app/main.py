@@ -18,8 +18,10 @@ from app.api.v1 import (
     admin,
     ads,
     ai,
+    balance,
     bidder,
     bridge,
+    cashflow,
     costs,
     economics,
     exports,
@@ -44,6 +46,7 @@ from app.api.v1 import (
     rnp,
     sales,
     stocks,
+    supplies,
     sync,
     users,
 )
@@ -114,6 +117,9 @@ API_ROUTERS = (
     notes,
     adjustments,
     rnp,
+    supplies,
+    cashflow,
+    balance,
 )
 
 

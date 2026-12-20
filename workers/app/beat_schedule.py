@@ -53,6 +53,10 @@ beat_schedule = {
         "task": "tasks.wb_collect.wb_ads_daily",
         "schedule": crontab(minute="42", hour="*/3"),
     },
+    "wb_ad_clusters_daily": {
+        "task": "tasks.wb_collect.wb_ad_clusters_daily",
+        "schedule": crontab(minute="52", hour="*/3"),
+    },
     "wb_sales_backfill_14d": {
         "task": "tasks.wb_collect.wb_sales_backfill_days",
         "schedule": crontab(minute="10", hour="3"),
@@ -225,5 +229,9 @@ beat_schedule = {
     "bridge_push_closed_realizations": {
         "task": "tasks.bridge.push_closed_realizations",
         "schedule": crontab(minute="15", hour="4"),
+    },
+    "cashflow_check_cash_gaps": {
+        "task": "tasks.cashflow.check_cash_gaps",
+        "schedule": crontab(minute="15", hour="8"),
     },
 }
