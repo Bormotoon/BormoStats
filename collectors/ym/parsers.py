@@ -652,7 +652,13 @@ def _parse_single_report_row(
                 "tx_type": tx_type,
                 "tx_source": tx_source,
                 "svc_name": svc_name,
-                "bonus_ym": bonus_ym,
+                # Order-linked points acquire a settlement month on confirmation.
+                # Keep it as metadata, not part of the pending transaction key.
+                "bonus_ym": (
+                    ""
+                    if kind == "finance_bonuses" and order_raw and "балл" in tx_source.lower()
+                    else bonus_ym
+                ),
                 "amount": f"{amount_val:.2f}",
                 "qty": _int(_first(record, "count", "quantity", "Количество") or 0),
                 "act": str(_first(record, "actNumber", "Номер акта или УПД") or "").strip(),

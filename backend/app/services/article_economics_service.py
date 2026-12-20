@@ -1183,14 +1183,14 @@ class ArticleEconomicsService:
                             wb_ext_sql,
                             parameters={**wb_params, "wb_srids": all_wb_srids},
                         ).named_results():
-                            day_val_ext = _parse_event_date(r.get("day"))
+                            ext_day_val = _parse_event_date(r.get("day"))
                             if (
-                                day_val_ext is None
-                                or day_val_ext <= date_to
-                                or day_val_ext > delivery_cutoff
+                                ext_day_val is None
+                                or ext_day_val <= date_to
+                                or ext_day_val > delivery_cutoff
                             ):
                                 continue
-                            day_val = day_val_ext
+                            day_val = ext_day_val
                             aid_val = str(r["account_id"])
                             raw_p = r["payload"]
                             p = (
@@ -1216,7 +1216,7 @@ class ArticleEconomicsService:
                                 continue
                             eng_wb = engines[("wb", aid_val)]
                             raw_before = eng_wb.raw_total
-                            eng_wb.add_wb_realization_row(p, default_day=day_val.isoformat())
+                            eng_wb.add_wb_realization_row(p, default_day=ext_day_val.isoformat())
                             if not nm_id_raw or nm_id_raw == "0":
                                 unalloc_impact = raw_before - eng_wb.raw_total
                                 if unalloc_impact != ZERO:
@@ -1228,7 +1228,7 @@ class ArticleEconomicsService:
                                         or "Прочая операция WB"
                                     ).strip()
                                     unattributed_ops[("wb", aid_val)][
-                                        f"{oper_name} ({day_val.isoformat()})"
+                                        f"{oper_name} ({ext_day_val.isoformat()})"
                                     ] += unalloc_impact
                         wb_delivery_applied = True
                     except Exception:
