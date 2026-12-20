@@ -76,14 +76,14 @@ starts in **dry-run**, and requires an explicit global switch (`MARKETPLACE_ACTI
 
 - **Three marketplaces in one model**: **Wildberries**, **Ozon**, and **Yandex Market** with per-account and cross-marketplace filtering, plus **multi-Campaign ID support for YM** (`FBY`/`FBS`/`DBS`/`Express` under a single `Business ID`)
 - **End-to-end fulfillment model slice (`FBO/FBW/FBY` | `FBS` | `DBS/rFBS`)**: unified filter and model badges across Stocks, Sales, Economics (including operation drill-down), and P&L for all three marketplaces without double-counting account-wide or external expenses
-- **Article Unit Economics (`/#/economics`)**: $O(N + S)$ streaming engine (v2) with operation drill-down modal, domestic RF vs. EAEU/CIS buyouts, SKU-linked ads, unallocated expenses row, realization tax, operating & net profit, ROI, and ABC class
+- **Article Unit Economics v2 (`/#/economics`)**: $O(N + S)$ streaming engine with up to **95 expandable columns**, operation drill-down modal, recognition mode (`operations` / `delivery`), domestic RF vs. EAEU/CIS buyouts, SKU-linked ads, unallocated expenses row, realization tax, operating & net profit, ROI, ABC class, and multi-sheet XLSX export with `Operations` sheet
 - **Universal Funnel & Cohort Economics (`/#/funnel`)**: 50+ funnel, ad (Auto vs. CPC), stock turnover, 90-day buyout rate, and unit-economics forecast metrics, plus manual `.xlsx`/`.csv` funnel report import
 - **Finance & Historical Valuation (`as_of`)**: cabinet balances, daily accruals broken down by commission, acquiring, logistics, reverse logistics, storage, acceptance, penalties, and payouts; point-in-time stock and COGS valuation (`as_of`)
 - **Daily & Monthly P&L + Realization Taxes (`/#/pnl`, `/#/taxes`, `/#/sales-monthly`)**: dated and monthly indirect expenses, Ozon factoring adjustments, realization tax calculation (`confirmed` closed reports vs. `estimated` open days), USN 6% + 1% over 300k RUB calculator, and monthly sales summary up to 730 days
 - **Operational RNP & Plan-Fact Pacing (`/#/rnp`)**: monthly SKU plans (margin, avg check, buyout rate, ACOS/DRR), month pacing monitor with dynamic remaining-day re-plan, daily SKU pulse matrix (order & buyout DRR), product hypotheses/notes journal, SKU-level external ads & self-buyouts, and 4-sheet XLSX export
 - **Double ABC/XYZ Matrix (`/#/abc-xyz`)**: **Revenue × Margin** classification (with loss marker `D`), stock valuation, `ROI`, `GMROI`, turnover days, `.xlsx` export, and **30-day KPIs**
 - **Before/After Funnel Comparison (`/#/funnel`)**: two-period delta analysis across funnel steps with linked product hypotheses
-- **Multi-Tab Ads (`/#/ads`)**: unified campaign, promotion services, and reconciliation overview across WB, Ozon, and YM with 6-sheet XLSX export and hypothesis overlays
+- **Multi-Tab Ads (`/#/ads`)**: unified 4-tab overview (Impressions, Sales, Reviews, Reconciliation) across WB, Ozon, and YM with dual boost-impression attribution (`CLICKS`/`SHOWS`), 6-sheet XLSX export, and hypothesis markers
 - **CFO Financial Suite (`/#/cashflow`, `/#/balance`, supply batches in `#/stocks`, `Owner`/`Admin` only)**: batch **Landed Cost / FIFO / Weighted Avg** COGS (with BormoSklad sync), Cashflow (DDS) ledger with automated marketplace payouts, payment calendar with **cash-gap detection** & Telegram alerts, loan/investment schedules (interest → P&L, principal + interest → Cashflow), and **Management Balance Sheet** (assets, 3-marketplace receivables, liabilities, equity, `k × EBITDA` capitalization)
 - **Excel everywhere**: per-column filters (`> 100`, `10-20`), sorting, and instant `.xlsx` export of any table
 - **Built-in guided tours (RU/EN)**: role-aware interactive walkthroughs on the sign-in screen and all 27 sections with `?` shortcut, arrow-key navigation, and local completion progress (`X of 27`)
@@ -114,8 +114,10 @@ starts in **dry-run**, and requires an explicit global switch (`MARKETPLACE_ACTI
 - **Three-layer ClickHouse warehouse**: `raw_*` → `stg_*` → `mrt_*` (78 versioned migrations with verified rollback scripts)
 - **Git-like History Store (`/#/history`)**: append-only archive (`hist_objects`, `hist_commits`, `hist_refs`, `hist_changes`) of every product-card snapshot and every ingested raw row — inspect the exact state of any card or report at any Moscow timestamp
 - **PIM (`/#/pim`)**: product catalog, brands, categories, inline editing, and AI SEO description generator for WB, Ozon, and YM
+- **Zero-Host-Dependency Docker Appliance**: runs with Docker + Compose only (no host Python/Node.js), automatic `migrator` init-container, `make upgrade` with pre-upgrade backup, and TTL on system tables
+- **Two-Way BormoSklad Sync (`BormoBridge v1`)**: event-driven FIFO/AVCO COGS & OPEX sync, FBO mirror stocks, scheduled realization report push, PIM catalog, 1-click ERP replenishment drafts, and single-batch FBS stock delegation
 - **Integrations (`/#/integrations`)**: unified stock push endpoint (`POST /api/v1/integrations/stock/update`) for 1C / МойСклад (supporting YM `grouped` and `partner` warehouse modes) and HMAC-signed webhooks
-- **Browser Extension**: client-side competitor price and keyword SERP position overlay on WB, Ozon, and Yandex Market product pages
+- **Browser Extension v1.4.0**: client-side competitor price and separate organic/ad SERP position overlay on WB, Ozon, and Yandex Market product pages (feeds Bidder v2 position strategies)
 - **Metabase**: ad-hoc SQL and custom BI dashboards under a read-only ClickHouse user
 
 </td>
@@ -145,38 +147,46 @@ starts in **dry-run**, and requires an explicit global switch (`MARKETPLACE_ACTI
 
 <table>
 <tr>
-<td width="50%"><img src="docs/screenshots/en/economics.png" alt="Article Unit Economics page"><br><sub><b>Article Unit Economics</b> — 66 expandable columns per SKU across WB, Ozon, and YM: revenue, RF/CIS buyouts, fees, SKU ads, COGS, taxes, net profit, and ROI</sub></td>
-<td width="50%"><img src="docs/screenshots/en/pricing.png" alt="Prices page"><br><sub><b>Prices &amp; Repricer</b> — list price to buyer price breakdown, WB safety-document check, Excel template/import, and live/dry-run repricer status</sub></td>
+<td width="50%"><img src="docs/screenshots/en/economics.png" alt="Article Unit Economics page"><br><sub><b>Article Unit Economics v2</b> — up to 95 expandable columns per SKU across WB, Ozon, and YM, fulfillment model filter (FBO/FBS/DBS), recognition mode, and operation drill-down</sub></td>
+<td width="50%"><img src="docs/screenshots/en/rnp.png" alt="Operational RNP & Plan-Fact page"><br><sub><b>Operational RNP &amp; Plan-Fact</b> — month pacing monitor, Yesterday / 7d / MTD windows, order &amp; buyout ACOS/DRR, per-SKU monitoring, and hypotheses journal</sub></td>
 </tr>
 <tr>
-<td><img src="docs/screenshots/en/sales.png" alt="Sales page"><br><sub><b>Sales</b> — daily revenue, units, returns, and goods after commission across WB, Ozon, and Yandex Market with Excel export</sub></td>
-<td><img src="docs/screenshots/en/finance.png" alt="Finance page"><br><sub><b>Finance</b> — cabinet balances and item-by-item accrual breakdown across all connected marketplaces</sub></td>
+<td><img src="docs/screenshots/en/cashflow.png" alt="Cash Flow & Payment Calendar page"><br><sub><b>Cash Flow &amp; Payment Calendar</b> — monthly cashflow by activity and marketplace, cash reconciliation, auto marketplace payouts, cash-gap detector, and loans</sub></td>
+<td><img src="docs/screenshots/en/balance.png" alt="Management Balance Sheet page"><br><sub><b>Management Balance Sheet</b> — assets, 3-marketplace receivables, inventory at landed cost, liabilities, equity, <code>k × EBITDA</code> valuation, and P&amp;L ↔ Cashflow ↔ Balance reconciliation</sub></td>
 </tr>
 <tr>
-<td><img src="docs/screenshots/en/funnel.png" alt="Funnel & SKU Cohorts page"><br><sub><b>Funnel &amp; SKU Cohorts</b> — 50+ cohort metrics, 90-day buyout rate, unit-economics forecast, and Excel funnel report import for WB, Ozon, and YM</sub></td>
-<td><img src="docs/screenshots/en/reviews.png" alt="Reviews page"><br><sub><b>Reviews</b> — unanswered reviews from WB, Ozon, and YM, AI reply drafts, rating templates, and auto-replies</sub></td>
+<td><img src="docs/screenshots/en/bidder.png" alt="Smart Ad Bidder v2 page"><br><sub><b>Smart Ad Bidder v2</b> — DRR/CPO strategies across WB, Ozon, and YM, <code>A/B Hold</code> mode, 7×24 schedules, search clusters, and explainable decision memory</sub></td>
+<td><img src="docs/screenshots/en/ads.png" alt="Ads page"><br><sub><b>Ads</b> — multi-tab overview (Impressions, Sales, Reviews, Reconciliation) across WB, Ozon, and YM, click/show attribution toggle, source statuses, and hypothesis markers</sub></td>
 </tr>
 <tr>
-<td><img src="docs/screenshots/en/stocks.png" alt="Stocks page"><br><sub><b>Stocks</b> — inventory by marketplace and warehouse, 14-day sales velocity, days until stockout, and reorder recommendations</sub></td>
-<td><img src="docs/screenshots/en/ads.png" alt="Ads page"><br><sub><b>Ads</b> — spend, ad revenue, clicks, orders, ACOS, and ROMI per campaign and day</sub></td>
+<td><img src="docs/screenshots/en/pricing.png" alt="Prices page"><br><sub><b>Prices &amp; Repricer</b> — list price to buyer price breakdown, Ozon price index, WB safety-document check, Excel template/import, and live/dry-run repricer status</sub></td>
+<td><img src="docs/screenshots/en/funnel.png" alt="Funnel & SKU Cohorts page"><br><sub><b>Funnel &amp; SKU Cohorts</b> — 50+ cohort metrics, Before/After period comparison, 90-day buyout rate, unit-economics forecast, and Excel funnel report import</sub></td>
+</tr>
+<tr>
+<td><img src="docs/screenshots/en/stocks.png" alt="Stocks & Supply Batches page"><br><sub><b>Stocks &amp; Supply Batches</b> — FBO/FBS/DBS filter, Landed Cost / FIFO batches tab, 14-day sales velocity, days until stockout, and reorder recommendations</sub></td>
+<td><img src="docs/screenshots/en/abcXyz.png" alt="Double ABC/XYZ & GMROI page"><br><sub><b>Double ABC/XYZ + GMROI</b> — Revenue × Margin matrix (with loss class <code>D</code> and "Margin Eaters" filter), stock valuation, ROI, and GMROI</sub></td>
 </tr>
 </table>
 
 <details>
-<summary><b>More screenshots</b> — P&amp;L, Taxes, Bidder, ABC/XYZ, KPIs, System</summary>
+<summary><b>More screenshots</b> — Sales, Finance, P&amp;L, Taxes, Reviews, KPIs, System</summary>
 <br>
 <table>
 <tr>
-<td width="50%"><img src="docs/screenshots/en/pnl.png" alt="P&L page"><br><sub><b>P&amp;L</b> — gross, operating, and net profit after realization tax with dated and monthly indirect expenses</sub></td>
-<td width="50%"><img src="docs/screenshots/en/taxes.png" alt="Taxes page"><br><sub><b>Taxes</b> — taxable base and realization tax status (confirmed vs. estimated) per marketplace and month</sub></td>
+<td width="50%"><img src="docs/screenshots/en/sales.png" alt="Sales page"><br><sub><b>Sales</b> — daily revenue, units, returns, and goods after commission across WB, Ozon, and YM by fulfillment model with Excel export</sub></td>
+<td width="50%"><img src="docs/screenshots/en/finance.png" alt="Finance page"><br><sub><b>Finance</b> — cabinet balances and item-by-item accrual breakdown across all connected marketplaces</sub></td>
 </tr>
 <tr>
-<td><img src="docs/screenshots/en/bidder.png" alt="Bidder page"><br><sub><b>Bidder</b> — target / max CPM and position rules per campaign, dry-run toggle, and two-phase action log</sub></td>
-<td><img src="docs/screenshots/en/abcXyz.png" alt="ABC/XYZ page"><br><sub><b>ABC/XYZ</b> — leaders, stars, and illiquid stock with photos, supplier SKUs, and column filters</sub></td>
+<td><img src="docs/screenshots/en/pnl.png" alt="P&L page"><br><sub><b>P&amp;L</b> — gross, operating, and net profit after realization tax with FBO/FBS/DBS filter and dated/monthly indirect expenses</sub></td>
+<td><img src="docs/screenshots/en/taxes.png" alt="Taxes page"><br><sub><b>Taxes</b> — taxable base and realization tax status (confirmed vs. estimated) per marketplace and month</sub></td>
 </tr>
 <tr>
+<td><img src="docs/screenshots/en/reviews.png" alt="Reviews page"><br><sub><b>Reviews</b> — unanswered reviews from WB, Ozon, and YM, AI reply drafts, local <code>llama.cpp</code> auto-replies, and rating templates</sub></td>
 <td><img src="docs/screenshots/en/kpis.png" alt="KPIs page"><br><sub><b>KPIs</b> — 30-day revenue, units, returns, and ad spend per marketplace account</sub></td>
+</tr>
+<tr>
 <td><img src="docs/screenshots/en/system.png" alt="System page"><br><sub><b>System</b> — liveness, readiness, dependency latency, and Prometheus metrics sample</sub></td>
+<td></td>
 </tr>
 </table>
 </details>
@@ -185,7 +195,7 @@ The UI is bilingual (Russian / English) and switches on the fly.
 
 ## 🚀 Quick start
 
-**You need:** Docker with Compose v2, `make`, and Python with project dependencies for bootstrap. Marketplace API tokens are not needed for installation.
+**You need:** only Docker with Compose v2 and `make` (no host Python, `.venv`, or Node.js required). Marketplace API tokens are not needed for installation.
 
 ```bash
 git clone https://github.com/Bormotoon/BormoStats.git
@@ -201,7 +211,7 @@ webhook and metrics tokens) with strong random values. Leave every marketplace f
 | `WB_TOKEN_STATISTICS`, `WB_TOKEN_ANALYTICS` | WB seller portal → Settings → API access (“Statistics”, “Analytics”) |
 | `OZON_CLIENT_ID`, `OZON_API_KEY` | Ozon Seller → Settings → API keys |
 | `OZON_PERF_CLIENT_ID`, `OZON_PERF_CLIENT_SECRET` | Ozon ad cabinet → Settings → API *(optional, for ads & SKU ad reports)* |
-| `YM_API_KEY`, `YM_BUSINESS_ID`, `YM_CAMPAIGN_ID` | Yandex Market Partner portal → Settings → API modules *(optional, for Yandex Market)* |
+| `YM_API_KEY`, `YM_BUSINESS_ID`, `YM_CAMPAIGN_ID` | Yandex Market Partner portal → Settings → API modules *(optional; `YM_CAMPAIGN_ID` accepts comma-separated Campaign IDs — FBY, FBS, DBS, Express of one Business ID)* |
 
 For the first start, only Docker and Docker Compose are required (no host Python, `.venv`, or Node.js needed):
 
@@ -358,23 +368,26 @@ curl -k -H "X-API-Key: $BORMOSTATS_KEY" \
 
 | Area | Endpoints |
 |---|---|
-| Unit Economics | `GET /economics` *(66-column per-SKU unit economics across WB, Ozon, YM; requires Manager+)* |
-| Analytics | `GET /sales/daily`, `/sales/monthly`, `/funnel/daily`, `/ads/daily`, `/stocks/current` *(supports `as_of`)*, `/kpis`, `/abc-xyz`, `/freshness` |
+| Unit Economics v2 | `GET /economics` *(up to 95 per-SKU columns across WB, Ozon, YM; requires Manager+)*, `/economics/operations` *(operation drill-down)*, `/economics/export.xlsx` |
+| RNP, Hypotheses & Adjustments | `/rnp/plans`, `/rnp/copy-previous`, `/rnp/autofill`, `/rnp/monitoring`, `/rnp/pulse`, `/rnp/export.xlsx`; `/notes`, `/notes/timeline`; `/adjustments` *(external ads & self-buyouts)* |
+| Analytics & Ads | `GET /sales/daily`, `/sales/monthly`, `/funnel/daily`, `/funnel/compare` *(Before/After)*, `/ads/daily`, `/ads/overview`, `/ads/export.xlsx`, `/stocks/current` *(supports `as_of` & `fulfillment_model`)*, `/kpis`, `/abc-xyz`, `/abc-xyz/export.xlsx`, `/freshness` |
 | Cohort Funnel & Import | `GET /funnel/ozon`, `/funnel/ozon/related`, `/funnel/ozon/finance`; `POST /funnel/ozon/import` *(supports `wb`, `ozon`, `ym`)* |
 | Finance & P&L | `GET /finance/daily` *(supports `as_of`)*, `/finance/balance`, `/pnl`, `/pnl/daily`, `/pnl/expenses` (`GET`/`POST`/`DELETE`) |
+| CFO Suite *(Owner/Admin)* | `/supplies/settings`, `/supplies/batches`, `/supplies/export.xlsx`; `/cashflow/accounts`, `/cashflow/monthly`, `/cashflow/operations`, `/cashflow/calendar`, `/cashflow/loans`, `/cashflow/export.xlsx`; `/balance`, `/balance/snapshot`, `/balance/history`, `/balance/export.xlsx` |
 | Prices | `GET /pricing/breakdown`, `/pricing/compare`, `/pricing/status`, `/pricing/wb-documents`; `PUT /pricing/target/{mp}/{offer}`; `POST /pricing/targets/import`, `/pricing/targets/keep`, `/pricing/costs/import` |
-| Repricer & Bidder | `/repricer/rules`, `/repricer/breakeven`, `/bidder/campaigns`, `/bidder/rules`, `/{bidder,repricer}/actions` |
+| Repricer & Bidder v2 | `/repricer/rules`, `/repricer/breakeven`, `/bidder/campaigns`, `/bidder/rules`, `/bidder/rules/{id}/simulate`, `/bidder/clusters`, `/bidder/decisions`, `/{bidder,repricer}/actions` |
 | Reviews | `GET /reviews`, `/reviews/summary`; `POST /reviews/{mp}/{id}/draft`, `/reviews/{mp}/{id}/reply`; `/reviews/templates`, `/reviews/settings` |
 | History | `GET /history/repos`, `/history/state`, `/history/commits`, `/history/snapshot`, `/history/changes` |
 | Insights | `GET /insights/tasks`, `PATCH /insights/tasks/{id}` |
 | PIM | `/pim/products`, `PATCH /pim/products/{mp}/{account}/{product}`, `/pim/brands`, `/pim/categories`, `POST /pim/products/generate-description` |
+| BormoBridge (BormoSklad) | `/bridge/status`, `/bridge/connect`, `/bridge/pairing-code`, `/bridge/ping`, `/bridge/sync-now`, `/bridge/unmatched-skus`, `/bridge/catalog-cards`, `/bridge/erp-drafts` |
 | Integrations | `GET /integrations/stock/config`, `POST /integrations/stock/update`; `/integrations/subscriptions` (CRUD, rotate secret, test); `/integrations/logs` |
 | Browser Extension | `POST /extension/competitor-price`, `POST /extension/positions`, `GET /extension/keywords` |
 | Exports | `POST /exports`, `GET /exports/{id}`, `/exports/{id}/download` |
 | Users & Orgs | `POST /auth/login`, `/auth/logout`, `/auth/password`; `GET /users/me`, `PUT /users/me/organization`; `/users`, `/users/{id}/rotate-key`, `/revoke-key`; `/organizations`, `/accounts` |
 | Admin *(master key)* | `GET /admin/watermarks`, `/admin/task-runs`; `POST /admin/backfill`, `/admin/transforms/*`, `/admin/marts/*`, `/admin/maintenance/*` |
 
-Common query parameters: `marketplace` (`wb` / `ozon` / `ym`), `account_id`, `date_from` / `date_to`
+Common query parameters: `marketplace` (`wb` / `ozon` / `ym`), `account_id`, `fulfillment_model` (`fbo` / `fbs` / `dbs`), `recognition_mode` (`operations` / `delivery`), `date_from` / `date_to`
 (up to 730 days), `as_of`, `limit` / `offset`. Errors follow a uniform envelope:
 `{"detail": "...", "error": {"code": "...", "message": "..."}}`.
 
@@ -404,7 +417,8 @@ All settings come from `.env`; the annotated templates are [`.env.example`](.env
 | `OZON_PERF_CLIENT_ID`, `OZON_PERF_CLIENT_SECRET` | Ozon Performance API: ad campaigns and SKU-attributed ad reports |
 | `YM_API_KEY`, `YM_BUSINESS_ID`, `YM_CAMPAIGN_ID` | Yandex Market Partner API: orders, stats, stocks, funnel, boost ads, finance *(required for YM)* |
 | `YM_API_KEY_PRICING`, `YM_API_KEY_REVIEWS` | Optional separate write keys for Yandex Market price updates and review replies |
-| `YM_STOCK_MODE`, `YM_ACCOUNT_ID` | YM stock mode (`grouped` or `partner` warehouse) and logical account identifier |
+| `YM_STOCK_MODE`, `YM_ACCOUNT_ID`, `YM_ALLOW_BUSINESS_WIDE_ADS` | YM stock mode (`grouped` / `partner`), `campaign_id:account_id` mapping, and business-wide ads toggle |
+| `BORMOSKLAD_PEER_URL`, `BORMO_BRIDGE_SHARED_SECRET`, `BORMO_BRIDGE_SELF_URL` | Two-way `BormoBridge v1` integration with BormoSklad ERP *(also configurable in 1 click via UI)* |
 | `TG_BOT_TOKEN`, `TG_CHAT_ID` | Telegram alerts and daily digests |
 | `AI_API_URL`, `AI_API_KEY`, `AI_MODEL` | Any OpenAI-compatible endpoint for SEO descriptions and review replies |
 | `LLAMA_CPP_URL`, `LLAMA_CPP_API_KEY`, `LLAMA_CPP_MODEL`, `LLAMA_CPP_TIMEOUT_SECONDS` | Local / self-hosted `llama.cpp` server (`/v1/chat/completions`, API key optional) for rating- and comment-aware review auto-replies |
@@ -469,8 +483,8 @@ make init ENV=dev
 make lint            # Ruff check
 make format-check    # Ruff format check
 make typecheck       # MyPy, strict mode (backend, workers, collectors, automation, warehouse, scripts, common)
-make migrate-verify  # Verify ClickHouse migration manifest and rollback scripts (0001–0061)
-make test            # pytest: 700+ unit, worker, and ClickHouse/Redis integration tests
+make migrate-verify  # Verify ClickHouse migration manifest and rollback scripts (0001–0078)
+make test            # pytest: 800+ unit, worker, and ClickHouse/Redis integration tests
 make check-frontend  # npm ci + npm audit + production build of the web UI
 cd frontend && npm test           # Frontend unit tests (node --test)
 cd frontend && npm run test:e2e   # Playwright E2E smoke tests
@@ -487,6 +501,8 @@ cd frontend && npm run build && npm run screenshots   # → docs/screenshots/{en
 ```
 
 ## 📖 Documentation
+
+[BormoStats Documentation](https://bormotoon.github.io/BormoStats/) covers installation, store onboarding, seller guides, and technical references (architecture, HTTP API, deployment, and operations). [Local site build](docs/starlight/README.md).
 
 | Topic | Documents |
 |---|---|

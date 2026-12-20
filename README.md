@@ -76,14 +76,14 @@ REST API, BI-дашборды и уведомления в Telegram. А ещё �
 
 - **Три площадки в единой модели**: **Wildberries**, **Ozon** и **Яндекс Маркет** с фильтрацией по каждой площадке, кабинету (юрлицу) или сводно по всем сразу, а также поддержкой **нескольких Campaign ID ЯМ** (`FBY`/`FBS`/`DBS`/`Express` одного `Business ID`)
 - **Сквозной разрез по модели фулфилмента (`FBO/FBW/FBY` | `FBS` | `DBS/rFBS`)**: единый фильтр и бейджи моделей в «Остатках», «Продажах», «Экономике» (вкл. детализацию операций) и «P&L» для всех трёх площадок без двойного счёта общекабинетных и внешних расходов
-- **Экономика по артикулам (`/#/economics`)**: потоковый $O(N + S)$ движок (v2) и таблица в стиле Excel с детализацией операций (drilldown), продажами РФ и выкупами ЕАЭС/СНГ, привязанной к SKU рекламой, строкой «Расходы без привязки», налогом по реализации, операционной и чистой прибылью, ROI и классом ABC
+- **Экономика по артикулам v2 (`/#/economics`)**: потоковый $O(N + S)$ движок, до **95 раскрывающихся колонок**, детализация до операции (`operations` drilldown), режим признания (`По операциям` / `По доставке`), продажи РФ и выкупы ЕАЭС/СНГ, привязанная к SKU реклама, строка «Расходы без привязки», налог по реализации, операционная и чистая прибыль, ROI, ABC и многолистовой XLSX-экспорт с листом `Operations`
 - **Универсальная воронка и когорты SKU (`/#/funnel`)**: 50+ метрик трафика, авто/CPC рекламы, оборачиваемости, 90-дневной выкупаемости и прогноза юнит-экономики когорты заказа + ручной дозагруз отчётов воронки из `.xlsx`/`.csv`
 - **Финансы и историческая оценка остатков (`as_of`)**: балансы кабинетов и ежедневные начисления с точной разбивкой (комиссия, эквайринг, логистика, обратная логистика, хранение, приёмка, штрафы, выплаты); оценка себестоимости складских остатков на любую дату (`as_of`)
 - **Дневной и месячный P&L + Налоги (`/#/pnl`, `/#/taxes`, `/#/sales-monthly`)**: календарное распределение датированных и месячных косвенных расходов, учёт факторинга Ozon, расчёт налога по отчётам реализации (`Подтверждён` по закрытым актам / `Оценка` по открытым дням), калькулятор УСН 6% + 1% свыше 300 тыс. ₽ и сводка продаж по месяцам за период до 730 дней
 - **Операционный РНП и План-Факт (`/#/rnp`)**: месячные планы по марже, среднему чеку, выкупу и ДРР, мониторинг темпа выполнения месяца (Pacing) с динамическим пересчётом остатка, ежедневная матрица РНП по SKU (ДРР по заказам и по выкупам), журнал гипотез и заметок на графиках, внешняя реклама и самовыкупы по SKU, 4-листовой экспорт в Excel
 - **Двойной ABC/XYZ-анализ (`/#/abc-xyz`)**: матрица **Выручка × Маржа** (с маркером убыточности `D`), стоимость остатков, `ROI`, `GMROI`, оборачиваемость, экспорт в `.xlsx` и **KPI за 30 дней**
 - **Сравнение воронок «До / После» (`/#/funnel`)**: дельта по всем шагам воронки между двумя произвольными периодами с привязкой заметок и гипотез
-- **Реклама (`/#/ads`)**: многовкладочный обзор РК, услуг продвижения и сверки по WB, Ozon и Я.Маркету с 6-листовым XLSX-экспортом и наложением гипотез
+- **Реклама (`/#/ads`)**: многовкладочный обзор («Показы», «Продажи», «Отзывы», «Сверка») по WB, Ozon и Я.Маркету с дуальными датасетами буста показов (`CLICKS`/`SHOWS`), 6-листовым XLSX-экспортом и маркерами гипотез
 - **Финансовый блок «Финдиректор» (`/#/cashflow`, `/#/balance`, партии в `#/stocks`, только `Owner`/`Admin`)**: партионная себестоимость **Landed Cost / FIFO / Weighted Avg** (с синхронизацией BormoSklad), ДДС (Cash Flow) с авто-выплатами МП, платёжный календарь с детектором **кассовых разрывов** и алертами в Telegram, учёт займов/инвестиций (проценты → P&L, тело+проценты → ДДС) и **Управленческий баланс** (активы, дебиторка всех 3 площадок, пассивы, собственный капитал, капитализация `k × EBITDA`)
 - **Excel везде**: фильтрация под каждым столбцом (`> 100`, `10-20`), сортировка и мгновенная выгрузка любой таблицы в `.xlsx`
 - **Встроенное обучение (RU/EN)**: интерактивные пошаговые туры на экране входа и во всех 27 разделах с учётом роли, горячей клавишей `?`, навигацией стрелками и локальным трекингом прогресса (`X из 27`)
@@ -114,8 +114,10 @@ REST API, BI-дашборды и уведомления в Telegram. А ещё �
 - **Трёхслойное хранилище ClickHouse**: `raw_*` → `stg_*` → `mrt_*` (78 версионированных миграций с проверенными rollback-скриптами)
 - **Git-подобное хранилище истории (`/#/history`)**: неизменяемый архив (`hist_objects`, `hist_commits`, `hist_refs`, `hist_changes`) каждого снимка карточки и каждой загруженной строки отчёта — можно посмотреть состояние любой карточки или таблицы на любую минуту по Москве
 - **PIM (`/#/pim`)**: единый каталог товаров, бренды, категории, inline-редактирование и ИИ-генератор SEO-описаний для WB, Ozon и Я.Маркета
+- **Самодостаточный Docker-appliance**: запуск без Python/Node.js на хосте, автоматический init-контейнер `migrator`, безопасное обновление `make upgrade` с предрелизным бэкапом и TTL системных таблиц
+- **Двусторонняя интеграция с BormoSklad (`BormoBridge v1`)**: событийная передача FIFO/AVCO-себестоимости и OPEX, зеркалирование FBO-остатков, автовыгрузка отчётов реализации по расписанию, PIM-каталог, 1-клик черновики закупок и пакетное FBS-делегирование
 - **Интеграции (`/#/integrations`)**: единый эндпоинт выгрузки остатков (`POST /api/v1/integrations/stock/update`) для 1С / МойСклад (с поддержкой режимов `grouped` и `partner` складов Я.Маркета) и вебхуки с HMAC-подписью
-- **Браузерное расширение**: клиентский оверлей цен конкурентов и позиций в поисковой выдаче прямо на страницах карточек WB, Ozon и Яндекс Маркета
+- **Браузерное расширение v1.4.0**: клиентский оверлей цен конкурентов и раздельных органических/рекламных позиций в выдаче WB, Ozon и Яндекс Маркета (питает позиционные стратегии Автобиддера v2)
 - **Metabase**: произвольные SQL-запросы и собственные дашборды под read-only пользователем
 
 </td>
@@ -145,38 +147,46 @@ REST API, BI-дашборды и уведомления в Telegram. А ещё �
 
 <table>
 <tr>
-<td width="50%"><img src="docs/screenshots/ru/economics.png" alt="Страница «Экономика по артикулам»"><br><sub><b>Экономика по артикулам</b> — 66 раскрывающихся колонок по каждому SKU на WB, Ozon и Я.Маркете: выручка, выкупы РФ и СНГ, комиссии, логистика, реклама по SKU, себестоимость, налог, чистая прибыль и ROI</sub></td>
-<td width="50%"><img src="docs/screenshots/ru/pricing.png" alt="Страница «Цены»"><br><sub><b>Цены и репрайсер</b> — от зачёркнутой цены до цены покупателя, проверка галочки документов WB, шаблон и импорт Excel, удержание желаемых цен</sub></td>
+<td width="50%"><img src="docs/screenshots/ru/economics.png" alt="Страница «Экономика по артикулам»"><br><sub><b>Экономика по артикулам v2</b> — до 95 раскрывающихся колонок по каждому SKU на WB, Ozon и Я.Маркете, фильтр моделей фулфилмента (FBO/FBS/DBS), режим признания и детализация операций</sub></td>
+<td width="50%"><img src="docs/screenshots/ru/rnp.png" alt="Страница «Операционный РНП и План-Факт»"><br><sub><b>Операционный РНП и План-Факт</b> — темп выполнения плана месяца (Pacing), окна «Вчера / 7 дней / MTD», ДРР по заказам и выкупам, мониторинг по SKU и журнал гипотез</sub></td>
 </tr>
 <tr>
-<td><img src="docs/screenshots/ru/sales.png" alt="Страница «Продажи»"><br><sub><b>Продажи</b> — выручка, штуки, возвраты и сумма за товары после комиссии по дням и площадкам с выгрузкой в Excel</sub></td>
-<td><img src="docs/screenshots/ru/finance.png" alt="Страница «Финансы»"><br><sub><b>Финансы</b> — балансы кабинетов и постатейная структура начислений и удержаний по всем площадкам</sub></td>
+<td><img src="docs/screenshots/ru/cashflow.png" alt="Страница «ДДС и платёжный календарь»"><br><sub><b>ДДС и платёжный календарь</b> — движение денежных средств по видам деятельности и площадкам, сверка остатков, авто-выплаты МП, детектор кассовых разрывов и займы</sub></td>
+<td><img src="docs/screenshots/ru/balance.png" alt="Страница «Управленческий баланс»"><br><sub><b>Управленческий баланс</b> — активы, дебиторка всех 3 площадок, остатки по себестоимости, пассивы, собственный капитал, капитализация <code>k × EBITDA</code> и сверка P&amp;L ↔ ДДС ↔ Баланс</sub></td>
 </tr>
 <tr>
-<td><img src="docs/screenshots/ru/funnel.png" alt="Страница «Воронка и когорты SKU»"><br><sub><b>Воронка и когорты SKU</b> — 50+ метрик воронки, выкупаемости за 90 дней, прогноза прибыли когорты и импорт Excel-отчётов для WB, Ozon и Я.Маркета</sub></td>
-<td><img src="docs/screenshots/ru/reviews.png" alt="Страница «Работа с отзывами»"><br><sub><b>Отзывы</b> — неотвеченные отзывы со всех трёх площадок, черновики ИИ, шаблоны и автоответы</sub></td>
+<td><img src="docs/screenshots/ru/bidder.png" alt="Страница «Умный Автобиддер v2»"><br><sub><b>Умный Автобиддер v2</b> — стратегии ДРР/CPO для WB, Ozon и Я.Маркета, режим <code>A/B Hold</code>, расписания 7×24, поисковые кластеры и объяснимая память решений</sub></td>
+<td><img src="docs/screenshots/ru/ads.png" alt="Страница «Реклама»"><br><sub><b>Реклама</b> — многовкладочный обзор (Показы, Продажи, Отзывы, Сверка) по WB, Ozon и Я.Маркету, атрибуция кликов/показов, статусы источников и маркеры гипотез</sub></td>
 </tr>
 <tr>
-<td><img src="docs/screenshots/ru/stocks.png" alt="Страница «Остатки»"><br><sub><b>Остатки</b> — наличие по площадкам и складам, скорость продаж за 14 дней, прогноз до обнуления (дней) и рекомендация к дозаказу</sub></td>
-<td><img src="docs/screenshots/ru/ads.png" alt="Страница «Реклама»"><br><sub><b>Реклама</b> — расходы, доход, клики, заказы, ДРР и ROMI по кампаниям и дням</sub></td>
+<td><img src="docs/screenshots/ru/pricing.png" alt="Страница «Цены»"><br><sub><b>Цены и репрайсер</b> — от зачёркнутой цены до цены покупателя, индекс цен Ozon, проверка галочки документов WB, шаблон и импорт Excel</sub></td>
+<td><img src="docs/screenshots/ru/funnel.png" alt="Страница «Воронка и когорты SKU»"><br><sub><b>Воронка и когорты SKU</b> — 50+ метрик воронки, сравнение «До / После», выкупаемость за 90 дней, прогноз прибыли когорты и импорт Excel-отчётов</sub></td>
+</tr>
+<tr>
+<td><img src="docs/screenshots/ru/stocks.png" alt="Страница «Остатки и партии»"><br><sub><b>Остатки и партии</b> — фильтр FBO/FBS/DBS, вкладка партий Landed Cost / FIFO, скорость продаж за 14 дней, прогноз до обнуления и рекомендация к дозаказу</sub></td>
+<td><img src="docs/screenshots/ru/abcXyz.png" alt="Страница «Двойной ABC/XYZ и GMROI»"><br><sub><b>Двойной ABC/XYZ + GMROI</b> — матрица Выручка × Маржа (с убыточными <code>D</code> и фильтром «Пожиратели маржи»), стоимость остатков, ROI и GMROI</sub></td>
 </tr>
 </table>
 
 <details>
-<summary><b>Ещё скриншоты</b> — P&amp;L, Налоги, Биддер, ABC/XYZ, KPI, Система</summary>
+<summary><b>Ещё скриншоты</b> — Продажи, Финансы, P&amp;L, Налоги, Отзывы, KPI, Система</summary>
 <br>
 <table>
 <tr>
-<td width="50%"><img src="docs/screenshots/ru/pnl.png" alt="Страница P&L"><br><sub><b>P&amp;L</b> — маржинальная, операционная и чистая прибыль после налога по отчётам реализации, датированные и месячные косвенные расходы</sub></td>
-<td width="50%"><img src="docs/screenshots/ru/taxes.png" alt="Страница «Налоги»"><br><sub><b>Налоги</b> — налогооблагаемая база и статус расчёта налога (подтверждён по закрытым актам / оценка по открытым дням) в разрезе площадок</sub></td>
+<td width="50%"><img src="docs/screenshots/ru/sales.png" alt="Страница «Продажи»"><br><sub><b>Продажи</b> — выручка, штуки, возвраты и сумма после комиссии по дням, площадкам и моделям фулфилмента с выгрузкой в Excel</sub></td>
+<td width="50%"><img src="docs/screenshots/ru/finance.png" alt="Страница «Финансы»"><br><sub><b>Финансы</b> — балансы кабинетов и постатейная структура начислений и удержаний по всем площадкам</sub></td>
 </tr>
 <tr>
-<td><img src="docs/screenshots/ru/bidder.png" alt="Страница «Биддер»"><br><sub><b>Биддер</b> — целевой и максимальный CPM, позиция, переключатель симуляции и двухфазный журнал изменений</sub></td>
-<td><img src="docs/screenshots/ru/abcXyz.png" alt="Страница ABC/XYZ"><br><sub><b>ABC/XYZ</b> — лидеры, звёзды и неликвид с фотографиями, артикулами продавца и фильтрами по столбцам</sub></td>
+<td><img src="docs/screenshots/ru/pnl.png" alt="Страница P&L"><br><sub><b>P&amp;L</b> — маржинальная, операционная и чистая прибыль после налога по отчётам реализации, фильтр FBO/FBS/DBS, датированные и месячные косвенные расходы</sub></td>
+<td><img src="docs/screenshots/ru/taxes.png" alt="Страница «Налоги»"><br><sub><b>Налоги</b> — налогооблагаемая база и статус расчёта налога (подтверждён по закрытым актам / оценка по открытым дням) в разрезе площадок</sub></td>
 </tr>
 <tr>
+<td><img src="docs/screenshots/ru/reviews.png" alt="Страница «Работа с отзывами»"><br><sub><b>Отзывы</b> — неотвеченные отзывы со всех трёх площадок, черновики ИИ, локальные автоответы <code>llama.cpp</code> и шаблоны по оценкам</sub></td>
 <td><img src="docs/screenshots/ru/kpis.png" alt="Страница KPI"><br><sub><b>KPI</b> — выручка, штуки, возвраты и расходы на рекламу за 30 дней по кабинетам WB, Ozon и Я.Маркета</sub></td>
+</tr>
+<tr>
 <td><img src="docs/screenshots/ru/system.png" alt="Страница «Система»"><br><sub><b>Система</b> — liveness, readiness, задержки зависимостей и срез метрик Prometheus</sub></td>
+<td></td>
 </tr>
 </table>
 </details>
@@ -185,7 +195,7 @@ REST API, BI-дашборды и уведомления в Telegram. А ещё �
 
 ## 🚀 Быстрый старт
 
-**Понадобятся:** Docker с Compose v2, `make`, Python с зависимостями проекта для bootstrap. Ключи маркетплейсов для установки не нужны.
+**Понадобятся:** только Docker с Compose v2 и `make` (Python, `.venv` и Node.js на хосте не требуются). Ключи маркетплейсов для установки не нужны.
 
 ```bash
 git clone https://github.com/Bormotoon/BormoStats.git
@@ -361,23 +371,26 @@ curl -k -H "X-API-Key: $BORMOSTATS_KEY" \
 
 | Раздел | Эндпоинты |
 |---|---|
-| Юнит-экономика | `GET /economics` *(поартикульная экономика из 66 показателей по WB, Ozon и Я.Маркету; роль Manager+)* |
-| Аналитика | `GET /sales/daily`, `/sales/monthly`, `/funnel/daily`, `/ads/daily`, `/stocks/current` *(с поддержкой `as_of`)*, `/kpis`, `/abc-xyz`, `/freshness` |
+| Юнит-экономика v2 | `GET /economics` *(до 95 показателей по WB, Ozon и Я.Маркету; роль Manager+)*, `/economics/operations` *(детализация операций)*, `/economics/export.xlsx` |
+| РНП, гипотезы и корректировки | `/rnp/plans`, `/rnp/copy-previous`, `/rnp/autofill`, `/rnp/monitoring`, `/rnp/pulse`, `/rnp/export.xlsx`; `/notes`, `/notes/timeline`; `/adjustments` *(внешняя реклама и самовыкупы)* |
+| Аналитика и реклама | `GET /sales/daily`, `/sales/monthly`, `/funnel/daily`, `/funnel/compare` *(До/После)*, `/ads/daily`, `/ads/overview`, `/ads/export.xlsx`, `/stocks/current` *(поддержка `as_of` и `fulfillment_model`)*, `/kpis`, `/abc-xyz`, `/abc-xyz/export.xlsx`, `/freshness` |
 | Когортная воронка и импорт | `GET /funnel/ozon`, `/funnel/ozon/related`, `/funnel/ozon/finance`; `POST /funnel/ozon/import` *(поддерживает `wb`, `ozon`, `ym`)* |
 | Финансы и P&L | `GET /finance/daily` *(с поддержкой `as_of`)*, `/finance/balance`, `/pnl`, `/pnl/daily`, `/pnl/expenses` (`GET`/`POST`/`DELETE`) |
+| Финдиректор *(Owner/Admin)* | `/supplies/settings`, `/supplies/batches`, `/supplies/export.xlsx`; `/cashflow/accounts`, `/cashflow/monthly`, `/cashflow/operations`, `/cashflow/calendar`, `/cashflow/loans`, `/cashflow/export.xlsx`; `/balance`, `/balance/snapshot`, `/balance/history`, `/balance/export.xlsx` |
 | Цены | `GET /pricing/breakdown`, `/pricing/compare`, `/pricing/status`, `/pricing/wb-documents`; `PUT /pricing/target/{mp}/{offer}`; `POST /pricing/targets/import`, `/pricing/targets/keep`, `/pricing/costs/import` |
-| Репрайсер и биддер | `/repricer/rules`, `/repricer/breakeven`, `/bidder/campaigns`, `/bidder/rules`, `/{bidder,repricer}/actions` |
+| Репрайсер и Биддер v2 | `/repricer/rules`, `/repricer/breakeven`, `/bidder/campaigns`, `/bidder/rules`, `/bidder/rules/{id}/simulate`, `/bidder/clusters`, `/bidder/decisions`, `/{bidder,repricer}/actions` |
 | Отзывы | `GET /reviews`, `/reviews/summary`; `POST /reviews/{mp}/{id}/draft`, `/reviews/{mp}/{id}/reply`; `/reviews/templates`, `/reviews/settings` |
 | История | `GET /history/repos`, `/history/state`, `/history/commits`, `/history/snapshot`, `/history/changes` |
 | Инсайты | `GET /insights/tasks`, `PATCH /insights/tasks/{id}` |
 | PIM | `/pim/products`, `PATCH /pim/products/{mp}/{account}/{product}`, `/pim/brands`, `/pim/categories`, `POST /pim/products/generate-description` |
+| BormoBridge (BormoSklad) | `/bridge/status`, `/bridge/connect`, `/bridge/pairing-code`, `/bridge/ping`, `/bridge/sync-now`, `/bridge/unmatched-skus`, `/bridge/catalog-cards`, `/bridge/erp-drafts` |
 | Интеграции | `GET /integrations/stock/config`, `POST /integrations/stock/update`; `/integrations/subscriptions` (CRUD, ротация секрета, тест); `/integrations/logs` |
 | Браузерное расширение | `POST /extension/competitor-price`, `POST /extension/positions`, `GET /extension/keywords` |
 | Выгрузки | `POST /exports`, `GET /exports/{id}`, `/exports/{id}/download` |
 | Пользователи и организации | `POST /auth/login`, `/auth/logout`, `/auth/password`; `GET /users/me`, `PUT /users/me/organization`; `/users`, `/users/{id}/rotate-key`, `/revoke-key`; `/organizations`, `/accounts` |
 | Админ *(мастер-ключ)* | `GET /admin/watermarks`, `/admin/task-runs`; `POST /admin/backfill`, `/admin/transforms/*`, `/admin/marts/*`, `/admin/maintenance/*` |
 
-Общие параметры запроса: `marketplace` (`wb` / `ozon` / `ym`), `account_id`, `date_from` / `date_to`
+Общие параметры запроса: `marketplace` (`wb` / `ozon` / `ym`), `account_id`, `fulfillment_model` (`fbo` / `fbs` / `dbs`), `recognition_mode` (`operations` / `delivery`), `date_from` / `date_to`
 (до 730 дней), `as_of`, `limit` / `offset`. Единый формат ошибки:
 `{"detail": "...", "error": {"code": "...", "message": "..."}}`.
 
@@ -407,7 +420,8 @@ curl -k -H "X-API-Key: $BORMOSTATS_KEY" \
 | `OZON_PERF_CLIENT_ID`, `OZON_PERF_CLIENT_SECRET` | Ozon Performance API: рекламные кампании и поартикульные отчёты рекламы |
 | `YM_API_KEY`, `YM_BUSINESS_ID`, `YM_CAMPAIGN_ID` | Yandex Market Partner API: заказы, статистика, остатки, воронка, буст продаж, финансы *(обязательно для Я.Маркета)* |
 | `YM_API_KEY_PRICING`, `YM_API_KEY_REVIEWS` | Необязательные отдельные write-ключи для обновления цен и ответов на отзывы Я.Маркета |
-| `YM_STOCK_MODE`, `YM_ACCOUNT_ID` | Режим остатков Я.Маркета (`grouped` или `partner` склад) и идентификатор аккаунта |
+| `YM_STOCK_MODE`, `YM_ACCOUNT_ID`, `YM_ALLOW_BUSINESS_WIDE_ADS` | Режим остатков Я.Маркета (`grouped` / `partner`), маппинг `campaign_id:account_id` и разрешение общекабинетной рекламы |
+| `BORMOSKLAD_PEER_URL`, `BORMO_BRIDGE_SHARED_SECRET`, `BORMO_BRIDGE_SELF_URL` | Параметры двустороннего моста `BormoBridge v1` с BormoSklad ERP *(можно настроить в 1 клик через UI)* |
 | `TG_BOT_TOKEN`, `TG_CHAT_ID` | Уведомления и ежедневные дайджесты в Telegram |
 | `AI_API_URL`, `AI_API_KEY`, `AI_MODEL` | Любой OpenAI-совместимый API для генерации SEO-описаний и ответов на отзывы |
 | `LLAMA_CPP_URL`, `LLAMA_CPP_API_KEY`, `LLAMA_CPP_MODEL`, `LLAMA_CPP_TIMEOUT_SECONDS` | Локальный или self-hosted сервер `llama.cpp` (`/v1/chat/completions`, ключ опционален) для автоответов на отзывы по оценке и комментарию |
@@ -472,8 +486,8 @@ make init ENV=dev
 make lint            # Ruff check
 make format-check    # Ruff format check
 make typecheck       # MyPy, строгий режим (backend, workers, collectors, automation, warehouse, scripts, common)
-make migrate-verify  # Проверка манифеста миграций и rollback-скриптов ClickHouse (0001–0061)
-make test            # pytest: 700+ модульных, воркерных и интеграционных тестов с ClickHouse/Redis
+make migrate-verify  # Проверка манифеста миграций и rollback-скриптов ClickHouse (0001–0078)
+make test            # pytest: 800+ модульных, воркерных и интеграционных тестов с ClickHouse/Redis
 make check-frontend  # npm ci + npm audit + продакшен-сборка интерфейса
 cd frontend && npm test           # Модульные тесты фронтенда (node --test)
 cd frontend && npm run test:e2e   # E2E smoke-тесты Playwright
