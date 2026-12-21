@@ -1,10 +1,13 @@
 export const COMPLETED_KEY = "bormostats_completed_tours";
 
 export const TOUR_PAGES = [
+  "rnp",
   "dashboard",
   "sales",
   "economics",
   "finance",
+  "cashflow",
+  "balance",
   "stocks",
   "funnel",
   "ads",

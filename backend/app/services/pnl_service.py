@@ -6,8 +6,9 @@ import calendar
 import json
 import os
 import uuid
+from collections import defaultdict
 from datetime import date
-from decimal import Decimal
+from decimal import ROUND_HALF_UP, Decimal
 from typing import Any
 
 from app.db.ch import PARTITION_LOCAL_FINAL, insert_values_sql, utc_now
@@ -17,12 +18,16 @@ from app.models.pnl import (
     AdditionalExpenseUpdate,
     PnlRow,
 )
+from app.services.supply_batch_service import SupplyBatchService
 from app.services.tenancy import filter_active_accounts
 from clickhouse_connect.driver import Client
 from fastapi import HTTPException
 
 from common.article_economics import AccrualEconomics
+from common.cogs_resolver import CogsMethod, InventoryEvent, resolve_cogs_multi_sku
+from common.financing_math import build_repayment_schedule, monthly_interest_for_month
 from common.fulfillment import expand_fulfillment_filter
+from common.ozon_buyouts import parse_buyouts
 from common.pnl_tax import is_tax_applicable, tax_amount
 
 _EXP_COLUMNS: tuple[tuple[str, str], ...] = (
@@ -144,7 +149,11 @@ class PnlService:
         marketplace: str = "",
         account_id: str = "",
         fulfillment_model: str = "",
+        cogs_method: str | None = None,
     ) -> list[PnlRow]:
+        resolved_cogs_method = SupplyBatchService(self._ch, self._org).resolve_cogs_method(
+            cogs_method
+        )
         allowed_models = expand_fulfillment_filter(fulfillment_model)
         query_params: dict[str, Any] = {"oid": self._org}
         model_filter = ""
@@ -200,12 +209,609 @@ class PnlService:
         self._apply_financing(result, allowed_models)
         if not allowed_models:
             self._apply_cis(result)
+        if resolved_cogs_method in ("fifo", "weighted_avg"):
+            self._apply_cogs_method(
+                result,
+                method=resolved_cogs_method,
+                allowed_models=allowed_models,
+            )
+        self._apply_sku_adjustments(
+            result,
+            date_from=date_from,
+            date_to=date_to,
+            marketplace=marketplace,
+            account_id=account_id,
+            active_accounts=active_accounts,
+            allowed_models=allowed_models,
+        )
         self._apply_finance_completeness(result, allowed_models)
         if os.getenv(
             "PNL_REALIZATION_TAX_ENABLED", "false"
         ).lower() == "true" and self._org == os.getenv("PNL_TAX_ORGANIZATION_ID", "default"):
             self._apply_realization_tax(result, allowed_models)
+        self._apply_loan_interest(
+            result,
+            date_from=date_from,
+            date_to=date_to,
+            marketplace=marketplace,
+            account_id=account_id,
+            allowed_models=allowed_models,
+        )
         return result
+
+    def _apply_loan_interest(
+        self,
+        rows: list[PnlRow],
+        *,
+        date_from: date | None = None,
+        date_to: date | None = None,
+        marketplace: str = "",
+        account_id: str = "",
+        allowed_models: tuple[str, ...] = (),
+    ) -> None:
+        if marketplace or account_id or allowed_models:
+            return
+        try:
+            loan_rows = list(
+                self._ch.query(
+                    "SELECT instrument_id, principal_rub, received_date, term_months,"
+                    " annual_rate_pct, repayment_type"
+                    " FROM dim_financing_instrument FINAL"
+                    " WHERE organization_id = {oid:String} AND is_deleted = 0"
+                    " AND status = 'active'",
+                    parameters={"oid": self._org},
+                ).named_results()
+            )
+        except Exception:
+            return
+        if not loan_rows:
+            return
+
+        schedules = []
+        for lr in loan_rows:
+            try:
+                rec_raw = lr.get("received_date")
+                if rec_raw is None:
+                    continue
+                rec_date = (
+                    rec_raw if isinstance(rec_raw, date) else date.fromisoformat(str(rec_raw)[:10])
+                )
+                principal = Decimal(str(lr.get("principal_rub") or 0))
+                term_months = int(lr.get("term_months") or 0)
+                annual_rate = Decimal(str(lr.get("annual_rate_pct") or 0))
+                rep_type = str(lr.get("repayment_type") or "annuity").strip().lower()
+                if (
+                    principal <= Decimal(0)
+                    or term_months < 1
+                    or annual_rate < Decimal(0)
+                    or rep_type not in ("bullet_end", "annuity", "differentiated")
+                ):
+                    continue
+                schedules.append(
+                    build_repayment_schedule(
+                        principal_rub=principal,
+                        received_date=rec_date,
+                        term_months=term_months,
+                        annual_rate_pct=annual_rate,
+                        repayment_type=rep_type,  # type: ignore[arg-type]
+                    )
+                )
+            except Exception:
+                continue
+        if not schedules:
+            return
+
+        target_months: set[str] = {r.month[:7] for r in rows if len(r.month) >= 7}
+        if date_from is not None and date_to is not None and date_from <= date_to:
+            cur_m = date_from.replace(day=1)
+            end_m = date_to.replace(day=1)
+            for _ in range(120):
+                if cur_m > end_m:
+                    break
+                target_months.add(cur_m.strftime("%Y-%m"))
+                cur_m = (cur_m.replace(day=28) + date.resolution * 4).replace(day=1)
+        if not target_months:
+            return
+
+        org_row_by_month: dict[str, PnlRow] = {}
+        for r in rows:
+            if r.marketplace == "" and len(r.month) >= 7:
+                m_key = r.month[:7]
+                if m_key not in org_row_by_month or r.account_id == "":
+                    org_row_by_month[m_key] = r
+
+        synthesized = False
+        for m_str in sorted(target_months):
+            try:
+                month_start = date.fromisoformat(f"{m_str}-01")
+            except ValueError:
+                continue
+            interest = sum(
+                (monthly_interest_for_month(sched, month_start) for sched in schedules),
+                Decimal("0.00"),
+            ).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+            if interest <= Decimal("0.00"):
+                continue
+
+            org_row = org_row_by_month.get(m_str)
+            if org_row is None:
+                org_row = PnlRow(
+                    month=m_str,
+                    organization_id=self._org,
+                    marketplace="",
+                    account_id="",
+                    revenue_rub=0.0,
+                    commission_rub=0.0,
+                    logistics_rub=0.0,
+                    returns_cost_rub=0.0,
+                    storage_rub=0.0,
+                    other_costs_rub=0.0,
+                    net_accrued_rub=0.0,
+                    cogs_rub=0.0,
+                    gross_profit_rub=0.0,
+                    ad_cost_rub=0.0,
+                    additional_expenses_rub=0.0,
+                    operating_profit_rub=0.0,
+                    ebitda_rub=0.0,
+                    net_profit_rub=0.0,
+                    margin_pct=0.0,
+                    organic_revenue_rub=0.0,
+                )
+                rows.append(org_row)
+                org_row_by_month[m_str] = org_row
+                synthesized = True
+
+            interest_f = float(interest)
+            org_row.loan_interest_rub = round(org_row.loan_interest_rub + interest_f, 2)
+            if org_row.profit_before_tax_rub is not None:
+                org_row.profit_before_tax_rub = round(org_row.profit_before_tax_rub - interest_f, 2)
+            if org_row.net_profit_rub is not None:
+                org_row.net_profit_rub = round(org_row.net_profit_rub - interest_f, 2)
+
+        if synthesized:
+            rows.sort(
+                key=lambda r: (
+                    -(int(r.month[:4]) * 100 + int(r.month[5:7])) if len(r.month) >= 7 else 0,
+                    r.marketplace,
+                    r.account_id,
+                )
+            )
+
+    def _apply_cogs_method(
+        self,
+        rows: list[PnlRow],
+        *,
+        method: CogsMethod,
+        allowed_models: tuple[str, ...] = (),
+    ) -> None:
+        if method == "flat":
+            return
+        mp_rows = [r for r in rows if r.marketplace]
+        if not mp_rows:
+            return
+        months = sorted({r.month[:7] for r in mp_rows if len(r.month) >= 7})
+        if not months:
+            return
+        start_d = date.fromisoformat(f"{months[0]}-01")
+        y_max, m_max = map(int, months[-1].split("-"))
+        stop_d = date(y_max, m_max, calendar.monthrange(y_max, m_max)[1])
+
+        lots = SupplyBatchService(self._ch, self._org).load_lots_for_period(stop_d)
+        if not lots:
+            return
+
+        accts = sorted({(r.marketplace, r.account_id) for r in mp_rows})
+        params: dict[str, Any] = {
+            "oid": self._org,
+            "start": start_d,
+            "stop": stop_d,
+            "accts": accts,
+        }
+        model_filter = ""
+        if allowed_models:
+            model_filter = " AND s.fulfillment_model IN {allowed_models:Array(String)}"
+            params["allowed_models"] = list(allowed_models)
+
+        prod_offers: dict[tuple[str, str, str], str] = {}
+        try:
+            for pr in self._ch.query(
+                "SELECT marketplace, account_id, toString(product_id) AS pid, offer_id"
+                " FROM dim_product FINAL"
+                " WHERE (marketplace, account_id) IN {accts:Array(Tuple(String, String))}",
+                parameters=params,
+            ).named_results():
+                off_s = str(pr.get("offer_id") or "").strip()
+                if off_s:
+                    prod_offers[(str(pr["marketplace"]), str(pr["account_id"]), str(pr["pid"]))] = (
+                        off_s
+                    )
+        except Exception:
+            pass
+
+        dim_offer_costs: dict[str, Decimal] = {}
+        try:
+            for cr in self._ch.query(
+                "SELECT offer_id, cost_price_rub FROM dim_offer_cost FINAL"
+                " WHERE organization_id = {oid:String}",
+                parameters=params,
+            ).named_results():
+                if cr.get("cost_price_rub") is not None:
+                    dim_offer_costs[str(cr["offer_id"]).strip()] = Decimal(
+                        str(cr["cost_price_rub"])
+                    )
+        except Exception:
+            pass
+
+        sales_rows: list[dict[str, Any]] = []
+        try:
+            sales_rows = list(
+                self._ch.query(
+                    "SELECT s.day AS day, s.marketplace AS marketplace, s.account_id AS account_id,"
+                    " toString(s.product_id) AS product_id,"
+                    " ifNull(s.offer_id, '') AS offer_id,"
+                    " ifNull(toString(s.order_id), '') AS order_id,"
+                    " s.is_return AS is_return, s.qty AS qty,"
+                    " if(ifNull(oc.cost_price_rub, 0) > 0, oc.cost_price_rub,"
+                    "    if({oid:String} = 'default', ifNull(c.cost_price_rub, 0), 0)) AS flat_cost"
+                    " FROM stg_sales AS s FINAL"
+                    " LEFT JOIN dim_product_cost AS c FINAL"
+                    "   ON s.marketplace = c.marketplace AND s.product_id = toString(c.product_id)"
+                    " LEFT JOIN v_offer_cost AS oc"
+                    "   ON s.marketplace = oc.marketplace AND s.account_id = oc.account_id"
+                    "   AND s.product_id = oc.product_id"
+                    " WHERE s.day BETWEEN {start:Date} AND {stop:Date}"
+                    "   AND (s.marketplace, s.account_id) IN {accts:Array(Tuple(String, String))}"
+                    f"{model_filter}",
+                    parameters=params,
+                ).named_results()
+            )
+        except Exception:
+            sales_rows = []
+
+        events_with_keys: list[tuple[Any, InventoryEvent]] = []
+        flat_costs_by_key: dict[Any, Decimal | None] = {}
+        flat_totals_by_key: dict[Any, Decimal] = defaultdict(lambda: Decimal(0))
+
+        for sr in sales_rows:
+            mp_s = str(sr["marketplace"])
+            aid_s = str(sr["account_id"])
+            pid_s = str(sr.get("product_id") or "").strip()
+            off_s = str(sr.get("offer_id") or "").strip() or prod_offers.get(
+                (mp_s, aid_s, pid_s), ""
+            )
+            ev_d_raw = sr["day"]
+            ev_d = (
+                ev_d_raw if isinstance(ev_d_raw, date) else date.fromisoformat(str(ev_d_raw)[:10])
+            )
+            m_str = ev_d.strftime("%Y-%m")
+            q_raw = Decimal(str(sr.get("qty") or 0))
+            if q_raw == Decimal(0):
+                continue
+            is_ret = int(sr.get("is_return") or 0) == 1 or q_raw < Decimal(0)
+            q_abs = abs(q_raw)
+            signed_q = -q_abs if is_ret else q_abs
+            flat_c = Decimal(str(sr.get("flat_cost") or 0))
+            if flat_c <= Decimal(0) and off_s in dim_offer_costs:
+                flat_c = dim_offer_costs[off_s]
+            key = (m_str, mp_s, aid_s, off_s or pid_s)
+            flat_costs_by_key[key] = flat_c
+            flat_totals_by_key[key] += signed_q * flat_c
+            events_with_keys.append(
+                (
+                    key,
+                    InventoryEvent(
+                        event_date=ev_d,
+                        marketplace=mp_s,
+                        account_id=aid_s,
+                        product_id=pid_s,
+                        offer_id=off_s,
+                        qty=q_abs,
+                        is_return=is_ret,
+                        order_id=str(sr.get("order_id") or ""),
+                    ),
+                )
+            )
+
+        if not allowed_models:
+            ozon_aids = sorted({aid for mp_c, aid in accts if mp_c == "ozon"})
+            for o_aid in ozon_aids:
+                try:
+                    snaps = list(
+                        self._ch.query(
+                            "SELECT day, posting_number, sku, offer_id, quantity, payload"
+                            " FROM raw_ozon_cis_buyouts FINAL"
+                            " WHERE account_id = {aid:String}"
+                            " AND day BETWEEN {start:Date} AND {stop:Date}",
+                            parameters={"aid": o_aid, "start": start_d, "stop": stop_d},
+                        ).named_results()
+                    )
+                except Exception:
+                    snaps = []
+                if not snaps:
+                    continue
+                cis_items: list[dict[str, Any]] = []
+                for sn in snaps:
+                    sn_d = sn["day"]
+                    ev_d = sn_d if isinstance(sn_d, date) else date.fromisoformat(str(sn_d)[:10])
+                    raw_pl = sn.get("payload")
+                    if raw_pl and isinstance(raw_pl, str) and raw_pl.strip().startswith("{"):
+                        try:
+                            for parsed in parse_buyouts(json.loads(raw_pl, parse_float=Decimal)):
+                                cis_items.append({**parsed, "day": ev_d})
+                            continue
+                        except Exception:
+                            pass
+                    if sn.get("posting_number") and sn.get("sku"):
+                        cis_items.append(
+                            {
+                                "day": ev_d,
+                                "posting_number": str(sn["posting_number"]),
+                                "sku": str(sn["sku"]),
+                                "offer_id": str(sn.get("offer_id") or ""),
+                                "quantity": Decimal(str(sn.get("quantity") or 1)),
+                            }
+                        )
+                if not cis_items:
+                    continue
+                postings = sorted(
+                    {str(c["posting_number"]) for c in cis_items if c.get("posting_number")}
+                )
+                already_dom: set[str] = set()
+                if postings:
+                    try:
+                        found = self._ch.query(
+                            "SELECT DISTINCT JSONExtractString(payload, 'unit_number')"
+                            " FROM raw_ozon_finance_ops FINAL"
+                            " WHERE account_id = {aid:String} AND source = 'accrual_by_day'"
+                            " AND JSONExtractString(payload, 'accrued_category') = 'POSTING'"
+                            " AND JSONExtractString(payload, 'unit_number')"
+                            " IN {postings:Array(String)}",
+                            parameters={"aid": o_aid, "postings": postings},
+                        ).result_rows
+                        already_dom = {str(r[0]) for r in found if r[0]}
+                    except Exception:
+                        pass
+                seen_cis: set[tuple[str, str]] = set()
+                for c in cis_items:
+                    post_s = str(c["posting_number"])
+                    sku_s = str(c["sku"])
+                    if post_s in already_dom or (post_s, sku_s) in seen_cis:
+                        continue
+                    seen_cis.add((post_s, sku_s))
+                    off_s = str(c.get("offer_id") or "").strip() or prod_offers.get(
+                        ("ozon", o_aid, sku_s), ""
+                    )
+                    ev_d = c["day"]
+                    m_str = ev_d.strftime("%Y-%m")
+                    q_c = Decimal(str(c["quantity"]))
+                    flat_c = dim_offer_costs.get(off_s, Decimal(0))
+                    key = (m_str, "ozon", o_aid, off_s or sku_s)
+                    flat_costs_by_key.setdefault(key, flat_c)
+                    flat_totals_by_key[key] += q_c * flat_c
+                    events_with_keys.append(
+                        (
+                            key,
+                            InventoryEvent(
+                                event_date=ev_d,
+                                marketplace="ozon",
+                                account_id=o_aid,
+                                product_id=sku_s,
+                                offer_id=off_s,
+                                qty=abs(q_c),
+                                is_return=(q_c < Decimal(0)),
+                                order_id=post_s,
+                            ),
+                        )
+                    )
+
+        if not events_with_keys:
+            return
+
+        resolved_map = resolve_cogs_multi_sku(
+            events_with_keys,
+            lots,
+            method=method,
+            flat_unit_costs=flat_costs_by_key,
+        )
+        delta_by_row: dict[tuple[str, str, str], Decimal] = defaultdict(lambda: Decimal(0))
+        for key, res in resolved_map.items():
+            if res.total_cogs_rub is None:
+                continue
+            m_str, mp_s, aid_s, _ = key
+            delta_by_row[(m_str, mp_s, aid_s)] += flat_totals_by_key[key] - res.total_cogs_rub
+
+        for row in mp_rows:
+            delta = delta_by_row.get((row.month[:7], row.marketplace, row.account_id), Decimal(0))
+            if delta == Decimal(0):
+                continue
+            delta_f = float(delta)
+            row.cogs_rub = round(row.cogs_rub - delta_f, 2)
+            row.gross_profit_rub = round(row.gross_profit_rub + delta_f, 2)
+            row.operating_profit_rub = round(row.operating_profit_rub + delta_f, 2)
+            row.ebitda_rub = round(row.ebitda_rub + delta_f, 2)
+            if row.net_profit_rub is not None:
+                row.net_profit_rub = round(row.net_profit_rub + delta_f, 2)
+            net_rev = row.revenue_rub - row.returns_cost_rub
+            row.margin_pct = (
+                round((row.gross_profit_rub / net_rev) * 100.0, 2) if net_rev > 0 else 0.0
+            )
+
+    def _apply_sku_adjustments(
+        self,
+        rows: list[PnlRow],
+        *,
+        date_from: date | None,
+        date_to: date | None,
+        marketplace: str,
+        account_id: str,
+        active_accounts: set[tuple[str, str]] | None,
+        allowed_models: tuple[str, ...] = (),
+    ) -> None:
+        where = [
+            "organization_id = {oid:String}",
+            "is_deleted = 0",
+            "(marketplace, account_id) IN ("
+            "SELECT marketplace, account_id FROM dim_account FINAL"
+            " WHERE organization_id = {oid:String})",
+        ]
+        params: dict[str, Any] = {"oid": self._org}
+        if date_from is not None:
+            where.append("event_date >= {dfrom:Date}")
+            params["dfrom"] = date_from
+        if date_to is not None:
+            where.append("event_date <= {dto:Date}")
+            params["dto"] = date_to
+        if marketplace:
+            where.append("marketplace = {mp:String}")
+            params["mp"] = marketplace
+        if account_id:
+            where.append("account_id = {aid:String}")
+            params["aid"] = account_id
+
+        adj_rows: list[dict[str, Any]] = []
+        try:
+            adj_rows = list(
+                self._ch.query(
+                    "SELECT formatDateTime(toStartOfMonth(event_date), '%Y-%m') AS m,"
+                    " marketplace, account_id, product_id, kind, qty,"
+                    " unit_buyout_rub, extra_cost_rub, total_amount_rub"
+                    " FROM dim_sku_adjustment FINAL"
+                    f" WHERE {' AND '.join(where)}",
+                    parameters=params,
+                ).named_results()
+            )
+        except Exception:
+            adj_rows = []
+
+        if adj_rows:
+            allowed_sku_keys: set[tuple[str, str, str]] | None = None
+            ym_allowed_aids: set[str] | None = None
+            if allowed_models:
+                allowed_sku_keys = set()
+                ym_allowed_aids = set()
+                try:
+                    sales_rows = self._ch.query(
+                        "SELECT DISTINCT marketplace, account_id, toString(product_id)"
+                        " FROM stg_sales FINAL"
+                        " WHERE fulfillment_model IN {allowed_models:Array(String)}"
+                        " AND (marketplace, account_id) IN ("
+                        "SELECT marketplace, account_id FROM dim_account FINAL"
+                        " WHERE organization_id = {oid:String})",
+                        parameters={"oid": self._org, "allowed_models": list(allowed_models)},
+                    ).result_rows
+                    for sr in sales_rows:
+                        allowed_sku_keys.add((str(sr[0]), str(sr[1]), str(sr[2])))
+                except Exception:
+                    allowed_sku_keys = None
+                try:
+                    from common.fulfillment import normalize_fulfillment_model
+
+                    for c_aid, c_type in self._ch.query(
+                        "SELECT account_id, campaign_type FROM raw_ym_campaigns FINAL"
+                        " WHERE (marketplace, account_id) IN ("
+                        "SELECT marketplace, account_id FROM dim_account FINAL"
+                        " WHERE organization_id = {oid:String} AND marketplace = 'ym')",
+                        parameters={"oid": self._org},
+                    ).result_rows:
+                        ym_m = normalize_fulfillment_model(c_type, marketplace="ym") or "FBY"
+                        if ym_m in allowed_models:
+                            ym_allowed_aids.add(str(c_aid))
+                except Exception:
+                    ym_allowed_aids = None
+
+            grouped: dict[tuple[str, str, str], dict[str, Decimal]] = {}
+            for r in adj_rows:
+                m_str = str(r.get("m") or r.get("event_date") or "")[:7]
+                if len(m_str) < 7:
+                    continue
+                mp = str(r["marketplace"])
+                aid = str(r["account_id"])
+                pid = str(r.get("product_id") or "").strip()
+                if active_accounts is not None and (mp, aid) not in active_accounts:
+                    continue
+                if allowed_models:
+                    if mp == "ym":
+                        if ym_allowed_aids is not None and aid not in ym_allowed_aids:
+                            continue
+                    elif allowed_sku_keys is not None and (mp, aid, pid) not in allowed_sku_keys:
+                        continue
+                bucket = grouped.setdefault(
+                    (m_str, mp, aid),
+                    {
+                        "ext_ad": Decimal(0),
+                        "buyout_rev": Decimal(0),
+                        "buyout_extra": Decimal(0),
+                    },
+                )
+                kind = str(r.get("kind") or "")
+                if kind == "external_ad":
+                    bucket["ext_ad"] += Decimal(str(r.get("total_amount_rub") or 0))
+                elif kind == "self_buyout":
+                    q_v = Decimal(str(r.get("qty") or 0))
+                    unit_v = Decimal(str(r.get("unit_buyout_rub") or 0))
+                    extra_v = Decimal(str(r.get("extra_cost_rub") or 0))
+                    tot_v = Decimal(str(r.get("total_amount_rub") or 0))
+                    rev_v = q_v * unit_v
+                    if extra_v == Decimal(0) and tot_v > rev_v:
+                        extra_v = tot_v - rev_v
+                    bucket["buyout_rev"] += rev_v
+                    bucket["buyout_extra"] += extra_v
+
+            row_by_key = {
+                (r.month[:7], r.marketplace, r.account_id): r for r in rows if r.marketplace
+            }
+            synthesized = False
+            for (m_str, mp, aid), vals in grouped.items():
+                row = row_by_key.get((m_str, mp, aid))
+                if row is None:
+                    row = PnlRow(
+                        month=m_str,
+                        organization_id=self._org,
+                        marketplace=mp,
+                        account_id=aid,
+                        revenue_rub=0.0,
+                        commission_rub=0.0,
+                        logistics_rub=0.0,
+                        returns_cost_rub=0.0,
+                        storage_rub=0.0,
+                        other_costs_rub=0.0,
+                        net_accrued_rub=0.0,
+                        cogs_rub=0.0,
+                        gross_profit_rub=0.0,
+                        ad_cost_rub=0.0,
+                        additional_expenses_rub=0.0,
+                        operating_profit_rub=0.0,
+                        ebitda_rub=0.0,
+                        net_profit_rub=0.0,
+                        margin_pct=0.0,
+                    )
+                    rows.append(row)
+                    row_by_key[(m_str, mp, aid)] = row
+                    synthesized = True
+                ext_ad = float(vals["ext_ad"])
+                buyout_rev = float(vals["buyout_rev"])
+                buyout_extra = float(vals["buyout_extra"])
+                deduction = ext_ad + buyout_extra
+                row.external_ad_rub = round(row.external_ad_rub + ext_ad, 2)
+                row.self_buyout_revenue_rub = round(row.self_buyout_revenue_rub + buyout_rev, 2)
+                row.self_buyout_extra_cost_rub = round(
+                    row.self_buyout_extra_cost_rub + buyout_extra, 2
+                )
+                row.operating_profit_rub = round(row.operating_profit_rub - deduction, 2)
+                row.ebitda_rub = round(row.ebitda_rub - deduction, 2)
+                if row.net_profit_rub is not None:
+                    row.net_profit_rub = round(row.net_profit_rub - deduction, 2)
+            if synthesized:
+                rows.sort(key=lambda r: (r.month[:7], r.marketplace), reverse=True)
+
+        for row in rows:
+            row.organic_revenue_rub = round(row.revenue_rub - row.self_buyout_revenue_rub, 2)
+            row.total_ad_spend_rub = round(row.ad_cost_rub + row.external_ad_rub, 2)
+            row.total_drr_pct = (
+                round((row.total_ad_spend_rub / row.organic_revenue_rub) * 100.0, 2)
+                if row.organic_revenue_rub > 0
+                else None
+            )
 
     def _apply_finance_completeness(
         self, rows: list[PnlRow], allowed_models: tuple[str, ...] = ()

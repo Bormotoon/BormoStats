@@ -8,7 +8,7 @@ import { metrics, percentMetrics, formatMetric } from "../utils/ozonFunnelDefini
 
 const button = "rounded-lg px-3 py-2 text-sm font-medium border border-[var(--color-outline-variant)] hover:bg-[var(--color-surface-container)] disabled:opacity-50";
 
-export default function OzonFunnel({ query, accountId, period }) {
+export default function OzonFunnel({ query, accountId, period, onOpenCompare }) {
   const [rows, setRows] = useState([]);
   const [related, setRelated] = useState([]);
   const [finance, setFinance] = useState({});
@@ -132,6 +132,11 @@ export default function OzonFunnel({ query, accountId, period }) {
             </p>
           </div>
           <div className="flex flex-wrap items-center gap-2">
+            {onOpenCompare && (
+              <button type="button" className={button} onClick={onOpenCompare}>
+                Сравнение «До / После»
+              </button>
+            )}
             <label data-tour="upload" className={`${button} ${!accountId || busy ? "opacity-50" : "cursor-pointer"}`}>
               Загрузить отчёт {mpTitle}
               <input

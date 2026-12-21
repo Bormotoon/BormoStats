@@ -50,18 +50,50 @@ function toInt(value) {
   return Number.isFinite(n) && n > 0 ? n : null;
 }
 
+function normalizeCompetitorPositions(list) {
+  if (!Array.isArray(list)) return [];
+  return list
+    .slice(0, 50)
+    .map((entry) => {
+      const productId = toInt(entry?.product_id);
+      const position = toInt(entry?.position);
+      if (!productId || !position) return null;
+      const item = {
+        product_id: productId,
+        position,
+      };
+      const organicPos = toInt(entry?.organic_position);
+      if (organicPos !== null) item.organic_position = organicPos;
+      const adPos = toInt(entry?.ad_position);
+      if (adPos !== null) item.ad_position = adPos;
+      if (typeof entry?.is_promoted === "boolean") item.is_promoted = entry.is_promoted;
+      return item;
+    })
+    .filter(Boolean);
+}
+
 async function handleSerpPositions(data) {
   const { accountId } = await getConfig();
   const items = (Array.isArray(data) ? data : [])
     .slice(0, P.maxBatch)
-    .map((row) => ({
-      account_id: accountId,
-      marketplace: marketplaceCode(row.marketplace),
-      keyword: String(row.keyword || "").slice(0, 256),
-      product_id: toInt(row.product_id),
-      position: toInt(row.position),
-      search_ts: row.search_ts,
-    }))
+    .map((row) => {
+      const item = {
+        account_id: accountId,
+        marketplace: marketplaceCode(row.marketplace),
+        keyword: String(row.keyword || "").slice(0, 256),
+        product_id: toInt(row.product_id),
+        position: toInt(row.position),
+        search_ts: row.search_ts,
+      };
+      const organicPos = toInt(row.organic_position);
+      if (organicPos !== null) item.organic_position = organicPos;
+      const adPos = toInt(row.ad_position);
+      if (adPos !== null) item.ad_position = adPos;
+      if (typeof row.is_promoted === "boolean") item.is_promoted = row.is_promoted;
+      const competitors = normalizeCompetitorPositions(row.competitor_positions);
+      if (competitors.length) item.competitor_positions = competitors;
+      return item;
+    })
     .filter((row) => row.keyword && row.product_id && row.position);
   if (!items.length) return { inserted: 0 };
   return callApi("/api/v1/extension/positions", { method: "POST", body: items });

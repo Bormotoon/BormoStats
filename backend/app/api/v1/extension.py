@@ -8,6 +8,7 @@ keyed by the natural observation key, so duplicates collapse on merge.
 
 from __future__ import annotations
 
+import json
 import uuid
 from typing import Annotated
 
@@ -54,6 +55,15 @@ def receive_positions(
                 item.product_id,
                 item.position,
                 item.search_ts,
+                item.organic_position,
+                item.ad_position,
+                1 if item.is_promoted else 0,
+                json.dumps(
+                    [comp.model_dump() for comp in item.competitor_positions],
+                    ensure_ascii=False,
+                )
+                if item.competitor_positions
+                else "[]",
             ]
             for item in body
         ],
@@ -65,6 +75,10 @@ def receive_positions(
             "product_id",
             "position",
             "search_ts",
+            "organic_position",
+            "ad_position",
+            "is_promoted",
+            "competitor_positions_json",
         ],
     )
     return ExtensionIngestResult(inserted=len(body), batch_id=batch_id)

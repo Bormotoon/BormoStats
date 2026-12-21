@@ -12,7 +12,7 @@ SELECT
     multiIf(
         revenue_rub > 0,
         cost_rub / revenue_rub * 100,
-        999
+        0
     ) AS drr_pct,
     multiIf(
         cost_rub > 0,

@@ -60,19 +60,35 @@
     return null;
   }
 
+  function hasPromotedBadge(el, selectors) {
+    if (!el) return false;
+    if (el.getAttribute && (el.getAttribute("data-advert-id") || el.getAttribute("data-is-promoted") === "true")) {
+      return true;
+    }
+    if (selectors && el.querySelector && el.querySelector(selectors)) {
+      return true;
+    }
+    const text = (el.textContent || "").toLowerCase();
+    return text.includes("реклама") || text.includes("продвижение");
+  }
+
   function extractSearchResults() {
     const isWb = window.location.hostname.includes("wildberries");
     const isOzon = window.location.hostname.includes("ozon");
     const isYm = window.location.hostname.endsWith("market.yandex.ru");
     if (!isWb && !isOzon && !isYm) return [];
-    const results = [];
+    const rawItems = [];
     if (isWb) {
       const items = document.querySelectorAll('[class*="product-card"]');
       items.forEach((el, i) => {
         const link = el.querySelector("a");
         const nmMatch = link?.href?.match(/\/catalog\/(\d+)\/detail\.aspx/);
         if (nmMatch) {
-          results.push({ product_id: parseInt(nmMatch[1], 10), position: i + 1 });
+          const isPromoted = hasPromotedBadge(
+            el,
+            '[class*="advert"], [class*="promo"], [data-advert-id], [data-log-data*="ad"]'
+          );
+          rawItems.push({ product_id: parseInt(nmMatch[1], 10), position: i + 1, is_promoted: isPromoted });
         }
       });
     }
@@ -82,7 +98,11 @@
         const match = el.href.match(/\/product\/([\w-]+)/);
         if (match) {
           const id = match[1].split("-").pop();
-          results.push({ product_id: parseInt(id, 10), position: i + 1 });
+          const card = el.closest('[data-index], [class*="tile"], article, div') || el;
+          const isPromoted =
+            Boolean(el.closest('[data-widget*="advert"], [data-widget*="promo"]')) ||
+            hasPromotedBadge(card, '[data-widget*="advert"], [class*="promo"], [class*="advert"]');
+          rawItems.push({ product_id: parseInt(id, 10), position: i + 1, is_promoted: isPromoted });
         }
       });
     }
@@ -92,10 +112,43 @@
         const link = el.querySelector('a[href*="/product"], a[href*="sku="]');
         const sku = el.getAttribute("data-market-sku")
           || (link ? new URL(link.href).searchParams.get("sku") : null);
-        if (sku && /^\d+$/.test(sku)) results.push({ product_id: Number(sku), position: i + 1 });
+        if (sku && /^\d+$/.test(sku)) {
+          const isPromoted = hasPromotedBadge(
+            el,
+            '[data-zone-name*="adv"], [data-auto*="adv"], [class*="promo"]'
+          );
+          rawItems.push({ product_id: Number(sku), position: i + 1, is_promoted: isPromoted });
+        }
       });
     }
-    return results;
+    let organicCounter = 0;
+    let adCounter = 0;
+    const enriched = rawItems.map((item) => {
+      if (item.is_promoted) {
+        adCounter += 1;
+        return {
+          product_id: item.product_id,
+          position: item.position,
+          organic_position: null,
+          ad_position: adCounter,
+          is_promoted: true,
+        };
+      }
+      organicCounter += 1;
+      return {
+        product_id: item.product_id,
+        position: item.position,
+        organic_position: organicCounter,
+        ad_position: null,
+        is_promoted: false,
+      };
+    });
+    return enriched.map((item) => ({
+      ...item,
+      competitor_positions: enriched
+        .filter((other) => other.product_id !== item.product_id)
+        .slice(0, 20),
+    }));
   }
 
   function extractCompetitorPrice() {
@@ -179,6 +232,10 @@
       keyword,
       product_id: r.product_id,
       position: r.position,
+      organic_position: r.organic_position ?? null,
+      ad_position: r.ad_position ?? null,
+      is_promoted: Boolean(r.is_promoted),
+      competitor_positions: Array.isArray(r.competitor_positions) ? r.competitor_positions : [],
       search_ts: new Date().toISOString(),
     }));
     send(BORMOSTATS_PROTOCOL.types.serpPositions, positions);

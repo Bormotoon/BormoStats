@@ -1,21 +1,35 @@
 import { useState, useEffect, useMemo } from "react";
 import { useSearchParams } from "react-router-dom";
+import { Package, Warehouse } from "@phosphor-icons/react";
 import { useI18n } from "../utils/i18n.jsx";
-import { request, requestAll } from "../utils/api.js";
+import { getCurrentPrincipal, request, requestAll, safeCall } from "../utils/api.js";
 import { sum, numberFmt, ruDate, marketplaceName } from "../utils/formats.js";
 import MetricCard from "../components/MetricCard.jsx";
 import DataTable from "../components/DataTable.jsx";
 import { BarChartCard } from "../components/Chart.jsx";
 import { Spinner, EmptyState } from "../components/StatusChip.jsx";
 import FulfillmentModelFilter, { FulfillmentModelBadge } from "../components/FulfillmentModelFilter.jsx";
+import SupplyBatchesTab from "../components/finance/SupplyBatchesTab.jsx";
+import {
+  isAdminOrOwner,
+  isManagerOrAbove,
+  useFinanceStrings,
+} from "../components/finance/financeUtils.js";
 
 // a product with this many units or fewer on a marketplace is highlighted
 export const LOW_STOCK_UNITS = 5;
 
 export default function Stocks() {
   const { t } = useI18n();
+  const suppliesStr = useFinanceStrings().supplies;
   const [searchParams] = useSearchParams();
   const fulfillmentModel = searchParams.get("fulfillmentModel") || "";
+  const marketplace = searchParams.get("marketplace") || "";
+  const accountId = searchParams.get("accountId") || "";
+
+  const [principal, setPrincipal] = useState(null);
+  const [activeTab, setActiveTab] = useState("stocks");
+
   const [data, setData] = useState(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
@@ -24,15 +38,34 @@ export default function Stocks() {
 
   useEffect(() => {
     let cancelled = false;
+    safeCall(getCurrentPrincipal).then((res) => {
+      if (!cancelled && res.ok) setPrincipal(res.data);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  const canViewBatches = useMemo(() => isManagerOrAbove(principal), [principal]);
+  const canEditBatches = useMemo(() => isAdminOrOwner(principal), [principal]);
+
+  useEffect(() => {
+    if (!canViewBatches && activeTab === "batches") {
+      setActiveTab("stocks");
+    }
+  }, [canViewBatches, activeTab]);
+
+  useEffect(() => {
+    let cancelled = false;
     setLoading(true);
     setError("");
-    const query = { marketplace: searchParams.get("marketplace") || "", account_id: searchParams.get("accountId") || "" };
+    const query = { marketplace, account_id: accountId };
     if (fulfillmentModel) query.fulfillment_model = fulfillmentModel;
     requestAll("/api/v1/stocks/current", { query })
       .then((res) => { if (!cancelled) { setData(res); setLoading(false); } })
       .catch((err) => { if (!cancelled) { setError(err.message); setLoading(false); } });
     return () => { cancelled = true; };
-  }, [searchParams, fulfillmentModel]);
+  }, [marketplace, accountId, fulfillmentModel]);
 
   const rows = data?.items || [];
 
@@ -68,11 +101,62 @@ export default function Stocks() {
       .sort((a, b) => b.units - a.units);
   }, [rows]);
 
+  const tabSwitcher = canViewBatches ? (
+    <div
+      data-tour="stocks-tabs"
+      className="flex flex-wrap items-center gap-1.5"
+      role="tablist"
+      aria-label={t("nav.stocks")}
+    >
+      <button
+        type="button"
+        role="tab"
+        aria-selected={activeTab === "stocks"}
+        onClick={() => setActiveTab("stocks")}
+        className={`inline-flex items-center gap-1.5 rounded-xl px-3.5 py-2 text-xs font-semibold transition-colors active:scale-[0.96] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--color-primary)] ${
+          activeTab === "stocks"
+            ? "bg-[var(--color-primary)] text-white"
+            : "border border-[var(--color-outline-variant)] text-[var(--color-on-surface-variant)] hover:bg-[var(--color-surface-container)] hover:text-[var(--color-on-surface)]"
+        }`}
+      >
+        <Warehouse size={15} weight={activeTab === "stocks" ? "fill" : "regular"} aria-hidden="true" />
+        <span>{suppliesStr.tabStocks}</span>
+      </button>
+      <button
+        type="button"
+        role="tab"
+        aria-selected={activeTab === "batches"}
+        onClick={() => setActiveTab("batches")}
+        className={`inline-flex items-center gap-1.5 rounded-xl px-3.5 py-2 text-xs font-semibold transition-colors active:scale-[0.96] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--color-primary)] ${
+          activeTab === "batches"
+            ? "bg-[var(--color-primary)] text-white"
+            : "border border-[var(--color-outline-variant)] text-[var(--color-on-surface-variant)] hover:bg-[var(--color-surface-container)] hover:text-[var(--color-on-surface)]"
+        }`}
+      >
+        <Package size={15} weight={activeTab === "batches" ? "fill" : "regular"} aria-hidden="true" />
+        <span>{suppliesStr.tabBatches}</span>
+      </button>
+    </div>
+  ) : null;
+
+  if (canViewBatches && activeTab === "batches") {
+    return (
+      <div className="space-y-4">
+        {tabSwitcher}
+        <SupplyBatchesTab
+          canEdit={canEditBatches}
+          marketplace={marketplace}
+          accountId={accountId}
+        />
+      </div>
+    );
+  }
+
   const filterBar = <FulfillmentModelFilter />;
 
-  if (loading) return <div className="space-y-4">{filterBar}<Spinner /></div>;
-  if (error) return <div className="space-y-4">{filterBar}<div className="rounded-xl border border-[var(--color-error)]/30 bg-[var(--color-error-container)] p-4 text-sm text-[var(--color-error)]">{error}</div></div>;
-  if (!rows.length) return <div className="space-y-4">{filterBar}<EmptyState message={t("stocks.empty")} /></div>;
+  if (loading) return <div className="space-y-4">{tabSwitcher}{filterBar}<Spinner /></div>;
+  if (error) return <div className="space-y-4">{tabSwitcher}{filterBar}<div className="rounded-xl border border-[var(--color-error)]/30 bg-[var(--color-error-container)] p-4 text-sm text-[var(--color-error)]">{error}</div></div>;
+  if (!rows.length) return <div className="space-y-4">{tabSwitcher}{filterBar}<EmptyState message={t("stocks.empty")} /></div>;
 
   const isLow = (row) => (productTotals.get(`${row.marketplace}|${row.product_id}`)?.units ?? 0) <= LOW_STOCK_UNITS;
   const lowProducts = [...productTotals.values()].filter((p) => p.units <= LOW_STOCK_UNITS).length;
@@ -106,6 +190,7 @@ export default function Stocks() {
 
   return (
     <div className="space-y-4">
+      {tabSwitcher}
       {filterBar}
       {draftNotice && (
         <div className="rounded-xl border border-emerald-500/30 bg-emerald-500/10 p-3 text-sm text-emerald-800">

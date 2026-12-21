@@ -32,12 +32,15 @@ from collectors.ym.parsers import (
     parse_orders,
     parse_prices,
     parse_shows_boost,
+    parse_shows_boost_campaigns,
+    parse_shows_boost_offers,
     parse_shows_sales,
     parse_stocks,
     parse_tariff_quotes,
     parse_united_marketplace_services,
     parse_united_netting,
     parse_united_netting_bonuses,
+    parse_united_netting_with_stats,
 )
 from common.marketplace_credentials import ensure_ym_account_registered
 
@@ -271,6 +274,7 @@ def _handle_ym_rate_limit(
     backfill_days: int | None = None,
     extra_account_ids: list[str] | None = None,
     extra_meta: dict[str, Any] | None = None,
+    skip_watermark_if: Any = None,
 ) -> dict[str, Any]:
     status = "partial" if completed_to is not None else "rate_limited"
     wm_accounts = list(dict.fromkeys(extra_account_ids or [account_id]))
@@ -367,6 +371,8 @@ def _collect(
     bind_retry_account: bool = True,
     extra_account_ids: list[str] | None = None,
     extra_meta: dict[str, Any] | None = None,
+    skip_watermark_if: Any = None,
+    success_meta_fn: Any = None,
 ) -> dict[str, Any]:
     resolved_account = account_id or _account_id()
     task_name = f"tasks.ym_collect.{name}"
@@ -469,11 +475,48 @@ def _collect(
                 lock.ensure_held()
             elif state["total_inserted"] == 0:
                 observe_empty_payload(source)
-            if watermark:
+            guard = skip_watermark_if(ch, state) if skip_watermark_if is not None else None
+            if watermark and guard is None:
                 set_watermark(ch, source, resolved_account, now)
         with contextlib.suppress(Exception):
             redis_client.delete(f"ym:backfill:progress:{source}:{resolved_account}")
         inserted = int(state["total_inserted"])
+        if guard is not None:
+            guard_status = str(guard.get("status") or "partial")
+            guard_reason = str(guard.get("reason") or "")
+            guard_meta: dict[str, Any] = {
+                "account_id": resolved_account,
+                "published": False,
+                "rows": inserted,
+            }
+            if campaign_id:
+                guard_meta["campaign_id"] = campaign_id
+            if extra_account_ids:
+                guard_meta["account_ids"] = list(extra_account_ids)
+            if extra_meta:
+                guard_meta.update(extra_meta)
+            if guard.get("meta"):
+                guard_meta.update(guard["meta"])
+            if guard_reason:
+                guard_meta["reason"] = guard_reason
+            log_task_run(
+                ch,
+                task_name,
+                run_id,
+                started,
+                guard_status,
+                inserted,
+                guard_reason or f"{source} partial",
+                meta=guard_meta,
+            )
+            return {
+                "status": guard_status,
+                "reason": guard_reason,
+                "rows": inserted,
+                "run_id": run_id,
+                "account_id": resolved_account,
+                **dict(guard.get("result") or {}),
+            }
         success_meta: dict[str, Any] = {
             "account_id": resolved_account,
             "published": False,
@@ -485,6 +528,10 @@ def _collect(
             success_meta["account_ids"] = list(extra_account_ids)
         if extra_meta:
             success_meta.update(extra_meta)
+        if callable(success_meta_fn):
+            dynamic_meta = success_meta_fn(state)
+            if dynamic_meta:
+                success_meta.update(dynamic_meta)
         log_task_run(
             ch,
             task_name,
@@ -731,13 +778,19 @@ FUNNEL_COLUMNS = [
 ADS_COLUMNS = [
     "run_id",
     "account_id",
+    "business_id",
+    "shop_id",
+    "attribution_level",
+    "attribution_type",
     "day",
     "campaign_id",
     "offer_id",
     "product_id",
     "impressions",
     "clicks",
+    "cart_additions",
     "cost",
+    "calculated_cost",
     "orders",
     "revenue",
     "cost_cash_rub",
@@ -748,6 +801,26 @@ ADS_COLUMNS = [
     "order_id",
     "ingested_at",
 ]
+ADS_OFFERS_COLUMNS = [
+    "run_id",
+    "account_id",
+    "business_id",
+    "shop_id",
+    "attribution_level",
+    "attribution_type",
+    "date_from",
+    "date_to",
+    "offer_id",
+    "sales_campaign_ids",
+    "shows",
+    "clicks",
+    "cart_additions",
+    "ordered_count",
+    "ordered_amount",
+    "calculated_cost",
+    "payload",
+    "ingested_at",
+]
 FINANCE_COLUMNS = [
     "run_id",
     "account_id",
@@ -755,6 +828,14 @@ FINANCE_COLUMNS = [
     "event_date",
     "order_id",
     "offer_id",
+    "business_id",
+    "partner_id",
+    "contract_number",
+    "fulfillment_model",
+    "bank_order_id",
+    "bank_order_date",
+    "bank_order_amount",
+    "currency",
     "transaction_type",
     "service_type",
     "transaction_source",
@@ -786,13 +867,27 @@ NETTING_BONUSES_COLUMNS = [
 MARKETPLACE_SERVICES_COLUMNS = [
     "run_id",
     "account_id",
+    "business_id",
+    "shop_id",
+    "ad_campaign_id",
+    "attribution_level",
+    "fulfillment_model",
     "service_row_id",
     "service_sheet",
     "service_category",
+    "service_name",
     "event_date",
     "order_id",
     "offer_id",
     "campaign_id",
+    "shows",
+    "budget",
+    "prepayment",
+    "postpayment",
+    "payment_amount",
+    "act_date",
+    "source_row_num",
+    "currency",
     "cost_after_netting",
     "netted_bonuses",
     "promo_bonuses",
@@ -1657,6 +1752,14 @@ def _format_finance_rows(
             "event_date": row["day"],
             "order_id": row.get("order_id"),
             "offer_id": row.get("offer_id", ""),
+            "business_id": str(row.get("business_id") or ""),
+            "partner_id": str(row.get("partner_id") or ""),
+            "contract_number": str(row.get("contract_number") or ""),
+            "fulfillment_model": str(row.get("fulfillment_model") or ""),
+            "bank_order_id": str(row.get("bank_order_id") or ""),
+            "bank_order_date": row.get("bank_order_date"),
+            "bank_order_amount": row.get("bank_order_amount"),
+            "currency": str(row.get("currency") or "RUB"),
             "transaction_type": str(row.get("transaction_type") or "accrual"),
             "service_type": str(row.get("service_type") or ""),
             "transaction_source": str(row.get("transaction_source") or ""),
@@ -1672,20 +1775,86 @@ def _format_finance_rows(
     ]
 
 
+def _affected_year_months(start_d: date, end_d: date) -> list[tuple[int, int]]:
+    if end_d < start_d:
+        start_d, end_d = end_d, start_d
+    out: list[tuple[int, int]] = []
+    yr, mo = start_d.year, start_d.month
+    while (yr, mo) <= (end_d.year, end_d.month):
+        out.append((yr, mo))
+        if mo == 12:
+            yr, mo = yr + 1, 1
+        else:
+            mo += 1
+    return out
+
+
+def _account_has_orders_or_sales(
+    ch: Any, account_ids: list[str], start_d: date | None, end_d: date | None
+) -> bool:
+    if ch is None or not account_ids or start_d is None or end_d is None:
+        return False
+    if not hasattr(ch, "query"):
+        return False
+    params = {"aids": account_ids, "d1": start_d, "d2": end_d}
+    with contextlib.suppress(Exception):
+        rows = ch.query(
+            "SELECT count() FROM raw_ym_orders"
+            " WHERE account_id IN {aids:Array(String)}"
+            " AND toDate(created_at) BETWEEN {d1:Date} AND {d2:Date}",
+            parameters=params,
+        ).result_rows
+        if rows and int(rows[0][0] or 0) > 0:
+            return True
+    with contextlib.suppress(Exception):
+        rows = ch.query(
+            "SELECT count() FROM stg_sales"
+            " WHERE marketplace = 'ym' AND account_id IN {aids:Array(String)}"
+            " AND day BETWEEN {d1:Date} AND {d2:Date}",
+            parameters=params,
+        ).result_rows
+        if rows and int(rows[0][0] or 0) > 0:
+            return True
+    return False
+
+
+def _validate_attribution_type(attribution_type: str | None) -> str:
+    val = str(attribution_type or "CLICKS").strip().upper()
+    if val not in {"CLICKS", "SHOWS"}:
+        raise ValueError(f"Unsupported Yandex Market attribution_type: {val!r}")
+    return val
+
+
 def _format_ads_rows(
-    parsed: list[dict[str, Any]], *, run_id: str, account_id: str, default_cid: str
+    parsed: list[dict[str, Any]],
+    *,
+    run_id: str,
+    account_id: str,
+    default_cid: str,
+    business_id: str = "",
+    attribution_type: str = "CLICKS",
 ) -> list[dict[str, Any]]:
     return [
         {
             "run_id": run_id,
             "account_id": account_id,
+            "business_id": str(row.get("business_id") or business_id),
+            "shop_id": str(row.get("shop_id") or ""),
+            "attribution_level": str(row.get("attribution_level") or "business"),
+            "attribution_type": str(row.get("attribution_type") or attribution_type),
             "day": row["day"],
-            "campaign_id": str(row.get("_campaignId") or default_cid),
+            "campaign_id": str(
+                row.get("campaign_id")
+                or row.get("_campaignId")
+                or ("" if row.get("attribution_level") == "business" else default_cid)
+            ),
             "offer_id": row.get("offer_id", ""),
             "product_id": row.get("product_id", 0),
-            "impressions": row.get("shows", 0),
+            "impressions": row.get("impressions", row.get("shows", 0)),
             "clicks": row.get("clicks", 0),
-            "cost": row.get("cost_cash_rub", row.get("amount", 0.0)),
+            "cart_additions": row.get("cart_additions", 0),
+            "cost": row.get("cost", row.get("cost_cash_rub", row.get("amount", 0.0))),
+            "calculated_cost": row.get("calculated_cost", 0.0),
             "orders": row.get("orders", 0),
             "revenue": row.get("revenue", 0.0),
             "cost_cash_rub": row.get("cost_cash_rub", row.get("amount", 0.0)),
@@ -1711,52 +1880,91 @@ def _collect_business_report(
     date_from: str | date | None = None,
     date_to: str | date | None = None,
     account_id: str | None = None,
+    attribution_type: str = "CLICKS",
 ) -> dict[str, Any]:
     safe = max(1, min(days, 730))
     recent = name.endswith("recent")
     source = f"ym_{name.split('_')[1]}"
+    attr_type = _validate_attribution_type(attribution_type)
+    biz_id = _business_id()
     all_targets = _targets(None)
     active_targets = _targets(account_id)
     primary_aid = _primary_account_id()
     lock_aid = account_id or primary_aid
     aid_to_cid = {aid: cid for cid, aid in all_targets}
-    cid_to_aid = {_normalize_campaign_id(cid): aid for cid, aid in all_targets}
-    parse_stats: dict[str, Any] = {"bonus_rows": 0, "min_event_date": None}
+    parse_stats: dict[str, Any] = {
+        "bonus_rows": 0,
+        "offers_rows": 0,
+        "min_event_date": None,
+        "requested_from": None,
+        "requested_to": None,
+        "read_rows": 0,
+        "accepted_money": 0,
+        "accepted_bonus": 0,
+        "cancelled_money": 0,
+        "filtered_out": 0,
+        "rejected": 0,
+        "rejected_reasons": {},
+    }
     order_owners_cache: dict[int, str] = {}
 
-    def fetch(client: YmClient, now: datetime) -> list[dict[str, Any]]:
-        allow_business_wide = os.getenv("YM_ALLOW_BUSINESS_WIDE_ADS", "").strip().lower() in {
-            "1",
-            "true",
-            "yes",
-            "on",
-        }
-        shops: list[dict[str, Any]] = []
-        all_shops_connected = False
-        boost_unattributed_aid: str | None = primary_aid
-        if report_type == "shows-boost":
-            shops = [
-                r
-                for r in client.campaigns()
-                if _campaign_business_id(r) in {None, int(_business_id())}
-            ]
-            all_business_cids = {str(s["id"]) for s in shops if s.get("id") is not None}
-            configured_cids = {cid for cid, _ in all_targets}
-            all_shops_connected = bool(all_business_cids) and all_business_cids.issubset(
-                configured_cids
+    def _delete_ads_slice(ch_client: Any, win_start: date, win_end: date) -> None:
+        if not hasattr(ch_client, "command"):
+            return
+        try:
+            ch_client.command(
+                "ALTER TABLE raw_ym_ads DELETE WHERE account_id = {aid:String}"
+                " AND business_id = {bid:String}"
+                " AND attribution_type = {atype:String}"
+                " AND day BETWEEN {d1:Date} AND {d2:Date}",
+                parameters={
+                    "aid": primary_aid,
+                    "bid": biz_id,
+                    "atype": attr_type,
+                    "d1": win_start,
+                    "d2": win_end,
+                },
             )
-            if (not all_shops_connected or len(shops) == 0) and (
-                not allow_business_wide or len(shops) == 0
-            ):
-                raise ValueError(
-                    "shows-boost report is business-wide; "
-                    "cannot attribute it to one of multiple shops"
-                )
-            if not all_shops_connected and shops:
-                shop_ids = [int(s["id"]) for s in shops if s.get("id") is not None]
-                min_cid = str(min(shop_ids)) if shop_ids else ""
-                boost_unattributed_aid = cid_to_aid.get(min_cid)
+        except Exception:
+            LOGGER.warning(
+                "ym_ads_slice_delete_failed",
+                account_id=primary_aid,
+                business_id=biz_id,
+                attribution_type=attr_type,
+                date_from=win_start.isoformat(),
+                date_to=win_end.isoformat(),
+                exc_info=True,
+            )
 
+    def _delete_ads_offers_slice(ch_client: Any, win_start: date, win_end: date) -> None:
+        if not hasattr(ch_client, "command"):
+            return
+        try:
+            ch_client.command(
+                "ALTER TABLE raw_ym_ads_offers DELETE WHERE account_id = {aid:String}"
+                " AND business_id = {bid:String}"
+                " AND attribution_type = {atype:String}"
+                " AND date_from = {d1:Date} AND date_to = {d2:Date}",
+                parameters={
+                    "aid": primary_aid,
+                    "bid": biz_id,
+                    "atype": attr_type,
+                    "d1": win_start,
+                    "d2": win_end,
+                },
+            )
+        except Exception:
+            LOGGER.warning(
+                "ym_ads_offers_slice_delete_failed",
+                account_id=primary_aid,
+                business_id=biz_id,
+                attribution_type=attr_type,
+                date_from=win_start.isoformat(),
+                date_to=win_end.isoformat(),
+                exc_info=True,
+            )
+
+    def fetch(client: YmClient, now: datetime) -> list[dict[str, Any]]:
         ch = get_ch_client()
         explicit_from = _parse_optional_date(date_from)
         explicit_to = _parse_optional_date(date_to)
@@ -1775,6 +1983,8 @@ def _collect_business_report(
         start = max(date(2022, 1, 1), min(start, end_limit))
         req_start = start
         req_end = end_limit
+        parse_stats["requested_from"] = req_start
+        parse_stats["requested_to"] = req_end
         flush = _WINDOW_FLUSH_CTX.get()
         result: list[dict[str, Any]] = []
         window_index = 0
@@ -1785,48 +1995,100 @@ def _collect_business_report(
             body: dict[str, Any] = {
                 "dateFrom": start.isoformat(),
                 "dateTo": end.isoformat(),
-                "businessId": int(_business_id()),
+                "businessId": int(biz_id),
             }
-            if report_type == "united-netting":
-                body["campaignIds"] = [int(cid) for cid, _ in active_targets]
             if report_type == "shows-boost":
-                body["attributionType"] = "CLICKS"
+                body["attributionType"] = attr_type
+                if hasattr(client, "generate_and_fetch_shows_boost_report"):
+                    sb_result = client.generate_and_fetch_shows_boost_report(body)
+                    raw_campaigns = list(sb_result.get("campaigns") or [])
+                    raw_offers = list(sb_result.get("offers") or [])
+                    LOGGER.info(
+                        "ym_shows_boost_fetched",
+                        report_id=sb_result.get("report_id", ""),
+                        status=sb_result.get("status", ""),
+                        sheets=sb_result.get("sheets", []),
+                        campaigns_raw_count=len(raw_campaigns),
+                        offers_raw_count=len(raw_offers),
+                        attribution_type=attr_type,
+                        date_from=start.isoformat(),
+                        date_to=end.isoformat(),
+                    )
+                else:
+                    raw_campaigns = list(client.generate_and_fetch_report(report_type, body))
+                    raw_offers = []
+                    LOGGER.info(
+                        "ym_shows_boost_fetched_fallback",
+                        campaigns_raw_count=len(raw_campaigns),
+                        offers_raw_count=0,
+                        attribution_type=attr_type,
+                        date_from=start.isoformat(),
+                        date_to=end.isoformat(),
+                    )
+                # Always store business-level shows-boost data under primary_aid with shop_id=""
+                # NEVER match saleCampaignId against shop cid_to_aid!
+                parsed_offers = (
+                    parse_shows_boost_offers(
+                        raw_offers,
+                        run_id="00000000-0000-0000-0000-000000000000",
+                        account_id=primary_aid,
+                        business_id=biz_id,
+                        attribution_type=attr_type,
+                        date_from=start,
+                        date_to=end,
+                    )
+                    if raw_offers
+                    else []
+                )
+                # Atomic slice replacement AFTER download & parse succeed
+                _delete_ads_slice(ch, start, end)
+                if parsed_offers:
+                    _delete_ads_offers_slice(ch, start, end)
+                    try:
+                        parse_stats["offers_rows"] += int(
+                            insert_rows(ch, "raw_ym_ads_offers", ADS_OFFERS_COLUMNS, parsed_offers)
+                            or 0
+                        )
+                    except Exception:
+                        LOGGER.warning(
+                            "ym_ads_offers_insert_failed",
+                            account_id=primary_aid,
+                            rows=len(parsed_offers),
+                            exc_info=True,
+                        )
+                win_records = [
+                    {
+                        **normalize_report_row(row),
+                        "_accountId": primary_aid,
+                        "_businessId": biz_id,
+                        "_attributionType": attr_type,
+                    }
+                    for row in raw_campaigns
+                    if isinstance(row, dict)
+                ]
+                if flush is not None:
+                    flush(win_records, start, end, req_start, req_end)
+                else:
+                    result.extend(win_records)
+                window_index += 1
+                start = end + timedelta(days=1)
+                continue
+
             report_rows = [
                 normalize_report_row(r) for r in client.generate_and_fetch_report(report_type, body)
             ]
 
-            if report_type == "united-netting":
-                routed, dropped_foreign = _route_ym_business_rows(
-                    report_rows,
-                    all_targets,
-                    primary_account_id=primary_aid,
-                    ch=ch,
-                    order_owners_cache=order_owners_cache,
-                )
-                if dropped_foreign:
-                    LOGGER.info("ym_united_netting_dropped_foreign_rows", dropped=dropped_foreign)
-            else:
-                routed = {aid: [] for _, aid in all_targets}
-                unattributed_skipped = 0
-                for row in report_rows:
-                    explicit_cids = _extract_row_campaign_ids(row)
-                    if explicit_cids:
-                        matched_cid = next((c for c in explicit_cids if c in cid_to_aid), None)
-                        if matched_cid is not None:
-                            routed[cid_to_aid[matched_cid]].append(
-                                {**row, "_campaignId": matched_cid}
-                            )
-                    elif all_shops_connected or allow_business_wide:
-                        if boost_unattributed_aid and boost_unattributed_aid in routed:
-                            routed[boost_unattributed_aid].append(
-                                {**row, "_campaignId": aid_to_cid.get(boost_unattributed_aid, "")}
-                            )
-                    else:
-                        unattributed_skipped += 1
-                if unattributed_skipped:
-                    LOGGER.warning("ym_ads_unattributed_rows_skipped", skipped=unattributed_skipped)
+            routed, dropped_foreign = _route_ym_business_rows(
+                report_rows,
+                all_targets,
+                primary_account_id=primary_aid,
+                ch=ch,
+                order_owners_cache=order_owners_cache,
+            )
+            if dropped_foreign:
+                LOGGER.info("ym_united_netting_dropped_foreign_rows", dropped=dropped_foreign)
 
-            win_records: list[dict[str, Any]] = []
+            win_records = []
             for _, aid in active_targets:
                 for row in routed.get(aid, []):
                     win_records.append({**row, "_accountId": aid})
@@ -1849,17 +2111,35 @@ def _collect_business_report(
 
         formatted_all: list[dict[str, Any]] = []
         for aid, aid_records in grouped.items():
-            parsed = parser(aid_records, run_id=run_id, account_id=aid)
             if table == "raw_ym_finance":
+                if parser is parse_united_netting:
+                    parsed, bonus_rows, stats = parse_united_netting_with_stats(
+                        aid_records, run_id=run_id, account_id=aid
+                    )
+                    for k in (
+                        "read_rows",
+                        "accepted_money",
+                        "accepted_bonus",
+                        "cancelled_money",
+                        "filtered_out",
+                        "rejected",
+                    ):
+                        parse_stats[k] += int(stats.get(k) or 0)
+                    for rk, rv in (stats.get("rejected_reasons") or {}).items():
+                        parse_stats["rejected_reasons"][rk] = parse_stats["rejected_reasons"].get(
+                            rk, 0
+                        ) + int(rv)
+                else:
+                    parsed = parser(aid_records, run_id=run_id, account_id=aid)
+                    bonus_rows = parse_united_netting_bonuses(
+                        aid_records, run_id=run_id, account_id=aid
+                    )
                 for r in parsed:
                     ev = r.get("day")
                     if isinstance(ev, date) and (
                         parse_stats["min_event_date"] is None or ev < parse_stats["min_event_date"]
                     ):
                         parse_stats["min_event_date"] = ev
-                bonus_rows = parse_united_netting_bonuses(
-                    aid_records, run_id=run_id, account_id=aid
-                )
                 if bonus_rows:
                     for br in bonus_rows:
                         ev = br.get("event_date")
@@ -1885,12 +2165,24 @@ def _collect_business_report(
                         )
                 formatted_all.extend(_format_finance_rows(parsed, run_id=run_id, account_id=aid))
             else:
+                if parser is parse_shows_boost:
+                    parsed = parse_shows_boost_campaigns(
+                        aid_records,
+                        run_id=run_id,
+                        account_id=aid,
+                        business_id=biz_id,
+                        attribution_type=attr_type,
+                    )
+                else:
+                    parsed = parser(aid_records, run_id=run_id, account_id=aid)
                 formatted_all.extend(
                     _format_ads_rows(
                         parsed,
                         run_id=run_id,
                         account_id=aid,
                         default_cid=aid_to_cid.get(aid, _campaign_id()),
+                        business_id=biz_id,
+                        attribution_type=attr_type,
                     )
                 )
         return formatted_all
@@ -1899,6 +2191,66 @@ def _collect_business_report(
     business_meta = {
         "accounts": {aid: {"campaign_id": cid, "status": "success"} for cid, aid in active_targets}
     }
+
+    def _build_ingestion_stats() -> dict[str, Any]:
+        return {
+            "read_rows": parse_stats["read_rows"],
+            "accepted_money": parse_stats["accepted_money"],
+            "accepted_bonus": parse_stats["accepted_bonus"],
+            "cancelled_money": parse_stats["cancelled_money"],
+            "filtered_out": parse_stats["filtered_out"],
+            "rejected": parse_stats["rejected"],
+            "rejected_reasons": dict(parse_stats["rejected_reasons"]),
+        }
+
+    def _netting_success_meta(state: dict[str, Any]) -> dict[str, Any]:
+        req_from = state.get("requested_from") or parse_stats["requested_from"]
+        req_to = state.get("requested_to") or parse_stats["requested_to"]
+        meta: dict[str, Any] = {"ingestion_stats": _build_ingestion_stats()}
+        if isinstance(req_from, date):
+            meta["requested_from"] = req_from.isoformat()
+        if isinstance(req_to, date):
+            meta["requested_to"] = req_to.isoformat()
+        return meta
+
+    def _empty_netting_guard(ch: Any, state: dict[str, Any]) -> dict[str, Any] | None:
+        if table != "raw_ym_finance" or int(state.get("total_inserted") or 0) > 0:
+            return None
+        req_from = state.get("requested_from") or parse_stats["requested_from"]
+        req_to = state.get("requested_to") or parse_stats["requested_to"]
+        if not _account_has_orders_or_sales(ch, active_aids_list, req_from, req_to):
+            return None
+        ingestion_stats = _build_ingestion_stats()
+        return {
+            "status": "partial",
+            "reason": "empty_netting_with_sales",
+            "meta": {
+                "ingestion_stats": ingestion_stats,
+                "requested_from": req_from.isoformat() if isinstance(req_from, date) else None,
+                "requested_to": req_to.isoformat() if isinstance(req_to, date) else None,
+            },
+            "result": {"ingestion_stats": ingestion_stats},
+        }
+
+    collect_kwargs: dict[str, Any] = {
+        "account_id": lock_aid,
+        "watermark": recent,
+        "backfill_days": None if recent else safe,
+        "retry_kwargs": {"account_id": account_id}
+        if (recent and account_id)
+        else (
+            {"days": safe, **({"account_id": account_id} if account_id else {})}
+            if not recent
+            else {}
+        ),
+        "bind_retry_account": account_id is not None,
+        "extra_account_ids": active_aids_list if len(active_aids_list) > 1 else None,
+        "extra_meta": business_meta if len(active_aids_list) > 1 else None,
+    }
+    if table == "raw_ym_finance":
+        collect_kwargs["skip_watermark_if"] = _empty_netting_guard
+        collect_kwargs["success_meta_fn"] = _netting_success_meta
+
     out = _collect(
         name,
         source,
@@ -1906,19 +2258,7 @@ def _collect_business_report(
         columns,
         fetch,
         parse,
-        account_id=lock_aid,
-        watermark=recent,
-        backfill_days=None if recent else safe,
-        retry_kwargs={"account_id": account_id}
-        if (recent and account_id)
-        else (
-            {"days": safe, **({"account_id": account_id} if account_id else {})}
-            if not recent
-            else {}
-        ),
-        bind_retry_account=account_id is not None,
-        extra_account_ids=active_aids_list if len(active_aids_list) > 1 else None,
-        extra_meta=business_meta if len(active_aids_list) > 1 else None,
+        **collect_kwargs,
     )
     if (
         isinstance(out, dict)
@@ -1933,6 +2273,11 @@ def _collect_business_report(
                 set_watermark(ch, source, aid, now_wm)
     if table == "raw_ym_finance" and isinstance(out, dict):
         out["bonus_rows"] = parse_stats["bonus_rows"]
+        out.setdefault("ingestion_stats", _build_ingestion_stats())
+        if parse_stats["requested_from"] is not None:
+            out.setdefault("requested_from", parse_stats["requested_from"].isoformat())
+        if parse_stats["requested_to"] is not None:
+            out.setdefault("requested_to", parse_stats["requested_to"].isoformat())
         if parse_stats["min_event_date"] is not None:
             out["min_event_date"] = parse_stats["min_event_date"].isoformat()
     return out
@@ -1949,6 +2294,7 @@ def _collect_report(
     date_from: str | date | None = None,
     date_to: str | date | None = None,
     account_id: str | None = None,
+    attribution_type: str = "CLICKS",
 ) -> dict[str, Any]:
     if report_type == "shows-sales":
         return _collect_shows_sales_report(
@@ -1971,6 +2317,7 @@ def _collect_report(
         date_from=date_from,
         date_to=date_to,
         account_id=account_id,
+        attribution_type=attribution_type,
     )
 
 
@@ -2018,7 +2365,10 @@ def ym_funnel_backfill_days(
 
 @shared_task(name="tasks.ym_collect.ym_ads_recent")
 @credentials.marketplace_task("ym")
-def ym_ads_recent(account_id: str | None = None) -> dict[str, Any]:
+def ym_ads_recent(
+    account_id: str | None = None, attribution_type: str = "CLICKS"
+) -> dict[str, Any]:
+    attr_type = _validate_attribution_type(attribution_type)
     return _collect_report(
         "ym_ads_recent",
         "shows-boost",
@@ -2027,6 +2377,7 @@ def ym_ads_recent(account_id: str | None = None) -> dict[str, Any]:
         ADS_COLUMNS,
         parse_shows_boost,
         account_id=account_id,
+        attribution_type=attr_type,
     )
 
 
@@ -2037,7 +2388,9 @@ def ym_ads_backfill_days(
     date_from: str | None = None,
     date_to: str | None = None,
     account_id: str | None = None,
+    attribution_type: str = "CLICKS",
 ) -> dict[str, Any]:
+    attr_type = _validate_attribution_type(attribution_type)
     res = _collect_report(
         "ym_ads_backfill_days",
         "shows-boost",
@@ -2048,6 +2401,7 @@ def ym_ads_backfill_days(
         date_from=date_from,
         date_to=date_to,
         account_id=account_id,
+        attribution_type=attr_type,
     )
     if res.get("status") in {"success", "partial"}:
         trigger_post_backfill_rebuild(
@@ -2136,7 +2490,6 @@ def ym_netting_bonuses_month(
         ) as lock:
             body: dict[str, Any] = {
                 "businessId": int(_business_id()),
-                "campaignIds": [int(cid) for cid, _ in active_targets],
                 "monthOfYear": {"year": target_year, "month": target_month},
             }
             raw_rows = [
@@ -2265,27 +2618,45 @@ def ym_marketplace_services_collect(
             )
             lock.ensure_held()
             if sheets:
-                parsed = parse_united_marketplace_services(sheets, run_id, primary_aid)
+                parsed = parse_united_marketplace_services(
+                    sheets, run_id, primary_aid, business_id=_business_id()
+                )
+                aid_to_cid = {aid: cid for cid, aid in all_targets}
                 cid_to_aid = {_normalize_campaign_id(cid): aid for cid, aid in all_targets}
                 all_aids = [aid for _, aid in all_targets]
                 order_owners = _load_order_owners(ch, parsed, all_aids)
                 active_aids = {aid for _, aid in active_targets}
                 routed_rows: list[dict[str, Any]] = []
                 for row in parsed:
-                    explicit_cids = _extract_row_campaign_ids(
-                        {"campaignId": row.get("campaign_id")}
+                    # Strictly route by shop_id, NEVER by ad_campaign_id!
+                    explicit_shop_ids = _extract_row_campaign_ids(
+                        {"campaignId": row.get("shop_id") or ""}
                     )
-                    if explicit_cids:
-                        matched_cid = next((c for c in explicit_cids if c in cid_to_aid), None)
+                    if explicit_shop_ids:
+                        matched_cid = next((c for c in explicit_shop_ids if c in cid_to_aid), None)
                         if matched_cid is None:
                             continue
                         target_aid = cid_to_aid[matched_cid]
+                        row_shop_id = matched_cid
+                        attr_level = "shop"
                     elif row.get("order_id") and int(row["order_id"]) in order_owners:
                         target_aid = order_owners[int(row["order_id"])]
+                        row_shop_id = aid_to_cid.get(target_aid, "")
+                        attr_level = "shop"
                     else:
                         target_aid = primary_aid
+                        row_shop_id = ""
+                        attr_level = "business"
                     if target_aid in active_aids:
-                        routed_rows.append({**row, "account_id": target_aid})
+                        routed_rows.append(
+                            {
+                                **row,
+                                "account_id": target_aid,
+                                "shop_id": row_shop_id,
+                                "campaign_id": row_shop_id,
+                                "attribution_level": attr_level,
+                            }
+                        )
                 if routed_rows:
                     total_inserted = insert_rows(
                         ch, "raw_ym_marketplace_services", MARKETPLACE_SERVICES_COLUMNS, routed_rows
@@ -2350,6 +2721,26 @@ def ym_marketplace_services_collect(
         client.close()
 
 
+def _sync_bonuses_for_window(
+    start_d: date, end_d: date, *, account_id: str | None = None
+) -> list[dict[str, Any]]:
+    results: list[dict[str, Any]] = []
+    for yr, mo in _affected_year_months(start_d, end_d):
+        try:
+            sub = ym_netting_bonuses_month(year=yr, month=mo, account_id=account_id)
+            results.append({"year": yr, "month": mo, **(sub if isinstance(sub, dict) else {})})
+        except Exception as exc:
+            LOGGER.warning(
+                "ym_netting_bonuses_month_sync_failed",
+                year=yr,
+                month=mo,
+                account_id=account_id,
+                exc_info=True,
+            )
+            results.append({"year": yr, "month": mo, "status": "failed", "error": str(exc)})
+    return results
+
+
 @shared_task(name="tasks.ym_collect.ym_finance_recent")
 @credentials.marketplace_task("ym")
 def ym_finance_recent(account_id: str | None = None) -> dict[str, Any]:
@@ -2367,8 +2758,15 @@ def ym_finance_recent(account_id: str | None = None) -> dict[str, Any]:
             res["services_sync"] = ym_marketplace_services_collect(days=7, account_id=account_id)
         except Exception:
             LOGGER.warning("ym_marketplace_services_recent_sync_failed", exc_info=True)
+        today = datetime.now(UTC).date()
         min_ev = _parse_optional_date(res.get("min_event_date"))
-        if min_ev is not None and (datetime.now(UTC).date() - min_ev).days > 3:
+        req_from = _parse_optional_date(res.get("requested_from")) or (today - timedelta(days=3))
+        req_to = _parse_optional_date(res.get("requested_to")) or today
+        win_start = min(req_from, min_ev) if min_ev is not None else req_from
+        res["bonuses_months_sync"] = _sync_bonuses_for_window(
+            win_start, req_to, account_id=account_id
+        )
+        if min_ev is not None and (today - min_ev).days > 3:
             trigger_post_backfill_rebuild(3, get_redis_client(), start_day=min_ev)
     return res
 
@@ -2403,6 +2801,10 @@ def ym_finance_backfill_days(
         min_ev = _parse_optional_date(res.get("min_event_date"))
         if min_ev is not None and min_ev < start_day:
             start_day = min_ev
+        end_day = _parse_optional_date(date_to) or datetime.now(UTC).date()
+        res["bonuses_months_sync"] = _sync_bonuses_for_window(
+            start_day, end_day, account_id=account_id
+        )
         trigger_post_backfill_rebuild(days, get_redis_client(), start_day=start_day)
     return res
 

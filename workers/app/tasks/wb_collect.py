@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
 import logging
 import os
@@ -40,9 +41,11 @@ from collectors.wb.parsers import (
     parse_sales_report_lines,
     parse_stocks,
     parse_warehouses,
+    parse_wb_ad_clusters,
     parse_wb_ads_daily,
     parse_wb_campaigns,
 )
+from common.bidder_clusters import classify_maturity_tier
 from common.finance import FINANCE_CATEGORIES
 
 LOGGER = logging.getLogger(__name__)
@@ -742,6 +745,36 @@ def _moscow_today() -> date:
     return datetime.now(MOSCOW_TZ).date()
 
 
+def _wb_account_has_orders_or_sales(
+    ch_client: Any,
+    account_id: str,
+    start_day: date,
+    end_day: date,
+) -> bool:
+    if ch_client is None or not account_id or not hasattr(ch_client, "query"):
+        return False
+    params = {"aid": account_id, "d1": start_day, "d2": end_day}
+    with contextlib.suppress(Exception):
+        rows = ch_client.query(
+            "SELECT count() FROM stg_sales"
+            " WHERE marketplace = 'wb' AND account_id = {aid:String}"
+            " AND day BETWEEN {d1:Date} AND {d2:Date}",
+            parameters=params,
+        ).result_rows
+        if rows and int(rows[0][0] or 0) > 0:
+            return True
+    with contextlib.suppress(Exception):
+        rows = ch_client.query(
+            "SELECT count() FROM raw_wb_orders"
+            " WHERE account_id = {aid:String}"
+            " AND toDate(event_ts, 'Europe/Moscow') BETWEEN {d1:Date} AND {d2:Date}",
+            parameters=params,
+        ).result_rows
+        if rows and int(rows[0][0] or 0) > 0:
+            return True
+    return False
+
+
 def _collect_sales_report(
     account_id: str,
     from_day: date,
@@ -763,6 +796,7 @@ def _collect_sales_report(
     end_day = min(to_day or today, today)
     start_day = min(max(from_day, endpoints.SALES_REPORT_EARLIEST_DAY), end_day)
 
+    read_rows = 0
     inserted = 0
     completed_from: date | None = None
     completed_to: date | None = None
@@ -777,6 +811,7 @@ def _collect_sales_report(
             for chunk_from, chunk_to in date_chunks(start_day, end_day, chunk_days=7):
                 lock.ensure_held()
                 lines = wb.sales_report_lines(chunk_from, chunk_to)
+                read_rows += len(lines)
                 rows = parse_sales_report_lines(lines, run_id=run_id, account_id=account_id)
                 if not rows:
                     observe_empty_payload("wb_finance_report")
@@ -786,6 +821,39 @@ def _collect_sales_report(
                 if completed_from is None:
                     completed_from = chunk_from
                 completed_to = chunk_to
+
+            ingestion_stats = {
+                "read_rows": read_rows,
+                "accepted_rows": inserted,
+                "filtered_out": max(0, read_rows - inserted),
+                "rejected": 0,
+            }
+            if inserted == 0 and _wb_account_has_orders_or_sales(
+                ch_client, account_id, start_day, end_day
+            ):
+                log_task_run(
+                    ch_client,
+                    task_name,
+                    run_id,
+                    started_at,
+                    "partial",
+                    0,
+                    "wb realization report returned 0 rows with existing orders/sales",
+                    meta={
+                        "from_day": start_day.isoformat(),
+                        "to_day": end_day.isoformat(),
+                        "reason": "empty_finance_with_sales",
+                        "ingestion_stats": ingestion_stats,
+                    },
+                )
+                return {
+                    "status": "partial",
+                    "reason": "empty_finance_with_sales",
+                    "rows": 0,
+                    "from_day": start_day.isoformat(),
+                    "to_day": end_day.isoformat(),
+                    "ingestion_stats": ingestion_stats,
+                }
 
             set_watermark(
                 ch_client,
@@ -801,13 +869,18 @@ def _collect_sales_report(
                 "success",
                 inserted,
                 "wb realization report collected",
-                meta={"from_day": start_day.isoformat(), "to_day": end_day.isoformat()},
+                meta={
+                    "from_day": start_day.isoformat(),
+                    "to_day": end_day.isoformat(),
+                    "ingestion_stats": ingestion_stats,
+                },
             )
             return {
                 "status": "success",
                 "rows": inserted,
                 "from_day": start_day.isoformat(),
                 "to_day": end_day.isoformat(),
+                "ingestion_stats": ingestion_stats,
             }
     except LockNotAcquiredError:
         return {"status": "skipped", "reason": "lock_not_acquired"}
@@ -1055,6 +1128,365 @@ def wb_ads_daily(
             return {"status": "success", "rows": inserted, "days": safe_days}
     except LockNotAcquiredError:
         return {"status": "skipped", "reason": "lock_not_acquired"}
+    except Exception as exc:
+        log_task_run(ch_client, task_name, run_id, started_at, "failed", 0, str(exc))
+        raise
+    finally:
+        wb.close()
+
+
+RAW_WB_AD_CLUSTERS_DAILY_COLUMNS = [
+    "run_id",
+    "account_id",
+    "day",
+    "campaign_id",
+    "product_id",
+    "cluster_id",
+    "norm_query",
+    "impressions",
+    "clicks",
+    "adds_to_cart",
+    "orders",
+    "cost",
+    "revenue",
+    "avg_pos",
+    "current_bid",
+    "status",
+    "payload",
+]
+
+MRT_AD_CLUSTER_STATS_COLUMNS = [
+    "day",
+    "marketplace",
+    "account_id",
+    "campaign_id",
+    "product_id",
+    "cluster_id",
+    "norm_query",
+    "impressions",
+    "clicks",
+    "adds_to_cart",
+    "orders",
+    "cost_rub",
+    "revenue_rub",
+    "ctr_pct",
+    "cr_pct",
+    "cpo_rub",
+    "drr_pct",
+    "avg_pos",
+    "current_bid",
+    "status",
+    "maturity_tier",
+    "updated_at",
+]
+
+
+def _extract_wb_cluster_items(
+    ch_client: Any,
+    account_id: str,
+    campaigns: list[dict[str, Any]],
+) -> list[tuple[int, int] | int]:
+    items: list[tuple[int, int] | int] = []
+    seen_pairs: set[tuple[int, int]] = set()
+    campaigns_with_nms: set[int] = set()
+    all_cids: list[int] = []
+
+    def _add_pair(cid: int, nm: int) -> None:
+        if cid <= 0:
+            return
+        if nm > 0:
+            campaigns_with_nms.add(cid)
+            if (cid, nm) not in seen_pairs:
+                seen_pairs.add((cid, nm))
+                items.append((cid, nm))
+
+    for camp in campaigns:
+        if not isinstance(camp, dict):
+            continue
+        raw_cid = camp.get("advertId") or camp.get("id")
+        try:
+            cid = int(raw_cid) if raw_cid is not None else 0
+        except TypeError, ValueError:
+            cid = 0
+        if cid <= 0:
+            continue
+        all_cids.append(cid)
+
+        for key in ("nms", "nm_ids", "nmIds"):
+            raw_nms = camp.get(key)
+            if isinstance(raw_nms, list):
+                for nm in raw_nms:
+                    with contextlib.suppress(TypeError, ValueError):
+                        _add_pair(cid, int(nm))
+
+        auto_params = camp.get("autoParams")
+        if isinstance(auto_params, dict) and isinstance(auto_params.get("nms"), list):
+            for nm in auto_params["nms"]:
+                with contextlib.suppress(TypeError, ValueError):
+                    _add_pair(cid, int(nm))
+
+        for params_key in ("unitedParams", "params"):
+            params_list = camp.get(params_key)
+            if isinstance(params_list, list):
+                for block in params_list:
+                    if isinstance(block, dict) and isinstance(block.get("nms"), list):
+                        for nm in block["nms"]:
+                            with contextlib.suppress(TypeError, ValueError):
+                                _add_pair(cid, int(nm))
+
+    with contextlib.suppress(Exception):
+        rule_rows = ch_client.query(
+            "SELECT campaign_id, product_id FROM dim_ad_rule FINAL"
+            " WHERE marketplace = 'wb' AND account_id = {aid:String} AND is_active = 1",
+            parameters={"aid": account_id},
+        ).result_rows
+        for raw_cid, raw_pid in rule_rows:
+            with contextlib.suppress(TypeError, ValueError):
+                cid = int(raw_cid)
+                if cid > 0 and cid not in all_cids:
+                    all_cids.append(cid)
+                if raw_pid and str(raw_pid).isdigit():
+                    _add_pair(cid, int(raw_pid))
+
+    if not all_cids:
+        with contextlib.suppress(Exception):
+            camp_rows = ch_client.query(
+                "SELECT campaign_id FROM dim_ad_campaign FINAL"
+                " WHERE marketplace = 'wb' AND account_id = {aid:String}",
+                parameters={"aid": account_id},
+            ).result_rows
+            for (raw_cid,) in camp_rows:
+                with contextlib.suppress(TypeError, ValueError):
+                    cid = int(raw_cid)
+                    if cid > 0 and cid not in all_cids:
+                        all_cids.append(cid)
+
+    for cid in all_cids:
+        if cid not in campaigns_with_nms and (cid, 0) not in seen_pairs:
+            seen_pairs.add((cid, 0))
+            items.append(cid)
+
+    return items
+
+
+def _build_cluster_mart_rows(raw_rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    now = datetime.now(UTC).replace(microsecond=0)
+    grouped: dict[tuple[date, str, str, str, str], dict[str, Any]] = {}
+    for r in raw_rows:
+        key = (
+            r["day"],
+            str(r["account_id"]),
+            str(r["campaign_id"]),
+            str(r.get("product_id") or ""),
+            str(r["cluster_id"]),
+        )
+        bucket = grouped.get(key)
+        if bucket is None:
+            grouped[key] = {
+                "day": r["day"],
+                "marketplace": "wb",
+                "account_id": str(r["account_id"]),
+                "campaign_id": str(r["campaign_id"]),
+                "product_id": str(r.get("product_id") or ""),
+                "cluster_id": str(r["cluster_id"]),
+                "norm_query": str(r.get("norm_query") or r["cluster_id"]),
+                "impressions": int(r.get("impressions") or 0),
+                "clicks": int(r.get("clicks") or 0),
+                "adds_to_cart": int(r.get("adds_to_cart") or 0),
+                "orders": int(r.get("orders") or 0),
+                "cost_rub": float(r.get("cost") or 0.0),
+                "revenue_rub": float(r.get("revenue") or 0.0),
+                "avg_pos_sum": float(r.get("avg_pos") or 0.0)
+                if float(r.get("avg_pos") or 0.0) > 0
+                else 0.0,
+                "avg_pos_cnt": 1 if float(r.get("avg_pos") or 0.0) > 0 else 0,
+                "current_bid": float(r.get("current_bid") or 0.0)
+                if float(r.get("current_bid") or 0.0) > 0
+                else None,
+                "status": str(r.get("status") or "active"),
+            }
+        else:
+            bucket["impressions"] += int(r.get("impressions") or 0)
+            bucket["clicks"] += int(r.get("clicks") or 0)
+            bucket["adds_to_cart"] += int(r.get("adds_to_cart") or 0)
+            bucket["orders"] += int(r.get("orders") or 0)
+            bucket["cost_rub"] += float(r.get("cost") or 0.0)
+            bucket["revenue_rub"] += float(r.get("revenue") or 0.0)
+            if float(r.get("avg_pos") or 0.0) > 0:
+                bucket["avg_pos_sum"] += float(r["avg_pos"])
+                bucket["avg_pos_cnt"] += 1
+            if float(r.get("current_bid") or 0.0) > 0:
+                bucket["current_bid"] = float(r["current_bid"])
+            if r.get("status") == "excluded":
+                bucket["status"] = "excluded"
+
+    mart_rows: list[dict[str, Any]] = []
+    for bucket in grouped.values():
+        impressions = bucket["impressions"]
+        clicks = bucket["clicks"]
+        adds_to_cart = bucket["adds_to_cart"]
+        orders = bucket["orders"]
+        cost_rub = round(bucket["cost_rub"], 2)
+        revenue_rub = round(bucket["revenue_rub"], 2)
+        ctr_pct = round((clicks / impressions) * 100.0, 4) if impressions > 0 else 0.0
+        cr_pct = round((orders / clicks) * 100.0, 4) if clicks > 0 else 0.0
+        cpo_rub = round(cost_rub / orders, 2) if orders > 0 else None
+        drr_pct = round((cost_rub / revenue_rub) * 100.0, 2) if revenue_rub > 0.0 else None
+        avg_pos = (
+            round(bucket["avg_pos_sum"] / bucket["avg_pos_cnt"], 2)
+            if bucket["avg_pos_cnt"] > 0
+            else None
+        )
+        maturity_tier = classify_maturity_tier(impressions, clicks, adds_to_cart, orders)
+        mart_rows.append(
+            {
+                "day": bucket["day"],
+                "marketplace": "wb",
+                "account_id": bucket["account_id"],
+                "campaign_id": bucket["campaign_id"],
+                "product_id": bucket["product_id"],
+                "cluster_id": bucket["cluster_id"],
+                "norm_query": bucket["norm_query"],
+                "impressions": impressions,
+                "clicks": clicks,
+                "adds_to_cart": adds_to_cart,
+                "orders": orders,
+                "cost_rub": cost_rub,
+                "revenue_rub": revenue_rub,
+                "ctr_pct": ctr_pct,
+                "cr_pct": cr_pct,
+                "cpo_rub": cpo_rub,
+                "drr_pct": drr_pct,
+                "avg_pos": avg_pos,
+                "current_bid": bucket["current_bid"],
+                "status": bucket["status"],
+                "maturity_tier": maturity_tier,
+                "updated_at": now,
+            }
+        )
+    return mart_rows
+
+
+@shared_task(name="tasks.wb_collect.wb_ad_clusters_daily")
+@credentials.marketplace_task("wb")
+def wb_ad_clusters_daily(
+    days: int | None = None,
+    account_id: str = WB_ACCOUNT_ID,
+    date_from: str | None = None,
+    date_to: str | None = None,
+) -> dict[str, Any]:
+    task_name = "tasks.wb_collect.wb_ad_clusters_daily"
+    run_id, started_at = new_run_context()
+    ch_client = get_ch_client()
+    is_backfill = days is not None or date_from is not None
+    if not is_backfill:
+        cfg = get_dataset_sync_settings(ch_client, "wb", "ads", default_overlap_days=7)
+        if not cfg["enabled"]:
+            return {"status": "skipped", "reason": "disabled_in_sync_settings"}
+        lookback_days = max(7, cfg["overlap_days"])
+    else:
+        lookback_days = max(1, min(days or 7, 90))
+
+    wb = _wb_client("promotion")
+    if wb is None:
+        log_task_run(ch_client, task_name, run_id, started_at, "skipped", 0, "missing WB tokens")
+        return {"status": "skipped", "reason": "missing WB tokens"}
+    ensure_marketplace_account_registered(ch_client, "wb", account_id)
+
+    today = _moscow_today()
+    parsed_from = parse_optional_date(date_from)
+    parsed_to = parse_optional_date(date_to)
+    end_day = parsed_to or today
+    if parsed_from is not None:
+        from_day = min(parsed_from, end_day)
+        safe_days = max(1, (end_day - from_day).days + 1)
+    else:
+        safe_days = max(1, min(lookback_days, 90))
+        from_day = end_day - timedelta(days=safe_days - 1)
+
+    redis_client = get_redis_client()
+    try:
+        with lock_scope(
+            redis_client=redis_client,
+            source="wb_ad_clusters",
+            account_id=account_id,
+            ttl_seconds=900,
+            auto_renew=True,
+        ):
+            campaigns = wb.promotion_campaigns()
+            cluster_items = _extract_wb_cluster_items(ch_client, account_id, campaigns)
+            if not cluster_items:
+                log_task_run(
+                    ch_client,
+                    task_name,
+                    run_id,
+                    started_at,
+                    "success",
+                    0,
+                    "wb ad clusters: no campaigns",
+                )
+                return {"status": "success", "rows": 0, "mart_rows": 0, "days": safe_days}
+
+            records = wb.promotion_cluster_stats(cluster_items, from_day, end_day)
+            raw_rows = parse_wb_ad_clusters(
+                records,
+                run_id=run_id,
+                account_id=account_id,
+                default_day=end_day,
+            )
+            inserted_raw = insert_rows(
+                ch_client,
+                "raw_wb_ad_clusters_daily",
+                RAW_WB_AD_CLUSTERS_DAILY_COLUMNS,
+                raw_rows,
+            )
+            mart_rows = _build_cluster_mart_rows(raw_rows)
+            inserted_mart = insert_rows(
+                ch_client,
+                "mrt_ad_cluster_stats",
+                MRT_AD_CLUSTER_STATS_COLUMNS,
+                mart_rows,
+            )
+            log_task_run(
+                ch_client,
+                task_name,
+                run_id,
+                started_at,
+                "success",
+                inserted_raw,
+                f"wb ad clusters daily (mart={inserted_mart})",
+            )
+            return {
+                "status": "success",
+                "rows": inserted_raw,
+                "mart_rows": inserted_mart,
+                "days": safe_days,
+            }
+    except LockNotAcquiredError:
+        return {"status": "skipped", "reason": "lock_not_acquired"}
+    except httpx.HTTPStatusError as exc:
+        if exc.response is not None and exc.response.status_code == 429:
+            return handle_collector_rate_limit(
+                ch_client,
+                redis_client,
+                marketplace="wb",
+                exc=exc,
+                task_name=task_name,
+                run_id=run_id,
+                started=started_at,
+                source="wb_ad_clusters",
+                account_id=account_id,
+                total_inserted=0,
+                completed_from=None,
+                completed_to=None,
+                requested_from=from_day,
+                requested_to=end_day,
+                watermark=False,
+                retry_kwargs={"account_id": account_id},
+                backfill_days=days,
+            )
+        log_task_run(ch_client, task_name, run_id, started_at, "failed", 0, str(exc))
+        raise
     except Exception as exc:
         log_task_run(ch_client, task_name, run_id, started_at, "failed", 0, str(exc))
         raise

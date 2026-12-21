@@ -46,6 +46,13 @@ PERFORMANCE_BASE_URL = "https://api-performance.ozon.ru"
 PERFORMANCE_TOKEN_PATH = "/api/client/token"
 PERFORMANCE_DAILY_STATS_PATH = "/api/client/statistics/daily/json"
 PERFORMANCE_CAMPAIGNS_PATH = "/api/client/campaign"
+PERFORMANCE_CAMPAIGN_DETAIL_PATH = "/api/client/campaign/{campaign_id}"
+PERFORMANCE_CAMPAIGN_ACTIVATE_PATH = "/api/client/campaign/{campaign_id}/activate"
+PERFORMANCE_CAMPAIGN_DEACTIVATE_PATH = "/api/client/campaign/{campaign_id}/deactivate"
+PERFORMANCE_CAMPAIGN_PRODUCTS_PATH = "/api/client/campaign/{campaign_id}/products"
+PERFORMANCE_CAMPAIGN_SEARCH_STOP_WORDS_PATH = (
+    "/api/client/campaign/{campaign_id}/search_promo/stop_words"
+)
 
 # Catalogue (history store)
 PRODUCT_LIST_PATH = "/v3/product/list"  # last_id pagination

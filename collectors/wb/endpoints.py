@@ -45,6 +45,13 @@ ADVERT_LIST_PATH = "/api/advert/v3/adverts"
 ADVERT_LIST_PAGE_LIMIT = 50
 ADVERT_LIST_MAX_PAGES = 200
 ADVERT_FULLSTATS_PATH = "/adv/v2/fullstats"
+ADVERT_PAUSE_PATH = "/adv/v0/pause"
+ADVERT_START_PATH = "/adv/v0/start"
+ADVERT_AUTO_SET_EXCLUDED_PATH = "/adv/v1/auto/set-excluded"
+ADVERT_SEARCH_SET_EXCLUDED_PATH = "/adv/v1/search/set-excluded"
+ADVERT_AUTO_STAT_WORDS_PATH = "/adv/v2/auto/stat-words"
+ADVERT_NORMQUERY_STATS_PATH = "/adv/v0/normquery/stats"
+ADVERT_NORMQUERY_LIST_PATH = "/adv/v0/normquery/list"
 
 # Catalogue (history store): product cards and seller prices
 CONTENT_BASE_URL = "https://content-api.wildberries.ru"

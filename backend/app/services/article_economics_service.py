@@ -14,6 +14,7 @@ from typing import Any
 
 import structlog
 from app.services.daily_pnl_service import DailyPnlService, allocate
+from app.services.supply_batch_service import SupplyBatchService
 from app.services.tenancy import filter_active_accounts
 from clickhouse_connect.driver import Client
 
@@ -24,6 +25,11 @@ from common.article_economics import (
     AccrualEconomics,
     metric_row,
     number,
+)
+from common.cogs_resolver import (
+    CogsResolutionResult,
+    InventoryEvent,
+    resolve_cogs_multi_sku,
 )
 from common.finance import classify_ym_finance, classify_ym_netting_contour
 from common.fulfillment import expand_fulfillment_filter, normalize_fulfillment_model
@@ -78,6 +84,60 @@ def _extract_ym_comm_subtypes(
     return out
 
 
+def _parse_event_date(raw_val: Any) -> date | None:
+    if isinstance(raw_val, date):
+        return raw_val
+    s = str(raw_val or "")[:10]
+    if len(s) == 10:
+        try:
+            return date.fromisoformat(s)
+        except ValueError:
+            return None
+    return None
+
+
+def _classify_ym_non_sale_category(status: str, substatus: str = "", svc_text: str = "") -> str:
+    st = status.upper().strip()
+    sub = substatus.upper().strip()
+    txt = svc_text.lower()
+    if "UNREDEEMED" in st or "UNREDEEMED" in sub or "невыкуп" in txt:
+        return "unredeemed"
+    if "CANCELLED" in st or "CANCELLED" in sub or "отмен" in txt:
+        return "cancelled"
+    return "open"
+
+
+def _ym_service_mapping(
+    sheet: str,
+    svc_cat: str,
+    cost_after: Decimal,
+    netted: Decimal,
+) -> tuple[str, str, Decimal]:
+    if sheet == "placement":
+        return "commission", "commission", cost_after + netted
+    if sheet == "delivery_customer":
+        return "logistics", "logistics_delivery", cost_after
+    if sheet == "middle_mile":
+        if svc_cat == "reverse_logistics":
+            return "reverse_logistics", "reverse_logistics", cost_after + netted
+        return "logistics", "logistics_middle_mile", cost_after + netted
+    if sheet == "order_processing":
+        return "logistics", "logistics_middle_mile", cost_after
+    if sheet == "payment_acceptance":
+        return "acquiring", "acquiring_acceptance", cost_after
+    if sheet == "payment_transfer":
+        return "acquiring", "acquiring_transfer", cost_after
+    if sheet == "returns_storage":
+        return "reverse_logistics", "reverse_logistics", cost_after
+    if sheet == "reviews":
+        return "marketing", "marketing", cost_after
+    if sheet == "boost_sales":
+        # Never add separate promo_bonuses (col R) to cost/netted
+        return "marketing", "marketing", cost_after + netted
+    exp_f = svc_cat if svc_cat in EXPENSES or svc_cat == "commission" else "other_services"
+    return exp_f, exp_f, cost_after + netted
+
+
 class ArticleEconomicsService:
     def __init__(self, ch: Client, organization_id: str) -> None:
         self.ch = ch
@@ -95,7 +155,12 @@ class ArticleEconomicsService:
         ad_mode: str = "strict",
         collect_operations: bool = False,
         fulfillment_model: str = "",
+        recognition_mode: str = "operations",
+        cogs_method: str | None = None,
     ) -> dict[str, Any]:
+        resolved_cogs_method = SupplyBatchService(self.ch, self.org).resolve_cogs_method(
+            cogs_method
+        )
         allowed_models = expand_fulfillment_filter(fulfillment_model)
         sku_models: dict[tuple[str, str, str], set[str]] = defaultdict(set)
         excluded_unattributed_rub = ZERO
@@ -302,6 +367,7 @@ class ArticleEconomicsService:
         mp_last_finance_at: dict[str, str | None] = {}
         mp_finance_error_msg: dict[str, str | None] = {}
         source_coverage: dict[str, dict[str, str]] = {}
+        recognition_mode_applied: dict[str, str] = {}
 
         def _inspect_task_rate_limit(
             task_prefix: str, rate_limit_msg: str, default_fail_msg: str
@@ -329,9 +395,14 @@ class ArticleEconomicsService:
         ozon_finance_rows_by_acc: dict[str, int] = defaultdict(int)
         ozon_sales_loaded_by_acc: set[str] = set()
         ozon_ads_loaded = False
+        ozon_cis_events: dict[tuple[str, str], list[tuple[date, str, Decimal]]] = defaultdict(list)
+        ozon_cis_seen: set[tuple[str, str, str]] = set()
         if ozon_accounts:
             ozon_params = {**params, "ozon_accounts": ozon_accounts}
             ozon_posting_models: dict[tuple[str, str], str] = {}
+            ozon_delivered_postings: dict[str, set[str]] = defaultdict(set)
+            ozon_seen_op_ids: dict[str, set[str]] = defaultdict(set)
+            ozon_delivery_applied = False
             with contextlib.suppress(Exception):
                 for p_aid, p_num, p_raw in self.ch.query(
                     "SELECT account_id, posting_number, payload FROM raw_ozon_postings FINAL"
@@ -355,6 +426,22 @@ class ArticleEconomicsService:
                             pm = "FBO"
                     if pm and p_num:
                         ozon_posting_models[(str(p_aid), str(p_num))] = pm
+                    if recognition_mode == "delivery" and p_num:
+                        p_status = str(p_obj.get("status") or "").strip().lower()
+                        if (
+                            p_status == "delivered"
+                            or p_obj.get("delivered_at")
+                            or p_obj.get("fact_delivery_date")
+                        ):
+                            deliv_d = (
+                                _parse_event_date(p_obj.get("delivered_at"))
+                                or _parse_event_date(p_obj.get("fact_delivery_date"))
+                                or _parse_event_date(p_obj.get("delivering_date"))
+                                or _parse_event_date(p_obj.get("in_process_at"))
+                                or _parse_event_date(p_obj.get("created_at"))
+                            )
+                            if deliv_d is not None and date_from <= deliv_d <= date_to:
+                                ozon_delivered_postings[str(p_aid)].add(str(p_num).strip())
 
             def _ozon_op_model(acc_v: str, pl: dict[str, Any]) -> str:
                 posting_v = pl.get("posting") or {}
@@ -453,6 +540,11 @@ class ArticleEconomicsService:
                                     ozon_finance_days[acc_str].add(op_day_parsed)
                                 else:
                                     continue
+                                op_id_val = str(
+                                    payload.get("operation_id") or payload.get("accrual_id") or ""
+                                ).strip()
+                                if op_id_val:
+                                    ozon_seen_op_ids[acc_str].add(op_id_val)
                                 posting = payload.get("posting") or {}
                                 op_model = _ozon_op_model(acc_str, payload)
                                 if op_model:
@@ -526,6 +618,94 @@ class ArticleEconomicsService:
                         accounts=ozon_accounts,
                     )
                     warnings.append("Не удалось загрузить финансовые операции Ozon из ClickHouse.")
+
+                if recognition_mode == "delivery":
+                    delivered_all = sorted(
+                        {
+                            pn
+                            for a in api_ozon_accounts
+                            for pn in ozon_delivered_postings.get(a, set())
+                        }
+                    )
+                    if delivered_all:
+                        try:
+                            ext_oz_sql = (
+                                "SELECT account_id, operation_id, payload"
+                                " FROM raw_ozon_finance_ops FINAL"
+                                " WHERE account_id IN {api_ozon_accounts:Array(String)}"
+                                " AND source='accrual_by_day'"
+                                " AND operation_ts >= toDateTime("
+                                "   addDays({stop:Date}, 1), 'Europe/Moscow')"
+                                " AND operation_ts < toDateTime("
+                                "   addDays({stop:Date}, 36), 'Europe/Moscow')"
+                                " AND ("
+                                "   JSONExtractString(payload, 'posting', 'posting_number')"
+                                "     IN {delivered_postings:Array(String)}"
+                                "   OR JSONExtractString(payload, 'unit_number')"
+                                "     IN {delivered_postings:Array(String)}"
+                                " )"
+                            )
+                            delivery_cutoff = date_to + timedelta(days=35)
+                            for ext_row in self.ch.query(
+                                ext_oz_sql,
+                                parameters={
+                                    **ozon_params,
+                                    "api_ozon_accounts": api_ozon_accounts,
+                                    "delivered_postings": delivered_all,
+                                },
+                            ).result_rows:
+                                if len(ext_row) >= 3:
+                                    acc_id, op_id_col, raw = ext_row[0], ext_row[1], ext_row[2]
+                                else:
+                                    acc_id, op_id_col, raw = ext_row[0], "", ext_row[1]
+                                acc_str = str(acc_id)
+                                payload = (
+                                    json.loads(raw, parse_float=Decimal)
+                                    if isinstance(raw, str)
+                                    else raw
+                                )
+                                if not isinstance(payload, dict):
+                                    continue
+                                op_day_ext = _parse_event_date(payload.get("date"))
+                                if (
+                                    op_day_ext is None
+                                    or op_day_ext <= date_to
+                                    or op_day_ext > delivery_cutoff
+                                ):
+                                    continue
+                                posting = payload.get("posting") or {}
+                                p_num_val = str(
+                                    posting.get("posting_number")
+                                    or payload.get("unit_number")
+                                    or ""
+                                ).strip()
+                                if not p_num_val or p_num_val not in ozon_delivered_postings.get(
+                                    acc_str, set()
+                                ):
+                                    continue
+                                op_id_val = str(
+                                    op_id_col
+                                    or payload.get("operation_id")
+                                    or payload.get("accrual_id")
+                                    or ""
+                                ).strip()
+                                if op_id_val and op_id_val in ozon_seen_op_ids[acc_str]:
+                                    continue
+                                if op_id_val:
+                                    ozon_seen_op_ids[acc_str].add(op_id_val)
+                                op_model = _ozon_op_model(acc_str, payload)
+                                if allowed_models and op_model not in allowed_models:
+                                    continue
+                                engines[("ozon", acc_str)].add(payload)
+                                ozon_finance_rows_by_acc[acc_str] += 1
+                            ozon_delivery_applied = True
+                        except Exception:
+                            LOGGER.debug(
+                                "article_economics_ozon_delivery_mode_skipped",
+                                organization_id=self.org,
+                                accounts=api_ozon_accounts,
+                            )
+            recognition_mode_applied["ozon"] = "delivery" if ozon_delivery_applied else "operations"
 
             # CIS Buyouts
             snapshots: list[tuple[Any, ...]] = []
@@ -602,6 +782,17 @@ class ArticleEconomicsService:
                             ]
                         }
                         engines[("ozon", acc_str)].add_buyouts(day_val, p_line, mode=eaeu_mode)
+                        if resolved_cogs_method != "flat" and eaeu_mode != "exclude":
+                            for rec in parse_buyouts(p_line):
+                                ident = (rec["posting_number"], rec["sku"])
+                                if (
+                                    ident not in engines[("ozon", acc_str)].domestic_sales
+                                    and (acc_str, *ident) not in ozon_cis_seen
+                                ):
+                                    ozon_cis_seen.add((acc_str, *ident))
+                                    ozon_cis_events[(acc_str, rec["sku"])].append(
+                                        (day_val, rec["posting_number"], rec["quantity"])
+                                    )
                         sku_cards_fallback.setdefault(
                             ("ozon", str(sku_col).strip()),
                             {"offer_id": str(offer_col or ""), "title": str(title_col or "")},
@@ -622,6 +813,16 @@ class ArticleEconomicsService:
                     engines[("ozon", acc_str)].add_buyouts(day_val, payload, mode=eaeu_mode)
                     for record in parse_buyouts(payload):
                         sku_str = str(record["sku"])
+                        if resolved_cogs_method != "flat" and eaeu_mode != "exclude":
+                            ident = (record["posting_number"], sku_str)
+                            if (
+                                ident not in engines[("ozon", acc_str)].domestic_sales
+                                and (acc_str, *ident) not in ozon_cis_seen
+                            ):
+                                ozon_cis_seen.add((acc_str, *ident))
+                                ozon_cis_events[(acc_str, sku_str)].append(
+                                    (day_val, record["posting_number"], record["quantity"])
+                                )
                         sku_cards_fallback.setdefault(
                             ("ozon", sku_str),
                             {"offer_id": record["offer_id"], "title": record["title"]},
@@ -881,6 +1082,9 @@ class ArticleEconomicsService:
             wb_report_days: dict[str, set[date]] = defaultdict(set)
             wb_fallback_net_by_acc: dict[str, Decimal] = defaultdict(lambda: ZERO)
             wb_sales_loaded_by_acc: set[str] = set()
+            wb_seen_rrd_ids: dict[str, set[str]] = defaultdict(set)
+            wb_sale_srids: dict[str, set[str]] = defaultdict(set)
+            wb_delivery_applied = False
             wb_ads_loaded = False
 
             wb_sql = (
@@ -898,6 +1102,9 @@ class ArticleEconomicsService:
                     raw_p = r["payload"]
                     p = json.loads(raw_p, parse_float=Decimal) if isinstance(raw_p, str) else raw_p
                     if isinstance(p, dict):
+                        wb_rrd_id = str(p.get("rrd_id") or "").strip()
+                        if wb_rrd_id:
+                            wb_seen_rrd_ids[aid_val].add(wb_rrd_id)
                         op_model = _resolve_wb_op_model(aid_val, p)
                         nm_id_raw = str(p.get("nm_id") or p.get("nmId") or "").strip()
                         if nm_id_raw and nm_id_raw != "0" and op_model:
@@ -909,6 +1116,34 @@ class ArticleEconomicsService:
                                 u_eng.add_wb_realization_row(p, default_day=day_val.isoformat())
                                 excluded_unattributed_rub += u_eng.raw_total - u_before
                             continue
+                        wb_srid = str(p.get("srid") or "").strip()
+                        if wb_srid:
+                            dt_l = (
+                                str(
+                                    p.get("doc_type_name")
+                                    or p.get("docTypeName")
+                                    or p.get("doc_type")
+                                    or ""
+                                )
+                                .strip()
+                                .lower()
+                            )
+                            on_l = (
+                                str(
+                                    p.get("supplier_oper_name")
+                                    or p.get("sellerOperName")
+                                    or p.get("oper_name")
+                                    or ""
+                                )
+                                .strip()
+                                .lower()
+                            )
+                            if (
+                                ("продаж" in dt_l or "продаж" in on_l)
+                                and "возврат" not in dt_l
+                                and "возврат" not in on_l
+                            ):
+                                wb_sale_srids[aid_val].add(wb_srid)
                         eng_wb = engines[("wb", aid_val)]
                         raw_before = eng_wb.raw_total
                         eng_wb.add_wb_realization_row(p, default_day=day_val.isoformat())
@@ -932,6 +1167,77 @@ class ArticleEconomicsService:
                     accounts=wb_accounts,
                 )
                 warnings.append("Не удалось загрузить отчёт реализации WB из ClickHouse.")
+
+            if recognition_mode == "delivery":
+                all_wb_srids = sorted({s for a in wb_accounts for s in wb_sale_srids.get(a, set())})
+                if all_wb_srids:
+                    try:
+                        wb_ext_sql = (
+                            "SELECT day, account_id, payload FROM raw_wb_sales_report FINAL"
+                            " WHERE account_id IN {wb_accounts:Array(String)}"
+                            " AND day BETWEEN addDays({stop:Date}, 1) AND addDays({stop:Date}, 35)"
+                            " AND JSONExtractString(payload, 'srid') IN {wb_srids:Array(String)}"
+                        )
+                        delivery_cutoff = date_to + timedelta(days=35)
+                        for r in self.ch.query(
+                            wb_ext_sql,
+                            parameters={**wb_params, "wb_srids": all_wb_srids},
+                        ).named_results():
+                            ext_day_val = _parse_event_date(r.get("day"))
+                            if (
+                                ext_day_val is None
+                                or ext_day_val <= date_to
+                                or ext_day_val > delivery_cutoff
+                            ):
+                                continue
+                            day_val = ext_day_val
+                            aid_val = str(r["account_id"])
+                            raw_p = r["payload"]
+                            p = (
+                                json.loads(raw_p, parse_float=Decimal)
+                                if isinstance(raw_p, str)
+                                else raw_p
+                            )
+                            if not isinstance(p, dict):
+                                continue
+                            wb_srid = str(p.get("srid") or "").strip()
+                            if not wb_srid or wb_srid not in wb_sale_srids.get(aid_val, set()):
+                                continue
+                            wb_rrd_id = str(p.get("rrd_id") or "").strip()
+                            if wb_rrd_id and wb_rrd_id in wb_seen_rrd_ids[aid_val]:
+                                continue
+                            if wb_rrd_id:
+                                wb_seen_rrd_ids[aid_val].add(wb_rrd_id)
+                            op_model = _resolve_wb_op_model(aid_val, p)
+                            nm_id_raw = str(p.get("nm_id") or p.get("nmId") or "").strip()
+                            if nm_id_raw and nm_id_raw != "0" and op_model:
+                                sku_models[("wb", aid_val, nm_id_raw)].add(op_model)
+                            if allowed_models and op_model not in allowed_models:
+                                continue
+                            eng_wb = engines[("wb", aid_val)]
+                            raw_before = eng_wb.raw_total
+                            eng_wb.add_wb_realization_row(p, default_day=ext_day_val.isoformat())
+                            if not nm_id_raw or nm_id_raw == "0":
+                                unalloc_impact = raw_before - eng_wb.raw_total
+                                if unalloc_impact != ZERO:
+                                    oper_name = str(
+                                        p.get("supplier_oper_name")
+                                        or p.get("sellerOperName")
+                                        or p.get("doc_type_name")
+                                        or p.get("docTypeName")
+                                        or "Прочая операция WB"
+                                    ).strip()
+                                    unattributed_ops[("wb", aid_val)][
+                                        f"{oper_name} ({ext_day_val.isoformat()})"
+                                    ] += unalloc_impact
+                        wb_delivery_applied = True
+                    except Exception:
+                        LOGGER.debug(
+                            "article_economics_wb_delivery_mode_skipped",
+                            organization_id=self.org,
+                            accounts=wb_accounts,
+                        )
+            recognition_mode_applied["wb"] = "delivery" if wb_delivery_applied else "operations"
 
             # Check missing days for fallback from stg_sales + mrt_price_current
             all_days = [
@@ -1235,6 +1541,8 @@ class ArticleEconomicsService:
                                     qty_contribution=0,
                                     amount=-uncovered_ads,
                                     bucket="unallocated",
+                                    event_pk=f"wb_ads:{aid_val}",
+                                    binding_basis="Без привязки",
                                 )
                     else:
                         unalloc_ads = max(ZERO, tot_ads - linked)
@@ -1252,6 +1560,8 @@ class ArticleEconomicsService:
                                     qty_contribution=0,
                                     amount=-unalloc_ads,
                                     bucket="unallocated",
+                                    event_pk=f"wb_ads:{aid_val}",
+                                    binding_basis="Без привязки",
                                 )
             except Exception:
                 LOGGER.exception(
@@ -1327,9 +1637,35 @@ class ArticleEconomicsService:
         ym_sku_has_netting_coverage: dict[tuple[str, str], bool] = defaultdict(bool)
         ym_sku_has_after_netting_fin: dict[tuple[str, str], bool] = defaultdict(bool)
         ym_sku_unconfirmed_netting: dict[tuple[str, str], bool] = defaultdict(bool)
+        ym_non_sale_breakdown: dict[str, dict[str, float]] = defaultdict(
+            lambda: {"unredeemed": 0.0, "cancelled": 0.0, "open": 0.0, "ads_no_order": 0.0}
+        )
+        ym_order_status: dict[tuple[str, str], str] = {}
+        ym_order_substatus: dict[tuple[str, str], str] = {}
+        ym_svc_negative_netted: dict[tuple[str, str, str], Decimal] = defaultdict(lambda: ZERO)
+        ym_svc_non_sale_subtypes: dict[tuple[str, str], set[str]] = defaultdict(set)
 
         if ym_accounts:
             ym_params = {**params, "ym_accounts": ym_accounts}
+
+            # Load YM order statuses for ALL orders (not only stg_sales)
+            try:
+                for o_row in self.ch.query(
+                    "SELECT account_id, order_id, status, substatus FROM raw_ym_orders FINAL"
+                    " WHERE account_id IN {ym_accounts:Array(String)}",
+                    parameters=ym_params,
+                ).named_results():
+                    oid_k = str(o_row.get("order_id") or "").strip()
+                    if oid_k and oid_k != "0":
+                        o_key = (str(o_row["account_id"]), oid_k)
+                        if o_row.get("status"):
+                            ym_order_status[o_key] = str(o_row["status"]).strip().upper()
+                        if o_row.get("substatus"):
+                            ym_order_substatus[o_key] = str(o_row["substatus"]).strip().upper()
+            except Exception:
+                LOGGER.debug(
+                    "article_economics_ym_order_statuses_unavailable", accounts=ym_accounts
+                )
 
             # Build canonical offer_id <-> sku_key lookup for YM (merges duplicate pids like AS801)
             ym_offer_to_sku: dict[tuple[str, str], str] = {}
@@ -1716,9 +2052,9 @@ class ArticleEconomicsService:
             ym_fin_sku_marketing: dict[str, Decimal] = defaultdict(lambda: ZERO)
             ym_fin_unalloc_marketing: dict[str, Decimal] = defaultdict(lambda: ZERO)
             ym_svc_sql = (
-                "SELECT account_id, service_sheet, service_category, event_date, order_id,"
-                " offer_id, campaign_id, cost_after_netting, netted_bonuses, promo_bonuses,"
-                " cost_before_netting, record_type"
+                "SELECT account_id, service_row_id, service_sheet, service_category, event_date,"
+                " order_id, offer_id, campaign_id, cost_after_netting, netted_bonuses,"
+                " promo_bonuses, cost_before_netting, record_type"
                 " FROM raw_ym_marketplace_services FINAL"
                 " WHERE account_id IN {ym_accounts:Array(String)}"
                 " AND (event_date BETWEEN {start:Date} AND {stop:Date}"
@@ -1729,6 +2065,7 @@ class ArticleEconomicsService:
                     ym_services_loaded = True
                     aid_val = str(r["account_id"])
                     ym_services_loaded_by_acc.add(aid_val)
+                    row_pk = str(r.get("service_row_id") or "")
                     sheet = str(r["service_sheet"])
                     svc_cat = str(r["service_category"])
                     oid_raw = r.get("order_id")
@@ -1737,63 +2074,61 @@ class ArticleEconomicsService:
                     cost_after = Decimal(str(r.get("cost_after_netting") or 0))
                     netted = Decimal(str(r.get("netted_bonuses") or 0))
                     cost_before = Decimal(str(r.get("cost_before_netting") or 0))
+                    ev_d = _parse_event_date(r.get("event_date"))
 
                     if oid_str:
-                        if (aid_val, oid_str) not in ym_sale_orders:
+                        if (
+                            (aid_val, oid_str) not in ym_sale_orders
+                            or recognition_mode == "operations"
+                        ) and (ev_d is None or not (date_from <= ev_d <= date_to)):
                             continue
-                        if sheet == "placement":
-                            exp_f = "commission"
-                            sub_t = "commission"
-                            tot_cost = cost_after + netted
-                        elif sheet == "delivery_customer":
-                            exp_f = "logistics"
-                            sub_t = "logistics_delivery"
-                            tot_cost = cost_after
-                        elif sheet == "middle_mile":
-                            exp_f = (
-                                "reverse_logistics"
-                                if svc_cat == "reverse_logistics"
-                                else "logistics"
+                        exp_f, sub_t, tot_cost = _ym_service_mapping(
+                            sheet, svc_cat, cost_after, netted
+                        )
+                        if netted < ZERO:
+                            ym_svc_negative_netted[(aid_val, oid_str, exp_f)] += abs(netted)
+                        ord_status = ym_order_status.get((aid_val, oid_str), "")
+                        ord_substatus = ym_order_substatus.get((aid_val, oid_str), "")
+
+                        if (aid_val, oid_str) not in ym_sale_orders:
+                            if ev_d is None:
+                                continue
+                            ns_cat = _classify_ym_non_sale_category(
+                                ord_status, ord_substatus, f"{sheet} {svc_cat}"
                             )
-                            sub_t = (
-                                "reverse_logistics"
-                                if svc_cat == "reverse_logistics"
-                                else "logistics_middle_mile"
-                            )
-                            tot_cost = cost_after + netted
-                        elif sheet == "order_processing":
-                            exp_f = "logistics"
-                            sub_t = "logistics_middle_mile"
-                            tot_cost = cost_after
-                        elif sheet == "payment_acceptance":
-                            exp_f = "acquiring"
-                            sub_t = "acquiring_acceptance"
-                            tot_cost = cost_after
-                        elif sheet == "payment_transfer":
-                            exp_f = "acquiring"
-                            sub_t = "acquiring_transfer"
-                            tot_cost = cost_after
-                        elif sheet == "returns_storage":
-                            exp_f = "reverse_logistics"
-                            sub_t = "reverse_logistics"
-                            tot_cost = cost_after
-                        elif sheet == "reviews":
-                            exp_f = "marketing"
-                            sub_t = "marketing"
-                            tot_cost = cost_after
-                        elif sheet == "boost_sales":
-                            exp_f = "marketing"
-                            sub_t = "marketing"
-                            # Never add separate promo_bonuses (col R) to cost/netted
-                            tot_cost = cost_after + netted
-                        else:
-                            exp_f = (
-                                svc_cat
-                                if svc_cat in EXPENSES or svc_cat == "commission"
-                                else "other_services"
-                            )
-                            sub_t = exp_f
-                            tot_cost = cost_after + netted
+                            eng_ym = engines[("ym", aid_val)]
+                            eng_ym.rows["unallocated"][exp_f] += tot_cost
+                            if exp_f == "commission":
+                                eng_ym.rows["unallocated"]["commission_rf"] += tot_cost
+                            eng_ym.raw_total -= tot_cost
+                            if netted != ZERO:
+                                ym_unalloc_bonus_netted[aid_val] += netted
+                            if exp_f == "marketing":
+                                ym_fin_unalloc_marketing[aid_val] += tot_cost
+                            ym_non_sale_breakdown[aid_val][ns_cat] += float(tot_cost)
+                            ym_svc_non_sale_subtypes[(aid_val, oid_str)].add(sub_t)
+                            ym_svc_covered_orders.add((aid_val, oid_str))
+                            op_t = str(r.get("service_category") or sheet or "Услуга ЯМ")
+                            op_label = f"{op_t} [вне продаж: {oid_str}] ({ev_d.isoformat()})"
+                            ym_unattributed_ops[aid_val][op_label] += tot_cost
+                            if eng_ym.collect_operations and tot_cost:
+                                eng_ym._log_op(
+                                    source="raw_ym_marketplace_services",
+                                    day=ev_d.isoformat(),
+                                    operation_id=oid_str or row_pk,
+                                    operation_type=op_t,
+                                    sku="unallocated",
+                                    offer_id=off_str,
+                                    qty_contribution=0,
+                                    amount=-tot_cost,
+                                    bucket="unallocated",
+                                    order_id=oid_str,
+                                    event_pk=row_pk,
+                                    order_status=ord_status,
+                                    participates_in_profit=True,
+                                    binding_basis="Заказ вне продаж",
+                                )
+                            continue
 
                         targets = _bind_order_skus(aid_val, oid_str, off_str, tot_cost)
                         net_targets = (
@@ -1801,6 +2136,7 @@ class ArticleEconomicsService:
                             if netted != ZERO
                             else []
                         )
+                        sale_basis = "Заказ и SKU" if off_str else "Заказ (без SKU)"
                         for sku_k, part in targets:
                             eng_ym = engines[("ym", aid_val)]
                             target_sku = (
@@ -1828,23 +2164,26 @@ class ArticleEconomicsService:
                                 )
                                 eng_ym._log_op(
                                     source="raw_ym_marketplace_services",
-                                    day=str(r.get("event_date") or "")[:10],
-                                    operation_id=oid_str or str(r.get("service_row_id") or ""),
+                                    day=ev_d.isoformat()
+                                    if ev_d is not None
+                                    else str(r.get("event_date") or "")[:10],
+                                    operation_id=oid_str or row_pk,
                                     operation_type=op_t,
                                     sku=target_sku,
                                     offer_id=off_str,
                                     qty_contribution=0,
                                     amount=-part,
                                     bucket=bkt,
+                                    order_id=oid_str,
+                                    event_pk=row_pk,
+                                    order_status=ord_status,
+                                    binding_basis=sale_basis,
                                 )
                         for sku_k, net_part in net_targets:
                             ym_sku_bonus_netted[(aid_val, sku_k)] += net_part
                         ym_svc_covered_orders.add((aid_val, oid_str))
                     else:
-                        ev_d = r["event_date"]
-                        if isinstance(ev_d, str):
-                            ev_d = date.fromisoformat(ev_d[:10])
-                        if not (date_from <= ev_d <= date_to):
+                        if ev_d is None or not (date_from <= ev_d <= date_to):
                             continue
                         tot_cost = (
                             cost_before if sheet == "boost_impressions" else (cost_after + netted)
@@ -1862,18 +2201,21 @@ class ArticleEconomicsService:
                                 eng_ym._log_op(
                                     source="raw_ym_marketplace_services",
                                     day=ev_d.isoformat(),
-                                    operation_id=str(r.get("service_row_id") or off_str),
+                                    operation_id=row_pk or off_str,
                                     operation_type=op_t,
                                     sku=sku_k,
                                     offer_id=off_str,
                                     qty_contribution=0,
                                     amount=-tot_cost,
                                     bucket="A",
+                                    event_pk=row_pk,
+                                    binding_basis="Только SKU",
                                 )
                         else:
                             eng_ym.rows["unallocated"]["marketing"] += tot_cost
                             eng_ym.raw_total -= tot_cost
                             ym_fin_unalloc_marketing[aid_val] += tot_cost
+                            ym_non_sale_breakdown[aid_val]["ads_no_order"] += float(tot_cost)
                             if netted != ZERO:
                                 ym_unalloc_bonus_netted[aid_val] += netted
                             if sheet == "boost_impressions":
@@ -1883,21 +2225,25 @@ class ArticleEconomicsService:
                                 eng_ym._log_op(
                                     source="raw_ym_marketplace_services",
                                     day=ev_d.isoformat(),
-                                    operation_id=str(r.get("service_row_id") or "ym_svc"),
+                                    operation_id=row_pk or "ym_svc",
                                     operation_type=op_t,
                                     sku="unallocated",
                                     offer_id=off_str,
                                     qty_contribution=0,
                                     amount=-tot_cost,
                                     bucket="unallocated",
+                                    event_pk=row_pk,
+                                    binding_basis="Без привязки",
                                 )
             except Exception:
                 LOGGER.debug("article_economics_ym_services_unavailable", accounts=ym_accounts)
 
             # 3. Load raw_ym_netting_bonuses (bonus accruals, netting fallback & restorations)
+            seen_bonus_restorations: set[tuple[str, str, str, str, Decimal]] = set()
             ym_bonus_sql = (
-                "SELECT account_id, event_date, order_id, offer_id, transaction_type,"
-                " transaction_source, payment_status, bonus_status, service_name, amount"
+                "SELECT account_id, transaction_id, event_date, order_id, offer_id,"
+                " transaction_type, transaction_source, payment_status, bonus_status,"
+                " service_name, amount"
                 " FROM raw_ym_netting_bonuses FINAL"
                 " WHERE account_id IN {ym_accounts:Array(String)}"
                 " AND (event_date BETWEEN {start:Date} AND {stop:Date}"
@@ -1913,6 +2259,10 @@ class ArticleEconomicsService:
                         continue
                     off_str = str(r.get("offer_id") or "").strip()
                     amt = Decimal(str(r.get("amount") or 0))
+                    tx_pk = str(r.get("transaction_id") or "")
+                    ev_d = _parse_event_date(r.get("event_date"))
+                    ev_d_str = ev_d.isoformat() if ev_d is not None else ""
+                    ord_status = ym_order_status.get((aid_val, oid_str), "")
                     tx_type = str(r.get("transaction_type") or "").strip()
                     tx_src = str(r.get("transaction_source") or "").strip().lower()
                     b_status = str(r.get("bonus_status") or "").strip()
@@ -1935,6 +2285,10 @@ class ArticleEconomicsService:
                         and "совместных акциях" in tx_src
                         and b_status != "cancelled"
                     ):
+                        if recognition_mode == "operations" and (
+                            ev_d is None or not (date_from <= ev_d <= date_to)
+                        ):
+                            continue
                         restore_amt = abs(amt)
                         if any(t in b_svc for t in ("невыкуп", "возврат")):
                             rest_exp = "reverse_logistics"
@@ -1944,13 +2298,38 @@ class ArticleEconomicsService:
                             rest_exp = "marketing"
                         else:
                             rest_exp = "commission"
+                        rest_key = (aid_val, oid_str, ev_d_str, rest_exp, restore_amt)
+                        if rest_key in seen_bonus_restorations:
+                            continue
+                        seen_bonus_restorations.add(rest_key)
+                        if ym_svc_negative_netted[(aid_val, oid_str, rest_exp)] >= restore_amt:
+                            continue
+                        eng_ym = engines[("ym", aid_val)]
                         for sku_k, part in _bind_order_skus(aid_val, oid_str, off_str, restore_amt):
-                            engines[("ym", aid_val)].rows[sku_k][rest_exp] -= part
+                            eng_ym.rows[sku_k][rest_exp] -= part
                             if rest_exp == "commission":
-                                engines[("ym", aid_val)].rows[sku_k]["commission_rf"] -= part
-                            engines[("ym", aid_val)].raw_total += part
+                                eng_ym.rows[sku_k]["commission_rf"] -= part
+                            eng_ym.raw_total += part
                             ym_sku_bonus_netted[(aid_val, sku_k)] -= part
                             ym_sku_has_netting_coverage[(aid_val, sku_k)] = True
+                            if eng_ym.collect_operations and part:
+                                eng_ym._log_op(
+                                    source="raw_ym_netting_bonuses",
+                                    day=ev_d_str,
+                                    operation_id=oid_str,
+                                    event_pk=tx_pk,
+                                    operation_type="Восстановление баллов",
+                                    sku=sku_k,
+                                    offer_id=off_str,
+                                    qty_contribution=0,
+                                    amount=part,
+                                    bucket="F",
+                                    order_id=oid_str,
+                                    order_status=ord_status,
+                                    binding_basis="Заказ и SKU",
+                                    storno_ref=oid_str,
+                                    participates_in_profit=True,
+                                )
                     elif (
                         b_status == "confirmed_netting"
                         and "совместных акциях" in tx_src
@@ -2024,9 +2403,15 @@ class ArticleEconomicsService:
                     if cat == "payouts":
                         continue
                     amt = Decimal(str(r.get("amount") or 0))
-                    engines[("ym", aid_val)].operations += 1
                     oid_raw = r.get("order_id")
                     oid_str = str(oid_raw).strip() if oid_raw not in (None, "", 0, "0") else ""
+                    if (
+                        oid_str
+                        and recognition_mode == "operations"
+                        and not (date_from <= ev_d <= date_to)
+                    ):
+                        continue
+                    engines[("ym", aid_val)].operations += 1
                     if oid_str:
                         if not ym_sale_orders or (aid_val, oid_str) in ym_sale_orders:
                             ym_period_money_net[aid_val] += amt
@@ -2054,9 +2439,6 @@ class ArticleEconomicsService:
                     signed_expense = -amt
 
                     if oid_str:
-                        if ym_sale_orders and (aid_val, oid_str) not in ym_sale_orders:
-                            continue
-
                         lower_svc = svc_full.lower()
                         if exp_field == "acquiring":
                             sub_t = (
@@ -2077,6 +2459,52 @@ class ArticleEconomicsService:
                             )
                         else:
                             sub_t = exp_field
+
+                        if ym_sale_orders and (aid_val, oid_str) not in ym_sale_orders:
+                            if not (date_from <= ev_d <= date_to):
+                                continue
+                            ym_period_money_net[aid_val] += amt
+                            if ym_services_loaded and sub_t in ym_svc_non_sale_subtypes.get(
+                                (aid_val, oid_str), set()
+                            ):
+                                continue
+                            ord_status = ym_order_status.get((aid_val, oid_str), "")
+                            ord_substatus = ym_order_substatus.get((aid_val, oid_str), "")
+                            ns_cat = _classify_ym_non_sale_category(
+                                ord_status, ord_substatus, f"{svc_full} {tx_type}"
+                            )
+                            eng_ym = engines[("ym", aid_val)]
+                            eng_ym.rows["unallocated"][exp_field] += signed_expense
+                            if exp_field == "commission":
+                                eng_ym.rows["unallocated"]["commission_rf"] += signed_expense
+                            eng_ym.raw_total += amt
+                            ym_non_sale_breakdown[aid_val][ns_cat] += float(signed_expense)
+                            if exp_field == "marketing":
+                                ym_fin_unalloc_marketing[aid_val] += signed_expense
+                            op_label = (
+                                f"{svc_type or tx_type or 'Прочее'} "
+                                f"[вне продаж: {oid_str}] ({ev_d.isoformat()})"
+                            )
+                            ym_unattributed_ops[aid_val][op_label] += signed_expense
+                            if eng_ym.collect_operations and signed_expense:
+                                tx_pk = str(r.get("transaction_id") or "")
+                                eng_ym._log_op(
+                                    source="raw_ym_finance",
+                                    day=ev_d.isoformat(),
+                                    operation_id=tx_pk or oid_str,
+                                    operation_type=str(svc_type or tx_type or "Операция ЯМ"),
+                                    sku="unallocated",
+                                    offer_id=offer_str,
+                                    qty_contribution=0,
+                                    amount=amt,
+                                    bucket="unallocated",
+                                    order_id=oid_str,
+                                    event_pk=tx_pk,
+                                    order_status=ord_status,
+                                    participates_in_profit=True,
+                                    binding_basis="Заказ вне продаж",
+                                )
+                            continue
 
                         targets = _bind_order_skus(aid_val, oid_str, offer_str, signed_expense)
                         if targets:
@@ -2124,7 +2552,8 @@ class ArticleEconomicsService:
                             if exp_field == "marketing":
                                 ym_fin_sku_marketing[aid_val] += signed_expense
                             if eng_ym.collect_operations and signed_expense:
-                                op_id = str(r.get("transaction_id") or oid_str or "ym_fin")
+                                tx_pk = str(r.get("transaction_id") or "")
+                                op_id = tx_pk or oid_str or "ym_fin"
                                 eng_ym._log_op(
                                     source="raw_ym_finance",
                                     day=ev_d.isoformat(),
@@ -2135,6 +2564,8 @@ class ArticleEconomicsService:
                                     qty_contribution=0,
                                     amount=amt,
                                     bucket="A" if exp_field == "marketing" else "F",
+                                    event_pk=tx_pk,
+                                    binding_basis="Только SKU",
                                 )
                         else:
                             eng_ym.rows["unallocated"][exp_field] += signed_expense
@@ -2143,19 +2574,25 @@ class ArticleEconomicsService:
                             eng_ym.raw_total += amt
                             if exp_field == "marketing":
                                 ym_fin_unalloc_marketing[aid_val] += signed_expense
+                                ym_non_sale_breakdown[aid_val]["ads_no_order"] += float(
+                                    signed_expense
+                                )
                             op_label = f"{svc_type or tx_type or 'Прочее'} ({ev_d.isoformat()})"
                             ym_unattributed_ops[aid_val][op_label] += signed_expense
                             if eng_ym.collect_operations and signed_expense:
+                                tx_pk = str(r.get("transaction_id") or "")
                                 eng_ym._log_op(
                                     source="raw_ym_finance",
                                     day=ev_d.isoformat(),
-                                    operation_id=str(r.get("transaction_id") or "ym_fin"),
+                                    operation_id=tx_pk or "ym_fin",
                                     operation_type=str(svc_type or tx_type or "Операция ЯМ"),
                                     sku="unallocated",
                                     offer_id=offer_str,
                                     qty_contribution=0,
                                     amount=amt,
                                     bucket="unallocated",
+                                    event_pk=tx_pk,
+                                    binding_basis="Без привязки",
                                 )
             except Exception:
                 LOGGER.exception(
@@ -2548,6 +2985,8 @@ class ArticleEconomicsService:
                                 qty_contribution=0,
                                 amount=-amt,
                                 bucket="A",
+                                event_pk=f"ym_ad:{sku_ad}",
+                                binding_basis="Только SKU",
                             )
                     elif amt and ad_mode == "disabled":
                         eng_ym = engines[("ym", aid_val)]
@@ -2565,6 +3004,8 @@ class ArticleEconomicsService:
                                 qty_contribution=0,
                                 amount=-amt,
                                 bucket="unallocated",
+                                event_pk=f"ym_ad:{aid_val}",
+                                binding_basis="Без привязки",
                             )
 
                 for aid_val in ym_accounts:
@@ -2593,6 +3034,8 @@ class ArticleEconomicsService:
                     if r.get("total_cost") is None:
                         continue
                     aid_val = str(r.get("account_id") or ym_accounts[0])
+                    if aid_val in ym_boost_impressions_from_services:
+                        continue
                     tot_ads = number(r["total_cost"])
                     if allowed_models:
                         fin_ads = ym_fin_sku_marketing[aid_val] + ym_fin_unalloc_marketing[aid_val]
@@ -2620,6 +3063,8 @@ class ArticleEconomicsService:
                                 qty_contribution=0,
                                 amount=-unalloc_ads,
                                 bucket="unallocated",
+                                event_pk=f"ym_ads_unalloc:{aid_val}",
+                                binding_basis="Без привязки",
                             )
             except Exception:
                 LOGGER.exception(
@@ -2658,6 +3103,9 @@ class ArticleEconomicsService:
             mp_finance_status["ym"] = ym_finance_status
             mp_last_finance_at["ym"] = ym_last_finance_at
             mp_finance_error_msg["ym"] = ym_finance_error_msg
+            recognition_mode_applied["ym"] = (
+                "delivery" if recognition_mode == "delivery" else "operations"
+            )
             source_coverage["ym"] = {
                 "orders": "loaded" if ym_orders_loaded else "missing",
                 "finance": ym_finance_status,
@@ -2675,7 +3123,7 @@ class ArticleEconomicsService:
                 any_tax_enabled = True
                 try:
                     daily_res = DailyPnlService(self.ch, self.org).build(
-                        date_from, date_to, mp, aid
+                        date_from, date_to, mp, aid, cogs_method="flat"
                     )
                     target_tax = sum((number(r["tax"]) for r in daily_res["items"]), ZERO)
                     if any(r.get("tax_status") == "estimated" for r in daily_res["items"]):
@@ -2752,7 +3200,278 @@ class ArticleEconomicsService:
             excluded_unattributed_rub -= external
             external = ZERO
 
+        # 7b. SKU adjustments (external ads & self-buyouts)
+        sku_adj: dict[tuple[str, str, str], dict[str, Decimal]] = defaultdict(
+            lambda: {
+                "external_ad_rub": ZERO,
+                "self_buyout_qty": ZERO,
+                "self_buyout_revenue_rub": ZERO,
+                "self_buyout_extra_cost_rub": ZERO,
+            }
+        )
+        sku_adj_events: dict[tuple[str, str, str], list[dict[str, Any]]] = defaultdict(list)
+        excluded_adj_keys: set[tuple[str, str, str]] = set()
+        offer_to_pid: dict[tuple[str, str, str], str] = {}
+        for (c_mp, c_aid, c_pid), card_row in cards.items():
+            c_off = str(card_row.get("offer_id") or "").strip()
+            if c_off:
+                offer_to_pid[(c_mp, c_aid, c_off)] = str(c_pid)
+        for (e_mp, e_aid), e_eng in engines.items():
+            for e_off, e_skus in e_eng.offer_to_skus.items():
+                if len(e_skus) == 1:
+                    offer_to_pid.setdefault((e_mp, e_aid, e_off), next(iter(e_skus)))
+
+        try:
+            adj_sql = (
+                "SELECT adjustment_id, marketplace, account_id, product_id, offer_id,"
+                " event_date, kind, channel, qty, unit_buyout_rub, extra_cost_rub,"
+                " total_amount_rub"
+                " FROM dim_sku_adjustment FINAL"
+                " WHERE organization_id = {oid:String} AND is_deleted = 0"
+                " AND event_date BETWEEN {start:Date} AND {stop:Date}"
+                " AND (marketplace, account_id) IN {accounts:Array(Tuple(String, String))}"
+            )
+            for adj_r in self.ch.query(adj_sql, parameters=params).named_results():
+                a_mp = str(adj_r.get("marketplace") or "")
+                a_aid = str(adj_r.get("account_id") or "")
+                if (a_mp, a_aid) not in engines:
+                    continue
+                raw_pid = str(adj_r.get("product_id") or "").strip()
+                raw_off = str(adj_r.get("offer_id") or "").strip()
+                if (a_mp, a_aid, raw_pid) in cards or raw_pid in engines[(a_mp, a_aid)].rows:
+                    resolved_sku = raw_pid
+                elif a_mp == "ym":
+                    if (a_aid, raw_pid) in ym_pid_to_sku:
+                        resolved_sku = ym_pid_to_sku[(a_aid, raw_pid)]
+                    elif (a_aid, raw_pid) in ym_offer_to_sku:
+                        resolved_sku = ym_offer_to_sku[(a_aid, raw_pid)]
+                    elif raw_off and (a_aid, raw_off) in ym_offer_to_sku:
+                        resolved_sku = ym_offer_to_sku[(a_aid, raw_off)]
+                    else:
+                        resolved_sku = raw_pid or raw_off
+                elif (a_mp, a_aid, raw_pid) in offer_to_pid:
+                    resolved_sku = offer_to_pid[(a_mp, a_aid, raw_pid)]
+                elif raw_off and (a_mp, a_aid, raw_off) in offer_to_pid:
+                    resolved_sku = offer_to_pid[(a_mp, a_aid, raw_off)]
+                else:
+                    resolved_sku = raw_pid or raw_off
+                if not resolved_sku:
+                    continue
+                if raw_off and (a_mp, a_aid, resolved_sku) not in cards:
+                    cards[(a_mp, a_aid, resolved_sku)] = {
+                        "marketplace": a_mp,
+                        "account_id": a_aid,
+                        "product_id": resolved_sku,
+                        "offer_id": raw_off,
+                        "title": raw_off,
+                        "image_url": None,
+                    }
+                adj_key = (a_mp, a_aid, resolved_sku)
+                a_kind = str(adj_r.get("kind") or "")
+                a_day = str(adj_r.get("event_date") or "")[:10]
+                a_id = str(adj_r.get("adjustment_id") or "")
+                a_chan = str(adj_r.get("channel") or "").strip()
+                a_off = raw_off or cards.get(adj_key, {}).get("offer_id", "")
+                if a_kind == "external_ad":
+                    ext_amt = number(adj_r.get("total_amount_rub"))
+                    sku_adj[adj_key]["external_ad_rub"] += ext_amt
+                    sku_adj_events[adj_key].append(
+                        {
+                            "adjustment_id": a_id,
+                            "day": a_day,
+                            "kind": a_kind,
+                            "channel": a_chan,
+                            "offer_id": a_off,
+                            "amount": ext_amt,
+                            "qty": 0,
+                        }
+                    )
+                elif a_kind == "self_buyout":
+                    b_qty = number(adj_r.get("qty"))
+                    b_unit = number(adj_r.get("unit_buyout_rub"))
+                    b_extra = number(adj_r.get("extra_cost_rub"))
+                    b_tot = number(adj_r.get("total_amount_rub"))
+                    b_rev = b_qty * b_unit
+                    if b_extra == ZERO and b_tot > b_rev:
+                        b_extra = b_tot - b_rev
+                    sku_adj[adj_key]["self_buyout_qty"] += b_qty
+                    sku_adj[adj_key]["self_buyout_revenue_rub"] += b_rev
+                    sku_adj[adj_key]["self_buyout_extra_cost_rub"] += b_extra
+                    sku_adj_events[adj_key].append(
+                        {
+                            "adjustment_id": a_id,
+                            "day": a_day,
+                            "kind": a_kind,
+                            "channel": a_chan,
+                            "offer_id": a_off,
+                            "amount": b_extra,
+                            "qty": int(b_qty),
+                        }
+                    )
+        except Exception:
+            LOGGER.debug("article_economics_sku_adjustments_skipped", organization_id=self.org)
+
+        for adj_key, adj_vals in sku_adj.items():
+            a_mp, a_aid, a_sku = adj_key
+            if allowed_models:
+                if a_mp == "ym":
+                    in_scope = ym_campaign_models.get(a_aid, "FBY") in allowed_models
+                else:
+                    in_scope = any(m in allowed_models for m in sku_models.get(adj_key, set()))
+                if not in_scope:
+                    excluded_adj_keys.add(adj_key)
+                    excluded_unattributed_rub -= (
+                        adj_vals["external_ad_rub"] + adj_vals["self_buyout_extra_cost_rub"]
+                    )
+                    continue
+            _ = engines[(a_mp, a_aid)].rows[a_sku]
+
         # 8. Assemble result rows
+        batch_results: dict[Any, CogsResolutionResult] = {}
+        has_supply_lots = False
+        if resolved_cogs_method in ("fifo", "weighted_avg"):
+            supply_lots = SupplyBatchService(self.ch, self.org).load_lots_for_period(date_to)
+            has_supply_lots = bool(supply_lots)
+            if has_supply_lots:
+                events_with_keys: list[tuple[Any, InventoryEvent]] = []
+                flat_costs_map: dict[Any, Decimal | None] = {}
+                for mp_k, aid_k in accounts:
+                    eng_k = engines[(mp_k, aid_k)]
+                    for sku_k, src_k in eng_k.rows.items():
+                        if sku_k == "unallocated":
+                            continue
+                        card_k = (
+                            cards.get((mp_k, aid_k, sku_k))
+                            or sku_cards_fallback.get((mp_k, sku_k))
+                            or all_cards_fallback.get(sku_k, {})
+                        )
+                        offer_k = card_k.get("offer_id") or f"SKU {sku_k}"
+                        flat_c = resolve_cost(mp_k, aid_k, offer_k, sku_k, on_day=date_to)
+                        if (
+                            flat_c == ZERO
+                            and offer_k not in confirmed_zero_offers
+                            and calc_version == "v2"
+                        ):
+                            flat_c = None
+                        dom_key = (mp_k, aid_k, sku_k, "dom")
+                        cis_key = (mp_k, aid_k, sku_k, "cis")
+                        flat_costs_map[dom_key] = flat_c
+                        flat_costs_map[cis_key] = flat_c
+
+                        dom_added = False
+                        for s_day_str, p_num, s_sku, s_qty in eng_k.sale_events:
+                            if s_sku != sku_k or s_qty == ZERO:
+                                continue
+                            ev_d = (
+                                date.fromisoformat(s_day_str) if len(s_day_str) == 10 else date_to
+                            )
+                            events_with_keys.append(
+                                (
+                                    dom_key,
+                                    InventoryEvent(
+                                        event_date=ev_d,
+                                        marketplace=mp_k,
+                                        account_id=aid_k,
+                                        product_id=sku_k,
+                                        offer_id=offer_k,
+                                        qty=s_qty,
+                                        is_return=False,
+                                        order_id=p_num,
+                                    ),
+                                )
+                            )
+                            dom_added = True
+                        for r_day_str, r_posting, r_sku, r_qty in eng_k.return_events:
+                            if r_sku != sku_k or r_qty == ZERO:
+                                continue
+                            ev_d = (
+                                date.fromisoformat(r_day_str) if len(r_day_str) == 10 else date_to
+                            )
+                            events_with_keys.append(
+                                (
+                                    dom_key,
+                                    InventoryEvent(
+                                        event_date=ev_d,
+                                        marketplace=mp_k,
+                                        account_id=aid_k,
+                                        product_id=sku_k,
+                                        offer_id=offer_k,
+                                        qty=abs(r_qty),
+                                        is_return=True,
+                                        order_id=r_posting,
+                                    ),
+                                )
+                            )
+                            dom_added = True
+
+                        cis_q_k = src_k.get("sales_cis", ZERO)
+                        cis_added = False
+                        if mp_k == "ozon" and cis_q_k != ZERO:
+                            cis_evs = ozon_cis_events.get((aid_k, sku_k), [])
+                            if cis_evs:
+                                for c_day, c_post, c_qty in cis_evs:
+                                    events_with_keys.append(
+                                        (
+                                            cis_key,
+                                            InventoryEvent(
+                                                event_date=c_day,
+                                                marketplace=mp_k,
+                                                account_id=aid_k,
+                                                product_id=sku_k,
+                                                offer_id=offer_k,
+                                                qty=abs(c_qty),
+                                                is_return=(c_qty < ZERO),
+                                                order_id=c_post,
+                                            ),
+                                        )
+                                    )
+                                    cis_added = True
+                            else:
+                                events_with_keys.append(
+                                    (
+                                        cis_key,
+                                        InventoryEvent(
+                                            event_date=date_to,
+                                            marketplace=mp_k,
+                                            account_id=aid_k,
+                                            product_id=sku_k,
+                                            offer_id=offer_k,
+                                            qty=abs(cis_q_k),
+                                            is_return=(cis_q_k < ZERO),
+                                            order_id="",
+                                        ),
+                                    )
+                                )
+                                cis_added = True
+
+                        units_k = (
+                            src_k.get("sales_qty", ZERO) + src_k.get("returns_qty", ZERO) + cis_q_k
+                        )
+                        if units_k != ZERO and not dom_added and not cis_added:
+                            events_with_keys.append(
+                                (
+                                    dom_key,
+                                    InventoryEvent(
+                                        event_date=date_to,
+                                        marketplace=mp_k,
+                                        account_id=aid_k,
+                                        product_id=sku_k,
+                                        offer_id=offer_k,
+                                        qty=abs(units_k),
+                                        is_return=(units_k < ZERO),
+                                        order_id="",
+                                    ),
+                                )
+                            )
+
+                if events_with_keys:
+                    batch_results = resolve_cogs_multi_sku(
+                        events_with_keys,
+                        supply_lots,
+                        method=resolved_cogs_method,
+                        flat_unit_costs=flat_costs_map,
+                    )
+
         items: list[dict[str, Any]] = []
         missing: list[str] = []
         missing_by_mp: dict[str, list[str]] = defaultdict(list)
@@ -2837,10 +3556,44 @@ class ArticleEconomicsService:
                 sku_sales = [e for e in mp_engine.sale_events if e[2] == sku]
                 sku_returns = [e for e in mp_engine.return_events if e[2] == sku]
                 unlinked_return = False
+                eaeu_cogs_override: Decimal | None = None
 
                 if sku == "unallocated" or units == ZERO:
                     r["cogs"] = cost * units if (cost is not None and units != ZERO) else ZERO
                     cost_status = "not_applicable" if units == ZERO else "confirmed"
+                elif (
+                    resolved_cogs_method in ("fifo", "weighted_avg")
+                    and has_supply_lots
+                    and (
+                        (mp, aid, sku, "dom") in batch_results
+                        or (mp, aid, sku, "cis") in batch_results
+                    )
+                ):
+                    dom_res = batch_results.get((mp, aid, sku, "dom"))
+                    cis_res = batch_results.get((mp, aid, sku, "cis"))
+                    missing_dom = dom_res is not None and dom_res.total_cogs_rub is None
+                    missing_cis = cis_res is not None and cis_res.total_cogs_rub is None
+                    if missing_dom or missing_cis:
+                        r["cogs"] = None
+                        cost_status = (
+                            "unconfirmed_zero"
+                            if cost == ZERO and not is_zero_confirmed and calc_version == "v2"
+                            else "missing"
+                        )
+                    else:
+                        dom_c = (
+                            dom_res.total_cogs_rub
+                            if dom_res is not None and dom_res.total_cogs_rub is not None
+                            else ZERO
+                        )
+                        cis_c = (
+                            cis_res.total_cogs_rub
+                            if cis_res is not None and cis_res.total_cogs_rub is not None
+                            else ZERO
+                        )
+                        r["cogs"] = dom_c + cis_c
+                        eaeu_cogs_override = cis_c if r["cis_qty"] != ZERO else ZERO
+                        cost_status = "confirmed_zero" if r["cogs"] == ZERO else "confirmed"
                 elif (sku_sales or sku_returns) and offer in history_cost_series:
                     series = history_cost_series[offer]
                     distinct_rates = {entry[1] for entry in series}
@@ -2981,13 +3734,36 @@ class ArticleEconomicsService:
                 r["external"] = ext_part if sku == "unallocated" else ZERO
                 r["tax"] = taxes.get((mp, aid, sku), ZERO) if any_tax_enabled else ZERO
                 r["tax_main"] = r["tax"]
+                row_adj: dict[str, Decimal] | None = (
+                    sku_adj.get((mp, aid, sku)) if (mp, aid, sku) not in excluded_adj_keys else None
+                )
+                r["external_ad_rub"] = row_adj["external_ad_rub"] if row_adj else ZERO
+                r["self_buyout_qty"] = row_adj["self_buyout_qty"] if row_adj else ZERO
+                r["self_buyout_revenue_rub"] = (
+                    row_adj["self_buyout_revenue_rub"] if row_adj else ZERO
+                )
+                r["self_buyout_extra_cost_rub"] = (
+                    row_adj["self_buyout_extra_cost_rub"] if row_adj else ZERO
+                )
                 r = metric_row(r)
                 prelim_cogs = r["cogs"] if r["cogs"] is not None else ZERO
-                prelim_operating = r["net_accrued"] - prelim_cogs - r.get("marketing", ZERO)
+                prelim_operating = (
+                    r["net_accrued"]
+                    - prelim_cogs
+                    - r.get("marketing", ZERO)
+                    - r["external_ad_rub"]
+                    - r["self_buyout_extra_cost_rub"]
+                )
                 r["preliminary_profit"] = prelim_operating - r["external"] - r["tax"]
                 r["eaeu_qty"] = r["cis_qty"]
                 r["eaeu_cogs"] = (
-                    (cost * r["cis_qty"]) if (cost is not None and r["cis_qty"] != ZERO) else ZERO
+                    eaeu_cogs_override
+                    if eaeu_cogs_override is not None
+                    else (
+                        (cost * r["cis_qty"])
+                        if (cost is not None and r["cis_qty"] != ZERO)
+                        else ZERO
+                    )
                 )
                 r["cogs_c"] = r["cogs"]
                 r["tax_amount"] = r["tax"]
@@ -3142,7 +3918,10 @@ class ArticleEconomicsService:
                     if len(row_models) == 1
                     else ("MIXED" if len(row_models) > 1 else "")
                 )
-                r.update(self_purchases=None, vat=None)
+                r.update(
+                    self_purchases=(r["self_buyout_qty"] if r["self_buyout_qty"] > ZERO else None),
+                    vat=None,
+                )
                 items.append(r)
 
         # 9. ABC classification
@@ -3205,6 +3984,10 @@ class ArticleEconomicsService:
             "ad_direct_in_f",
             "ad_transferred",
             "direct_accruals_f",
+            "external_ad_rub",
+            "self_buyout_qty",
+            "self_buyout_revenue_rub",
+            "self_buyout_extra_cost_rub",
         )
         total = metric_row(
             {
@@ -3259,6 +4042,7 @@ class ArticleEconomicsService:
             cogs_c=total.get("cogs"),
             tax_amount=total.get("tax"),
             external_expenses=total.get("external"),
+            self_purchases=(total["self_buyout_qty"] if total["self_buyout_qty"] > ZERO else None),
             currency="RUB",
             bonus_accrued_rub=(
                 sum(
@@ -3367,11 +4151,59 @@ class ArticleEconomicsService:
 
         engine_warnings = [w for e in engines.values() for w in e.warnings]
 
+        non_sale_breakdown: dict[str, dict[str, dict[str, float]]] = {}
+        for mp_k, aid_k in accounts:
+            eng_k = engines[(mp_k, aid_k)]
+            if mp_k == "ym":
+                ym_cats = ym_non_sale_breakdown.get(aid_k, {})
+                non_sale_breakdown.setdefault("ym", {})[aid_k] = {
+                    "unredeemed": float(ym_cats.get("unredeemed", 0.0)),
+                    "cancelled": float(ym_cats.get("cancelled", 0.0)),
+                    "open": float(ym_cats.get("open", 0.0)),
+                    "ads_no_order": float(ym_cats.get("ads_no_order", 0.0)),
+                    "storage_and_other": 0.0,
+                }
+            elif mp_k == "wb":
+                unalloc = eng_k.rows.get("unallocated") or {}
+                non_sale_breakdown.setdefault("wb", {})[aid_k] = {
+                    "unredeemed": float(
+                        unalloc.get("reverse_logistics", ZERO) + unalloc.get("penalties", ZERO)
+                    ),
+                    "cancelled": 0.0,
+                    "open": 0.0,
+                    "ads_no_order": float(unalloc.get("marketing", ZERO)),
+                    "storage_and_other": float(
+                        unalloc.get("storage", ZERO)
+                        + unalloc.get("other_services", ZERO)
+                        + unalloc.get("other_accruals", ZERO)
+                    ),
+                }
+            elif mp_k == "ozon":
+                unalloc = eng_k.rows.get("unallocated") or {}
+                non_sale_breakdown.setdefault("ozon", {})[aid_k] = {
+                    "unredeemed": float(unalloc.get("reverse_logistics", ZERO)),
+                    "cancelled": 0.0,
+                    "open": 0.0,
+                    "ads_no_order": float(unalloc.get("marketing", ZERO)),
+                    "storage_and_other": float(
+                        unalloc.get("storage", ZERO)
+                        + unalloc.get("other_services", ZERO)
+                        + unalloc.get("other_accruals", ZERO)
+                    ),
+                }
+
         result = {
             "status": overall_status,
             "calc_version": calc_version,
+            "cogs_method": resolved_cogs_method,
             "eaeu_mode": eaeu_mode,
+            "recognition_mode": recognition_mode,
+            "recognition_mode_applied": recognition_mode_applied,
             "fulfillment_model": fulfillment_model,
+            "non_sale_breakdown": non_sale_breakdown,
+            "ym_non_sale_breakdown": {
+                aid_k: dict(cats) for aid_k, cats in ym_non_sale_breakdown.items()
+            },
             "excluded_unattributed_rub": float(excluded_unattributed_rub),
             "tax_mode": "До налога" if not any_tax_enabled else "С налогом",
             "ad_mode": ad_mode,
@@ -3450,7 +4282,8 @@ class ArticleEconomicsService:
                 "нетто-начисление E добавляется отдельно без раздутия выручки "
                 "и повторного списания комиссии.",
                 "Нет загруженного отчёта СНГ за день — это отсутствие данных, не ноль. "
-                "Самовыкупы и отдельный НДС пока не настроены.",
+                "Самовыкупы и внешняя реклама по SKU учитываются из журнала корректировок; "
+                "отдельный НДС пока не настроен.",
                 "ABC: выручка / операционная прибыль / чистая прибыль; границы 80% и 95%.",
                 "Реклама: фактический расход по SKU из Performance API. Сопоставление "
                 "с начислениями по дню и кампании; остаток и разница сумм сохранены "
@@ -3465,6 +4298,8 @@ class ArticleEconomicsService:
             ],
         }
         self._last_engines = engines
+        self._last_sku_adj_events = sku_adj_events
+        self._last_excluded_adj_keys = excluded_adj_keys
         return result
 
     def operations(
@@ -3479,6 +4314,8 @@ class ArticleEconomicsService:
         eaeu_mode: str = "confirmed",
         ad_mode: str = "strict",
         fulfillment_model: str = "",
+        recognition_mode: str = "operations",
+        cogs_method: str | None = None,
     ) -> dict[str, Any]:
         """Return drill-down operations for a SKU/bucket across Ozon, WB, and YM."""
         allowed_models = expand_fulfillment_filter(fulfillment_model)
@@ -3492,6 +4329,8 @@ class ArticleEconomicsService:
             ad_mode=ad_mode,
             collect_operations=True,
             fulfillment_model=fulfillment_model,
+            recognition_mode=recognition_mode,
+            cogs_method=cogs_method,
         )
         engines = getattr(self, "_last_engines", {})
         ops: list[dict[str, Any]] = []
@@ -3505,6 +4344,13 @@ class ArticleEconomicsService:
                             continue
                         if bucket != "F" and entry["bucket"] != bucket:
                             continue
+                    op_sku = str(entry["sku"])
+                    op_oid = str(entry.get("order_id") or "")
+                    default_basis = (
+                        "Без привязки"
+                        if op_sku == "unallocated"
+                        else ("Заказ и SKU" if op_oid else "Только SKU")
+                    )
                     ops.append(
                         {
                             "marketplace": mp,
@@ -3513,22 +4359,97 @@ class ArticleEconomicsService:
                             "day": entry["day"],
                             "operation_id": entry["operation_id"],
                             "operation_type": entry["operation_type"],
-                            "sku": entry["sku"],
+                            "sku": op_sku,
                             "offer_id": entry["offer_id"],
                             "qty_contribution": entry["qty_contribution"],
                             "amount": float(entry["amount"]),
                             "sign": entry["sign"],
                             "bucket": entry["bucket"],
                             "currency": entry["currency"],
+                            "order_id": op_oid,
+                            "item_id": str(entry.get("item_id") or ""),
+                            "event_pk": str(entry.get("event_pk") or entry["operation_id"] or ""),
+                            "order_status": str(entry.get("order_status") or ""),
+                            "storno_ref": str(entry.get("storno_ref") or ""),
+                            "participates_in_profit": bool(
+                                entry.get("participates_in_profit", True)
+                            ),
+                            "binding_basis": str(entry.get("binding_basis") or default_basis),
                         }
                     )
         # Fallback synthetic drill-down entries for WB/YM rows or tax/external/COGS buckets
+        adj_events_map: dict[tuple[str, str, str], list[dict[str, Any]]] = getattr(
+            self, "_last_sku_adj_events", {}
+        )
+        adj_excluded: set[tuple[str, str, str]] = getattr(self, "_last_excluded_adj_keys", set())
+        for (adj_mp, adj_aid, adj_sku), ev_list in adj_events_map.items():
+            if (adj_mp, adj_aid, adj_sku) in adj_excluded:
+                continue
+            if sku and adj_sku != sku:
+                continue
+            for ev in ev_list:
+                ev_kind = ev["kind"]
+                ev_amt = ev["amount"]
+                if ev_kind == "external_ad" and bucket in ("all", "A", "external"):
+                    chan = ev.get("channel") or ""
+                    op_name = f"Внешняя реклама ({chan})" if chan else "Внешняя реклама"
+                    ops.append(
+                        {
+                            "marketplace": adj_mp,
+                            "account_id": adj_aid,
+                            "source": "sku_adjustments",
+                            "day": ev["day"],
+                            "operation_id": f"adj:{ev['adjustment_id']}",
+                            "operation_type": op_name,
+                            "sku": adj_sku,
+                            "offer_id": ev.get("offer_id") or "",
+                            "qty_contribution": 0,
+                            "amount": -float(ev_amt),
+                            "sign": "-" if ev_amt > ZERO else "0",
+                            "bucket": "A",
+                            "currency": "RUB",
+                            "order_id": "",
+                            "item_id": "",
+                            "event_pk": ev["adjustment_id"],
+                            "order_status": "",
+                            "storno_ref": "",
+                            "participates_in_profit": True,
+                            "binding_basis": "Только SKU",
+                        }
+                    )
+                elif ev_kind == "self_buyout" and ev_amt != ZERO and bucket in ("all", "external"):
+                    ops.append(
+                        {
+                            "marketplace": adj_mp,
+                            "account_id": adj_aid,
+                            "source": "sku_adjustments",
+                            "day": ev["day"],
+                            "operation_id": f"adj:{ev['adjustment_id']}",
+                            "operation_type": "Доп. расходы самовыкупа",
+                            "sku": adj_sku,
+                            "offer_id": ev.get("offer_id") or "",
+                            "qty_contribution": 0,
+                            "amount": -float(ev_amt),
+                            "sign": "-" if ev_amt > ZERO else "0",
+                            "bucket": "external",
+                            "currency": "RUB",
+                            "order_id": "",
+                            "item_id": "",
+                            "event_pk": ev["adjustment_id"],
+                            "order_status": "",
+                            "storno_ref": "",
+                            "participates_in_profit": True,
+                            "binding_basis": "Только SKU",
+                        }
+                    )
+
         for item in report.get("items", []):
             item_sku = str(item.get("sku") or "")
             if sku and item_sku != sku:
                 continue
             item_mp = str(item.get("marketplace") or "")
             item_aid = str(item.get("account_id") or "")
+            synth_basis = "Без привязки" if item_sku == "unallocated" else "Только SKU"
             if bucket in ("all", "C") and item.get("cogs") not in (None, 0, 0.0):
                 ops.append(
                     {
@@ -3545,6 +4466,13 @@ class ArticleEconomicsService:
                         "sign": "-",
                         "bucket": "C",
                         "currency": "RUB",
+                        "order_id": "",
+                        "item_id": "",
+                        "event_pk": f"cogs:{item_sku}",
+                        "order_status": "",
+                        "storno_ref": "",
+                        "participates_in_profit": True,
+                        "binding_basis": synth_basis,
                     }
                 )
             if bucket in ("all", "tax") and item.get("tax") not in (None, 0, 0.0):
@@ -3563,6 +4491,13 @@ class ArticleEconomicsService:
                         "sign": "-",
                         "bucket": "tax",
                         "currency": "RUB",
+                        "order_id": "",
+                        "item_id": "",
+                        "event_pk": f"tax:{item_sku}",
+                        "order_status": "",
+                        "storno_ref": "",
+                        "participates_in_profit": True,
+                        "binding_basis": synth_basis,
                     }
                 )
             if bucket in ("all", "external") and item.get("external") not in (None, 0, 0.0):
@@ -3581,6 +4516,13 @@ class ArticleEconomicsService:
                         "sign": "-",
                         "bucket": "external",
                         "currency": "RUB",
+                        "order_id": "",
+                        "item_id": "",
+                        "event_pk": f"external:{item_sku}",
+                        "order_status": "",
+                        "storno_ref": "",
+                        "participates_in_profit": True,
+                        "binding_basis": synth_basis,
                     }
                 )
             if item_mp in ("wb", "ym") and bucket in ("all", "F"):
@@ -3635,15 +4577,17 @@ class ArticleEconomicsService:
                             if "возврат" in doc_t.lower():
                                 qty_wb = -abs(qty_wb)
                                 amt_wb = -abs(amt_wb)
+                            wb_rrd = str(p_obj.get("rrd_id") or "")
+                            wb_srid = str(p_obj.get("srid") or "")
+                            wb_oid = str(wb_srid or wb_rrd)
+                            wb_pk = str(wb_rrd or wb_srid)
                             ops.append(
                                 {
                                     "marketplace": "wb",
                                     "account_id": item_aid,
                                     "source": "raw_wb_sales_report",
                                     "day": str(op_d)[:10],
-                                    "operation_id": str(
-                                        p_obj.get("rrd_id") or p_obj.get("srid") or f"wb:{item_sku}"
-                                    ),
+                                    "operation_id": wb_pk or f"wb:{item_sku}",
                                     "operation_type": str(
                                         p_obj.get("supplier_oper_name")
                                         or p_obj.get("sellerOperName")
@@ -3657,13 +4601,25 @@ class ArticleEconomicsService:
                                     "sign": "+" if amt_wb > 0 else ("-" if amt_wb < 0 else "0"),
                                     "bucket": "F",
                                     "currency": "RUB",
+                                    "order_id": wb_oid,
+                                    "item_id": "",
+                                    "event_pk": wb_pk,
+                                    "order_status": "",
+                                    "storno_ref": "",
+                                    "participates_in_profit": True,
+                                    "binding_basis": (
+                                        "Без привязки"
+                                        if item_sku == "unallocated"
+                                        else "Заказ и SKU"
+                                    ),
                                 }
                             )
                 elif item_mp == "ym" and item_sku != "unallocated":
                     with contextlib.suppress(Exception):
                         ym_ops = list(
                             self.ch.query(
-                                "SELECT event_date, transaction_id, transaction_type, amount"
+                                "SELECT event_date, transaction_id, transaction_type, amount,"
+                                " order_id"
                                 " FROM raw_ym_finance FINAL"
                                 " WHERE account_id = {aid_q:String}"
                                 " AND event_date BETWEEN {start:Date} AND {stop:Date}"
@@ -3676,7 +4632,12 @@ class ArticleEconomicsService:
                                 },
                             ).result_rows
                         )
-                        for op_d, tx_id, tx_type, tx_amt in ym_ops:
+                        for ym_row in ym_ops:
+                            op_d, tx_id, tx_type, tx_amt = ym_row[:4]
+                            raw_oid = ym_row[4] if len(ym_row) > 4 else None
+                            ym_oid = (
+                                str(raw_oid).strip() if raw_oid not in (None, "", 0, "0") else ""
+                            )
                             added_primary = True
                             amt_ym = float(tx_amt or 0)
                             ops.append(
@@ -3694,6 +4655,13 @@ class ArticleEconomicsService:
                                     "sign": "+" if amt_ym > 0 else ("-" if amt_ym < 0 else "0"),
                                     "bucket": "F",
                                     "currency": "RUB",
+                                    "order_id": ym_oid,
+                                    "item_id": "",
+                                    "event_pk": str(tx_id),
+                                    "order_status": "",
+                                    "storno_ref": "",
+                                    "participates_in_profit": True,
+                                    "binding_basis": "Заказ и SKU" if ym_oid else "Только SKU",
                                 }
                             )
                 if not added_primary:
@@ -3714,11 +4682,22 @@ class ArticleEconomicsService:
                                 "sign": "+" if f_val > 0 else "-",
                                 "bucket": "F",
                                 "currency": "RUB",
+                                "order_id": "",
+                                "item_id": "",
+                                "event_pk": f"{item_mp}:{item_sku}",
+                                "order_status": "",
+                                "storno_ref": "",
+                                "participates_in_profit": True,
+                                "binding_basis": synth_basis,
                             }
                         )
         return {
             "from": date_from.isoformat(),
             "to": date_to.isoformat(),
+            "recognition_mode": recognition_mode,
+            "fulfillment_model": fulfillment_model,
+            "updated_at": report.get("updated_at"),
+            "completeness_status": report.get("completeness_status", "complete"),
             "sku": sku,
             "bucket": bucket,
             "operations": ops,

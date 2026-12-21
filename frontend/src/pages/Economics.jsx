@@ -2,13 +2,13 @@ import { useEffect, useMemo, useState } from 'react';
 import { request } from '../utils/api.js';
 import { useI18n } from '../utils/i18n.jsx';
 import { usePageFilters } from '../utils/usePageFilters.js';
-import { downloadXlsx } from '../utils/xlsx.js';
+import { downloadXlsx, downloadMultiSheetXlsx } from '../utils/xlsx.js';
 import { Spinner } from '../components/StatusChip.jsx';
 import { makeMatcher } from '../components/DataTable.jsx';
 import BuyerCardLink from '../components/BuyerCardLink.jsx';
 import FulfillmentModelFilter, { FulfillmentModelBadge } from '../components/FulfillmentModelFilter.jsx';
 import { ECONOMICS_GROUPS, ALL_ECONOMICS_COLUMNS, COMPACT_ECONOMICS_KEYS, loadEconomicsColumns } from '../utils/economicsColumns.js';
-import { roundHalfAwayFromZero } from '../utils/formats.js';
+import { roundHalfAwayFromZero, marketplaceName } from '../utils/formats.js';
 
 const CATEGORY_LABELS_RU = {
   delivery: 'Услуги доставки',
@@ -72,6 +72,58 @@ const colToBucket = (colKey, row) => {
   if (colKey === 'direct_accruals_f' || colKey === 'revenue' || colKey === 'commission') return 'F';
   return 'all';
 };
+const ECONOMICS_OPERATIONS_EXPORT_COLUMNS = [
+  { label: 'Площадка', type: 'text', width: 16 },
+  { label: 'Магазин', type: 'text', width: 20 },
+  { label: 'Номер заказа', type: 'text', width: 22 },
+  { label: 'Артикул продавца', type: 'text', width: 22 },
+  { label: 'SKU', type: 'text', width: 18 },
+  { label: 'Дата', type: 'date', width: 14 },
+  { label: 'Источник', type: 'text', width: 20 },
+  { label: 'ID операции', type: 'text', width: 24 },
+  { label: 'Тип', type: 'text', width: 28 },
+  { label: 'Вклад в Q', type: 'integer', width: 12 },
+  { label: 'Сумма со знаком', type: 'money', width: 18 },
+  { label: 'Участие в прибыли', type: 'text', width: 16 },
+  { label: 'Основание привязки', type: 'text', width: 28 },
+  { label: 'Статус заказа', type: 'text', width: 18 },
+  { label: 'ID позиции', type: 'text', width: 20 },
+  { label: 'Первичный ключ события', type: 'text', width: 32 },
+  { label: 'Ссылка на сторно', type: 'text', width: 24 },
+];
+const asText = (v) => (v === null || v === undefined ? '' : String(v));
+const opOrderId = (op) => asText(op?.order_id ?? op?.order_number ?? op?.posting_number ?? '');
+const opAttributionBasis = (op) => asText(op?.binding_basis ?? op?.attribution_basis ?? op?.binding_reason ?? op?.allocation_basis ?? '');
+const opIncludedInProfit = (op) => {
+  if (typeof op?.participates_in_profit === 'boolean') return op.participates_in_profit ? 'Да' : 'Нет';
+  if (typeof op?.included_in_profit === 'boolean') return op.included_in_profit ? 'Да' : 'Нет';
+  if (typeof op?.affects_profit === 'boolean') return op.affects_profit ? 'Да' : 'Нет';
+  if (typeof op?.excluded_from_profit === 'boolean') return op.excluded_from_profit ? 'Нет' : 'Да';
+  if (op?.included_in_profit === 0 || op?.included_in_profit === 'Нет' || op?.included_in_profit === 'no') return 'Нет';
+  if (op?.included_in_profit === 1 || op?.included_in_profit === 'Да' || op?.included_in_profit === 'yes') return 'Да';
+  if (op?.bucket === 'excluded') return 'Нет';
+  return 'Да';
+};
+const toOperationExportRow = (op) => [
+  op?.marketplace ? marketplaceName(op.marketplace) : '',
+  asText(op?.account_id ?? op?.shop_name ?? ''),
+  opOrderId(op),
+  asText(op?.offer_id ?? ''),
+  asText(op?.sku ?? ''),
+  op?.day ?? op?.event_date ?? '',
+  asText(op?.source ?? ''),
+  asText(op?.operation_id ?? ''),
+  asText(op?.operation_type ?? ''),
+  op?.qty_contribution ?? null,
+  op?.amount ?? null,
+  opIncludedInProfit(op),
+  opAttributionBasis(op),
+  asText(op?.order_status ?? ''),
+  asText(op?.item_id ?? op?.order_item_id ?? ''),
+  asText(op?.event_pk ?? op?.event_key ?? ''),
+  asText(op?.reversal_ref ?? op?.storno_ref ?? ''),
+];
+
 export default function Economics() {
   const {t}=useI18n();
   const {query,dateFrom,dateTo,searchParams,marketplace}=usePageFilters();
@@ -81,16 +133,19 @@ export default function Economics() {
   const [picker,setPicker]=useState(false),[filtersOpen,setFiltersOpen]=useState(false),[filters,setFilters]=useState({});
   const [search,setSearch]=useState(''),[sort,setSort]=useState({key:'revenue',dir:-1});
   const [calcVersion,setCalcVersion]=useState('v2');
+  const [recognitionMode,setRecognitionMode]=useState('operations');
   const [eaeuMode,setEaeuMode]=useState('confirmed');
   const [adMode,setAdMode]=useState('strict');
+  const [exporting,setExporting]=useState(false);
+  const [exportError,setExportError]=useState('');
   const [drilldown,setDrilldown]=useState(null);
   const [drillOps,setDrillOps]=useState([]);
   const [drillLoading,setDrillLoading]=useState(false);
   useEffect(()=>{try{localStorage.setItem('economics:columns:v1',JSON.stringify(keys));}catch{}},[keys]);
   useEffect(()=>{let active=true;setLoading(true);setError('');
-    request('/api/v1/economics',{query:{...query,calc_version:calcVersion,eaeu_mode:eaeuMode,ad_mode:adMode,...(fulfillmentModel?{fulfillment_model:fulfillmentModel}:{})}})
+    request('/api/v1/economics',{query:{...query,calc_version:calcVersion,recognition_mode:recognitionMode,eaeu_mode:eaeuMode,ad_mode:adMode,...(fulfillmentModel?{fulfillment_model:fulfillmentModel}:{})}})
       .then(r=>{if(active)setData(r);}).catch(e=>{if(active)setError(String(e.message||e));})
-      .finally(()=>{if(active)setLoading(false);});return()=>{active=false;};},[searchParams,calcVersion,eaeuMode,adMode,fulfillmentModel]);
+      .finally(()=>{if(active)setLoading(false);});return()=>{active=false;};},[searchParams,calcVersion,recognitionMode,eaeuMode,adMode,fulfillmentModel]);
   const visibleCols=ALL_ECONOMICS_COLUMNS.filter(c=>keys.includes(c.key));
   const groups=ECONOMICS_GROUPS.map(g=>({...g,visible:g.columns.filter(c=>keys.includes(c.key))})).filter(g=>g.visible.length);
   const filtered=useMemo(()=>{
@@ -162,6 +217,7 @@ export default function Economics() {
         account_id: row.account_id || query.account_id,
         sku: row.sku,
         bucket,
+        recognition_mode: recognitionMode,
         eaeu_mode: eaeuMode,
         ad_mode: adMode,
         ...(fulfillmentModel ? { fulfillment_model: fulfillmentModel } : {}),
@@ -215,7 +271,9 @@ export default function Economics() {
     });
   }, [hasActiveSkuFilter, filtered, eaeuMode, adMode, data]);
   const taxDisabled = !data?.tax_enabled || data?.tax_status === 'disabled';
-  const exportView=(fullContract = false)=>{
+  const exportView=async (fullContract = false)=>{
+    if (exporting) return;
+    setExportError('');
     const cols=fullContract ? ALL_ECONOMICS_COLUMNS : visibleCols;
     const showDataStatus = !fullContract && Boolean(
       (data.finance_status && data.finance_status !== 'complete')
@@ -276,12 +334,49 @@ export default function Economics() {
     if (showDataStatus) {
       exportHeaders.push({label:'Статус данных',type:'text',width:34});
     }
-    downloadXlsx(
-      `Экономика ${dateFrom}–${dateTo}`,
-      'Экономика',
-      exportHeaders,
-      rowsToExport
-    );
+    const fileName = `Экономика ${dateFrom}–${dateTo}`;
+    if (!fullContract) {
+      downloadXlsx(fileName, 'Экономика', exportHeaders, rowsToExport);
+      return;
+    }
+    setExporting(true);
+    try {
+      const opsRes = await request('/api/v1/economics/operations', {
+        query: {
+          ...query,
+          bucket: 'all',
+          recognition_mode: recognitionMode,
+          eaeu_mode: eaeuMode,
+          ad_mode: adMode,
+          ...(fulfillmentModel ? { fulfillment_model: fulfillmentModel } : {}),
+        },
+      });
+      const allOps = Array.isArray(opsRes?.operations) ? opsRes.operations : [];
+      const allowedKeys = new Set(
+        filtered.map((r) => `${r.marketplace || ''}:${r.account_id || ''}:${r.sku}`)
+      );
+      const allowedSkus = new Set(filtered.map((r) => String(r.sku)));
+      const matchingOps = !hasActiveSkuFilter
+        ? allOps
+        : allOps.filter((op) => {
+            const opSku = String(op?.sku ?? '');
+            const opKey = `${op?.marketplace || ''}:${op?.account_id || ''}:${opSku}`;
+            if (allowedKeys.has(opKey)) return true;
+            return allowedSkus.has(opSku) && (!op?.marketplace || !op?.account_id);
+          });
+      downloadMultiSheetXlsx(fileName, [
+        { name: 'Экономика', columns: exportHeaders, rows: rowsToExport },
+        {
+          name: 'Операции',
+          columns: ECONOMICS_OPERATIONS_EXPORT_COLUMNS,
+          rows: matchingOps.map(toOperationExportRow),
+        },
+      ]);
+    } catch (e) {
+      setExportError(`Не удалось сформировать полный Excel с операциями: ${String(e.message || e)}`);
+    } finally {
+      setExporting(false);
+    }
   };
   const multiAccountMarketplaces = useMemo(() => {
     const byMp = {};
@@ -325,11 +420,15 @@ export default function Economics() {
       <button data-tour="full" className={button} onClick={()=>setKeys(ALL_ECONOMICS_COLUMNS.map(c=>c.key))}>Полностью · {ALL_ECONOMICS_COLUMNS.length} столбцов</button>
       <button data-tour="columns" className={button} onClick={()=>setPicker(!picker)} aria-expanded={picker}>Столбцы · {visibleCols.length}/{ALL_ECONOMICS_COLUMNS.length}</button>
       <button data-tour="filters" className={button} onClick={()=>setFiltersOpen(!filtersOpen)} aria-pressed={filtersOpen}>Фильтры</button>
-      <button data-tour="download" className={button} onClick={()=>exportView(false)} disabled={!data?.items?.length}>Скачать текущий вид в Excel</button>
-      <button className={button} onClick={()=>exportView(true)} disabled={!data?.items?.length}>Скачать полный Excel (CA/CB + расшифровка)</button>
+      <button data-tour="download" className={button} onClick={()=>exportView(false)} disabled={!data?.items?.length || exporting}>Скачать текущий вид в Excel</button>
+      <button data-tour="full-export" className={button} onClick={()=>exportView(true)} disabled={!data?.items?.length || exporting}>{exporting ? 'Формирование Excel…' : 'Скачать полный Excel (CA/CB + расшифровка)'}</button>
       <select aria-label="Версия расчёта" className="min-h-[40px] rounded-lg border px-2 py-1 text-sm" value={calcVersion} onChange={e=>setCalcVersion(e.target.value)}>
         <option value="v2">Расчёт: Новая версия (v2)</option>
         <option value="legacy">Расчёт: Прежняя версия (legacy)</option>
+      </select>
+      <select data-tour="recognition" aria-label="Режим признания" title="По операциям — по дате события; По доставке — полный жизненный цикл заказа" className="min-h-[40px] rounded-lg border px-2 py-1 text-sm" value={recognitionMode} onChange={e=>setRecognitionMode(e.target.value)}>
+        <option value="operations">Признание: По операциям</option>
+        <option value="delivery">Признание: По доставке</option>
       </select>
       {(!marketplace || marketplace === 'ozon')&&<select aria-label="Режим ЕАЭС" className="min-h-[40px] rounded-lg border px-2 py-1 text-sm" value={eaeuMode} onChange={e=>setEaeuMode(e.target.value)}>
         <option value="confirmed">ЕАЭС: Подтверждённые</option>
@@ -366,6 +465,7 @@ export default function Economics() {
       {hasWb&&wbSources&&<span>Источники WB: Продажи ({sourceStatusLabel(wbSources.orders,'wb')}) · Отчёт реализации ({sourceStatusLabel(wbSources.finance,'wb')}) · Реклама ({sourceStatusLabel(wbSources.ads,'wb')}) · Себестоимость ({sourceStatusLabel(wbSources.costs,'wb')})</span>}
       {hasOzon&&ozonSources&&<span>Источники Ozon: Продажи ({sourceStatusLabel(ozonSources.orders,'ozon')}) · Финансы ({sourceStatusLabel(ozonSources.finance,'ozon')}) · Реклама ({sourceStatusLabel(ozonSources.ads,'ozon')}) · Себестоимость ({sourceStatusLabel(ozonSources.costs,'ozon')})</span>}
     </div>
+    {exportError&&<p role="alert" className="rounded-lg bg-red-50 border border-red-300 p-3 text-sm text-red-800">{exportError}</p>}
     {data.errors?.length>0&&<p role="alert" className="rounded-lg bg-red-50 border border-red-300 p-3 text-sm text-red-800">Ошибка загрузки витрины: {data.errors.join(' ')}</p>}
     {data.finance_status&&data.finance_status!=='complete'&&<div role="status" className="rounded-lg bg-amber-50 border border-amber-300 p-3 text-sm text-amber-950 flex flex-wrap items-center gap-2"><span className="px-2 py-0.5 rounded-full text-xs font-semibold bg-amber-200 text-amber-950">Расчётная оценка</span><span>{data.finance_error_message||'Финансовый отчёт за период загружен не полностью. Суммы с «≈» рассчитаны по заказам и тарифам и не являются подтверждённым фактом.'}{data.last_finance_report_at?` Последний успешный отчёт: ${data.last_finance_report_at}.`:''}</span></div>}
     {Math.abs(data.unreconciled_delta||0)>0.01&&<p className="rounded-lg bg-amber-50 border border-amber-200 p-3 text-sm">Неразобранная разница сверки: {(data.unreconciled_delta||0).toLocaleString('ru-RU',{maximumFractionDigits:2})} ₽.</p>}
@@ -398,7 +498,7 @@ export default function Economics() {
     <p className="text-xs text-[var(--color-on-surface-variant)]">Итого — весь выбранный период; поиск и фильтры меняют список артикулов. Скрытие столбцов не меняет расчёты. Выбранный вид сохраняется в этом браузере.</p>
     <p className="text-xs text-[var(--color-on-surface-variant)]">В строке «Расходы без привязки» показаны общие суммы за период. Они не распределяются между SKU. Разница между начислением рекламы и расходом Performance API остаётся в этой строке.</p>
     {drilldown&&<div role="dialog" aria-modal="true" aria-label="Детализация операций" className="fixed inset-0 z-50 bg-black/40 flex items-center justify-center p-4">
-      <div className="bg-white rounded-xl max-w-4xl w-full max-h-[85vh] flex flex-col p-4 space-y-3 shadow-xl">
+      <div className="bg-white rounded-xl max-w-6xl w-full max-h-[85vh] flex flex-col p-4 space-y-3 shadow-xl">
         <div className="flex items-center justify-between gap-2">
           <div>
             <h3 className="font-semibold text-base">{drilldown.row.offer_id} · SKU {drilldown.row.sku}</h3>
@@ -414,10 +514,10 @@ export default function Economics() {
         <div className="overflow-auto flex-1 border rounded-lg">
           {drillLoading ? <p className="p-4 text-sm">Загрузка операций...</p> : (
             <table className="w-full text-xs">
-              <thead className="bg-slate-100 sticky top-0"><tr><th className="p-2 text-left">Дата</th><th className="p-2 text-left">Источник</th><th className="p-2 text-left">ID операции</th><th className="p-2 text-left">Тип</th><th className="p-2 text-right">Вклад в Q</th><th className="p-2 text-right">Сумма</th></tr></thead>
+              <thead className="bg-slate-100 sticky top-0"><tr><th className="p-2 text-left">Дата</th><th className="p-2 text-left">Источник</th><th className="p-2 text-left">Номер заказа</th><th className="p-2 text-left">ID операции</th><th className="p-2 text-left">Тип</th><th className="p-2 text-left">Основание привязки</th><th className="p-2 text-right">Вклад в Q</th><th className="p-2 text-right">Сумма</th></tr></thead>
               <tbody>
-                {drillOps.map((op,idx)=><tr key={idx} className="border-t"><td className="p-2 tabular-nums">{op.day}</td><td className="p-2">{op.source}</td><td className="p-2 font-mono">{op.operation_id}</td><td className="p-2">{op.operation_type}</td><td className="p-2 text-right tabular-nums">{op.qty_contribution}</td><td className={`p-2 text-right tabular-nums ${op.amount<0?'text-red-700':''}`}>{Number(op.amount).toLocaleString('ru-RU',{minimumFractionDigits:2,maximumFractionDigits:2})}</td></tr>)}
-                {!drillOps.length&&<tr><td colSpan={6} className="p-4 text-center text-slate-500">Первичные операции не найдены</td></tr>}
+                {drillOps.map((op,idx)=><tr key={idx} className="border-t"><td className="p-2 tabular-nums whitespace-nowrap">{op.day}</td><td className="p-2 whitespace-nowrap">{op.source}</td><td className="p-2 font-mono whitespace-nowrap">{opOrderId(op)||'—'}</td><td className="p-2 font-mono whitespace-nowrap">{op.operation_id}</td><td className="p-2">{op.operation_type}</td><td className="p-2 text-slate-600">{opAttributionBasis(op)||'—'}</td><td className="p-2 text-right tabular-nums">{op.qty_contribution}</td><td className={`p-2 text-right tabular-nums whitespace-nowrap ${op.amount<0?'text-red-700':''}`}>{Number(op.amount).toLocaleString('ru-RU',{minimumFractionDigits:2,maximumFractionDigits:2})}</td></tr>)}
+                {!drillOps.length&&<tr><td colSpan={8} className="p-4 text-center text-slate-500">Первичные операции не найдены</td></tr>}
               </tbody>
             </table>
           )}

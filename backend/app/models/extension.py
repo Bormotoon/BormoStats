@@ -26,12 +26,24 @@ def _normalize_ts(value: datetime | None) -> datetime:
     return value.astimezone(UTC).replace(microsecond=0)
 
 
+class CompetitorSerpPosition(BaseModel):
+    product_id: int = Field(ge=1, le=2**63 - 1)
+    position: int = Field(ge=1, le=10_000)
+    organic_position: int | None = Field(default=None, ge=1, le=10_000)
+    ad_position: int | None = Field(default=None, ge=1, le=10_000)
+    is_promoted: bool = False
+
+
 class SerpPosition(BaseModel):
     account_id: str = Field(default="default", pattern=ACCOUNT_ID_PATTERN)
     marketplace: str = Field(default="wb", pattern=r"^(wb|ozon|ym)$")
     keyword: str = Field(min_length=1, max_length=256)
     product_id: int = Field(ge=1, le=2**63 - 1)
     position: int = Field(ge=1, le=10_000)
+    organic_position: int | None = Field(default=None, ge=1, le=10_000)
+    ad_position: int | None = Field(default=None, ge=1, le=10_000)
+    is_promoted: bool = False
+    competitor_positions: list[CompetitorSerpPosition] = Field(default_factory=list, max_length=50)
     search_ts: datetime | None = None
 
     @field_validator("search_ts")

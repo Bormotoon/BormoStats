@@ -14,8 +14,10 @@ __pycache__
 .coverage
 htmlcov/
 dist/
+**/dist/
 build/
 node_modules/
+**/node_modules/
 .opencode/
 opencode.json
 Thumbs.db

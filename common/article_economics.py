@@ -149,10 +149,30 @@ def metric_row(values: Mapping[str, Any]) -> dict[str, Any]:
     r["recalculation_in_f"] = r.get("recalculation_in_f", ZERO) or ZERO
     r["ad_direct_in_f"] = r.get("ad_direct_in_f", ZERO) or ZERO
     mkt_val = r.get("marketing", ZERO) or ZERO
+    ext_ad = r.get("external_ad_rub", ZERO) or ZERO
+    buyout_qty = r.get("self_buyout_qty", ZERO) or ZERO
+    buyout_rev = r.get("self_buyout_revenue_rub", ZERO) or ZERO
+    buyout_extra = r.get("self_buyout_extra_cost_rub", ZERO) or ZERO
+    r["external_ad_rub"] = ext_ad
+    r["self_buyout_qty"] = buyout_qty
+    r["self_buyout_revenue_rub"] = buyout_rev
+    r["self_buyout_extra_cost_rub"] = buyout_extra
+    rev_val = r.get("revenue", ZERO)
+    r["organic_revenue_rub"] = None if rev_val is None else (rev_val - buyout_rev)
+    r["total_ad_spend_rub"] = mkt_val + r["ad_direct_in_f"] + ext_ad
+    r["total_drr_pct"] = (
+        (r["total_ad_spend_rub"] / r["organic_revenue_rub"]) * Decimal("100")
+        if r["organic_revenue_rub"] is not None and r["organic_revenue_rub"] > ZERO
+        else None
+    )
     ad_tr = r.get("ad_transferred")
     r["ad_transferred"] = ad_tr if ad_tr not in (None, ZERO) or mkt_val == ZERO else -mkt_val
     r["net_accrued"] = r.get("revenue", ZERO) - r.get("commission", ZERO) - r["mp_cost"] + eaeu_net
-    r["operating"] = None if r.get("cogs") is None else r["net_accrued"] - r["cogs"] - mkt_val
+    r["operating"] = (
+        None
+        if r.get("cogs") is None
+        else r["net_accrued"] - r["cogs"] - mkt_val - ext_ad - buyout_extra
+    )
     r["profit"] = (
         None
         if r["operating"] is None or r.get("tax") is None or r.get("external") is None
@@ -248,6 +268,13 @@ class AccrualEconomics:
         amount: Decimal,
         bucket: str,
         currency: str = "RUB",
+        order_id: str = "",
+        item_id: str = "",
+        event_pk: str = "",
+        order_status: str = "",
+        storno_ref: str = "",
+        participates_in_profit: bool = True,
+        binding_basis: str = "",
     ) -> None:
         if not self.collect_operations:
             return
@@ -264,6 +291,13 @@ class AccrualEconomics:
                 "sign": "+" if amount > 0 else ("-" if amount < 0 else "0"),
                 "bucket": bucket,
                 "currency": currency,
+                "order_id": order_id,
+                "item_id": item_id,
+                "event_pk": event_pk,
+                "order_status": order_status,
+                "storno_ref": storno_ref,
+                "participates_in_profit": participates_in_profit,
+                "binding_basis": binding_basis,
             }
         )
 
@@ -338,6 +372,7 @@ class AccrualEconomics:
         op_day = str(payload.get("date") or "")[:10]
         accrual_id = str(payload.get("accrual_id") or "")
         op_type = str(payload.get("operation_type") or "").strip()
+        xlsx_order_status = str(payload.get("operation_type") or payload.get("type") or "")
         svc_group = str(payload.get("service_group") or "").strip()
         offer_id = str(payload.get("offer_id") or "").strip()
         sku = str(payload.get("sku") or "").strip()
@@ -373,6 +408,10 @@ class AccrualEconomics:
                 amount=total_amount,
                 bucket="unallocated",
                 currency=currency,
+                order_id=accrual_id,
+                event_pk=accrual_id,
+                order_status=xlsx_order_status,
+                binding_basis="Без привязки",
             )
             return
 
@@ -427,6 +466,10 @@ class AccrualEconomics:
             amount=total_amount,
             bucket="recalculation" if bucket == "recalculation" else "F",
             currency=currency,
+            order_id=accrual_id,
+            event_pk=accrual_id,
+            order_status=xlsx_order_status,
+            binding_basis="Заказ и SKU" if accrual_id else "Только SKU",
         )
 
     def add(self, payload: dict[str, Any]) -> None:
@@ -449,6 +492,7 @@ class AccrualEconomics:
         self.raw_total += total_amount
         self.operations += 1
         posting = payload.get("posting") or {}
+        ozon_order_status = str(posting.get("status") or payload.get("type") or "")
         collect = self.collect_operations
         op_type_raw = (
             payload.get("operation_type_name")
@@ -461,7 +505,9 @@ class AccrualEconomics:
         delta = ZERO
         op_day_str = str(payload.get("date") or "")[:10]
         unit_num = str(payload.get("unit_number") or "")
+        posting_num = str(posting.get("posting_number") or unit_num or "")
         acc_id_str = str(payload.get("accrual_id") or unit_num or "")
+        sku_basis = "Заказ и SKU" if posting_num else "Только SKU"
 
         raw_products = posting.get("products") or ()
         for p in raw_products:
@@ -516,6 +562,10 @@ class AccrualEconomics:
                         amount=revenue,
                         bucket="F",
                         currency=op_currency,
+                        order_id=posting_num,
+                        event_pk=acc_id_str,
+                        order_status=ozon_order_status,
+                        binding_basis=sku_basis,
                     )
                     if comm_val:
                         self._log_op(
@@ -529,6 +579,10 @@ class AccrualEconomics:
                             amount=comm_val,
                             bucket="F",
                             currency=op_currency,
+                            order_id=posting_num,
+                            event_pk=acc_id_str,
+                            order_status=ozon_order_status,
+                            binding_basis=sku_basis,
                         )
             elif comm_val:
                 row["commission"] -= comm_val
@@ -546,6 +600,10 @@ class AccrualEconomics:
                         amount=comm_val,
                         bucket="F",
                         currency=op_currency,
+                        order_id=posting_num,
+                        event_pk=acc_id_str,
+                        order_status=ozon_order_status,
+                        binding_basis=sku_basis,
                     )
 
             # Product-level recalculation fields (works for both single-SKU and multi-SKU postings)
@@ -574,6 +632,10 @@ class AccrualEconomics:
                                     amount=rec_amt,
                                     bucket="recalculation",
                                     currency=op_currency,
+                                    order_id=posting_num,
+                                    event_pk=acc_id_str,
+                                    order_status=ozon_order_status,
+                                    binding_basis=sku_basis,
                                 )
 
             # Direct product services list (p["services"])
@@ -596,6 +658,10 @@ class AccrualEconomics:
                         amount=amt,
                         bucket="recalculation" if is_fee_recalc else "F",
                         currency=op_currency,
+                        order_id=posting_num,
+                        event_pk=acc_id_str,
+                        order_status=ozon_order_status,
+                        binding_basis=sku_basis,
                     )
 
             delivery = p.get("delivery") or {}
@@ -621,6 +687,10 @@ class AccrualEconomics:
                         amount=amt,
                         bucket="recalculation" if is_fee_recalc else "F",
                         currency=op_currency,
+                        order_id=posting_num,
+                        event_pk=acc_id_str,
+                        order_status=ozon_order_status,
+                        binding_basis=sku_basis,
                     )
             tot_acc = number(delivery.get("total_accrued"))
             svc_sum = sum((number(f.get("accrued")) for f in services), ZERO)
@@ -640,6 +710,10 @@ class AccrualEconomics:
                     amount=diff,
                     bucket="recalculation" if is_recalc_op else "F",
                     currency=op_currency,
+                    order_id=posting_num,
+                    event_pk=acc_id_str,
+                    order_status=ozon_order_status,
+                    binding_basis=sku_basis,
                 )
             delta += diff
 
@@ -665,6 +739,10 @@ class AccrualEconomics:
                             amount=amt,
                             bucket="recalculation" if is_fee_recalc else "F",
                             currency=op_currency,
+                            order_id=posting_num,
+                            event_pk=acc_id_str,
+                            order_status=ozon_order_status,
+                            binding_basis=sku_basis,
                         )
                 elif collect:
                     self._log_op(
@@ -678,6 +756,10 @@ class AccrualEconomics:
                         amount=amt,
                         bucket="unallocated",
                         currency=op_currency,
+                        order_id=posting_num,
+                        event_pk=acc_id_str,
+                        order_status=ozon_order_status,
+                        binding_basis="Без привязки",
                     )
 
         non_item = payload.get("non_item_fee")
@@ -702,6 +784,10 @@ class AccrualEconomics:
                     amount=amt,
                     bucket="unallocated",
                     currency=op_currency,
+                    order_id=posting_num,
+                    event_pk=acc_id_str,
+                    order_status=ozon_order_status,
+                    binding_basis="Без привязки",
                 )
 
         for fee in (payload.get("container_fees") or {}).get("fees") or ():
@@ -719,6 +805,10 @@ class AccrualEconomics:
                     amount=amt,
                     bucket="unallocated",
                     currency=op_currency,
+                    order_id=posting_num,
+                    event_pk=acc_id_str,
+                    order_status=ozon_order_status,
+                    binding_basis="Без привязки",
                 )
 
         remainder = total_amount - delta
@@ -747,6 +837,10 @@ class AccrualEconomics:
                         amount=remainder,
                         bucket="recalculation" if is_recalc_op else "F",
                         currency=op_currency,
+                        order_id=posting_num,
+                        event_pk=acc_id_str,
+                        order_status=ozon_order_status,
+                        binding_basis=sku_basis,
                     )
             else:
                 self.pool["other_accruals"] -= remainder
@@ -762,6 +856,10 @@ class AccrualEconomics:
                         amount=remainder,
                         bucket="unallocated",
                         currency=op_currency,
+                        order_id=posting_num,
+                        event_pk=acc_id_str,
+                        order_status=ozon_order_status,
+                        binding_basis="Без привязки",
                     )
         self._running_net += total_amount
 
@@ -832,6 +930,9 @@ class AccrualEconomics:
                         qty_contribution=0,
                         amount=missing_money,
                         bucket="E",
+                        order_id=record["posting_number"],
+                        event_pk=record["posting_number"],
+                        binding_basis="Заказ и SKU",
                     )
                 continue
 
@@ -865,6 +966,9 @@ class AccrualEconomics:
                 qty_contribution=int(record["quantity"]),
                 amount=record["receipt"],
                 bucket="E",
+                order_id=record["posting_number"],
+                event_pk=record["posting_number"],
+                binding_basis="Заказ и SKU",
             )
 
     def allocate(self) -> dict[str, Decimal]:
@@ -934,6 +1038,8 @@ class AccrualEconomics:
                         qty_contribution=0,
                         amount=avail_refund,
                         bucket="A",
+                        event_pk=cid,
+                        binding_basis="Только SKU",
                     )
                 continue
 
@@ -981,6 +1087,8 @@ class AccrualEconomics:
                     qty_contribution=0,
                     amount=-avail,
                     bucket="A",
+                    event_pk=cid,
+                    binding_basis="Только SKU",
                 )
 
         pool_abs = (
@@ -1026,8 +1134,18 @@ class AccrualEconomics:
                 self.warnings.append(msg)
 
         op_day = str(_pick("rr_dt", "sale_dt", "order_dt", default=default_day) or default_day)[:10]
+        rrd_id = str(_pick("rrd_id", default="") or "")
         op_id = str(_pick("rrd_id", "srid", "gi_id", default="wb"))
         srid = str(_pick("srid", "rrd_id", default=""))
+        wb_order_id = str(srid or rrd_id or "")
+        wb_event_pk = str(rrd_id or op_id)
+        wb_order_status = str(
+            payload.get("doc_type_name")
+            or payload.get("docTypeName")
+            or payload.get("supplier_oper_name")
+            or ""
+        )
+        wb_basis = "Без привязки" if sku == "unallocated" else "Заказ и SKU"
 
         doc_type = (
             str(_pick("doc_type_name", "docTypeName", "doc_type", default="")).strip().lower()
@@ -1091,6 +1209,10 @@ class AccrualEconomics:
                     amount=seller_amount,
                     bucket=base_bucket,
                     currency=op_currency,
+                    order_id=wb_order_id,
+                    event_pk=wb_event_pk,
+                    order_status=wb_order_status,
+                    binding_basis=wb_basis,
                 )
                 if comm:
                     self._log_op(
@@ -1104,6 +1226,10 @@ class AccrualEconomics:
                         amount=-comm,
                         bucket=base_bucket,
                         currency=op_currency,
+                        order_id=wb_order_id,
+                        event_pk=wb_event_pk,
+                        order_status=wb_order_status,
+                        binding_basis=wb_basis,
                     )
         elif is_return:
             target["returns_qty"] -= abs(qty)
@@ -1129,6 +1255,10 @@ class AccrualEconomics:
                     amount=-abs(seller_amount),
                     bucket=base_bucket,
                     currency=op_currency,
+                    order_id=wb_order_id,
+                    event_pk=wb_event_pk,
+                    order_status=wb_order_status,
+                    binding_basis=wb_basis,
                 )
                 if comm:
                     self._log_op(
@@ -1142,6 +1272,10 @@ class AccrualEconomics:
                         amount=comm,
                         bucket=base_bucket,
                         currency=op_currency,
+                        order_id=wb_order_id,
+                        event_pk=wb_event_pk,
+                        order_status=wb_order_status,
+                        binding_basis=wb_basis,
                     )
 
         if acquiring:
@@ -1159,6 +1293,10 @@ class AccrualEconomics:
                     amount=-acquiring,
                     bucket=base_bucket,
                     currency=op_currency,
+                    order_id=wb_order_id,
+                    event_pk=wb_event_pk,
+                    order_status=wb_order_status,
+                    binding_basis=wb_basis,
                 )
         if delivery:
             if is_return or "возврат" in oper_name:
@@ -1178,6 +1316,10 @@ class AccrualEconomics:
                     amount=-delivery,
                     bucket=base_bucket,
                     currency=op_currency,
+                    order_id=wb_order_id,
+                    event_pk=wb_event_pk,
+                    order_status=wb_order_status,
+                    binding_basis=wb_basis,
                 )
         if storage:
             target["storage"] += storage
@@ -1194,6 +1336,10 @@ class AccrualEconomics:
                     amount=-storage,
                     bucket=base_bucket,
                     currency=op_currency,
+                    order_id=wb_order_id,
+                    event_pk=wb_event_pk,
+                    order_status=wb_order_status,
+                    binding_basis=wb_basis,
                 )
         if acceptance:
             target["cross_docking"] += acceptance
@@ -1210,6 +1356,10 @@ class AccrualEconomics:
                     amount=-acceptance,
                     bucket=base_bucket,
                     currency=op_currency,
+                    order_id=wb_order_id,
+                    event_pk=wb_event_pk,
+                    order_status=wb_order_status,
+                    binding_basis=wb_basis,
                 )
         if penalty or deduction:
             target["other_services"] += penalty + deduction
@@ -1226,6 +1376,10 @@ class AccrualEconomics:
                     amount=-(penalty + deduction),
                     bucket=base_bucket,
                     currency=op_currency,
+                    order_id=wb_order_id,
+                    event_pk=wb_event_pk,
+                    order_status=wb_order_status,
+                    binding_basis=wb_basis,
                 )
         if additional:
             target["other_services"] -= additional
@@ -1242,6 +1396,10 @@ class AccrualEconomics:
                     amount=additional,
                     bucket=base_bucket,
                     currency=op_currency,
+                    order_id=wb_order_id,
+                    event_pk=wb_event_pk,
+                    order_status=wb_order_status,
+                    binding_basis=wb_basis,
                 )
 
     def add_standardized_sale(
@@ -1294,6 +1452,11 @@ class AccrualEconomics:
         self.raw_total += net_val
         if self.collect_operations:
             bucket = "unallocated" if sku_key == "unallocated" else "F"
+            basis = (
+                "Без привязки"
+                if sku_key == "unallocated"
+                else ("Заказ и SKU" if order_id else "Только SKU")
+            )
             self._log_op(
                 source=source,
                 day=day[:10],
@@ -1305,6 +1468,9 @@ class AccrualEconomics:
                 amount=net_val,
                 bucket=bucket,
                 currency=currency,
+                order_id=order_id,
+                event_pk=order_id or f"{source}:{sku_key}",
+                binding_basis=basis,
             )
 
 

@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 import json
-from datetime import UTC, datetime
+import math
+from datetime import UTC, date, datetime
 from typing import Any
 
 from collectors.common.time import as_ch_datetime, parse_dt
@@ -410,6 +411,250 @@ def parse_wb_ads_daily(
                     "orders": _safe_int(day_item.get("orders")),
                     "revenue": _safe_float(day_item.get("sum_price") or day_item.get("revenue")),
                     "payload": json.dumps(day_item, ensure_ascii=True),
+                }
+            )
+    return rows
+
+
+def _finite_float(value: Any, default: float = 0.0) -> float:
+    parsed = _safe_float(value, default)
+    return parsed if math.isfinite(parsed) else default
+
+
+def _parse_cluster_day(raw: Any, fallback: date) -> date:
+    if isinstance(raw, datetime):
+        return raw.astimezone(UTC).date() if raw.tzinfo else raw.date()
+    if isinstance(raw, date):
+        return raw
+    if isinstance(raw, str):
+        cleaned = raw.strip()
+        if cleaned:
+            try:
+                return _to_datetime(cleaned).date()
+            except ValueError:
+                try:
+                    return date.fromisoformat(cleaned[:10])
+                except ValueError:
+                    pass
+    return fallback
+
+
+def parse_wb_ad_clusters(
+    records: list[dict[str, Any]],
+    run_id: str,
+    account_id: str = "default",
+    *,
+    default_day: date | None = None,
+) -> list[dict[str, Any]]:
+    """Parse WB normquery / search cluster stats into ``raw_wb_ad_clusters_daily`` rows.
+
+    Resilient to empty, partial, flat, and nested WB payloads (``/adv/v0/normquery/stats``,
+    ``/adv/v0/normquery/list``, and ``/adv/v2/auto/stat-words``).
+    """
+    if not isinstance(records, list):
+        return []
+
+    fallback_day = default_day or datetime.now(UTC).date()
+    rows: list[dict[str, Any]] = []
+
+    for item in records:
+        if not isinstance(item, dict):
+            continue
+        parent_cid = (
+            item.get("advert_id")
+            or item.get("advertId")
+            or item.get("campaign_id")
+            or item.get("campaignId")
+            or item.get("id")
+        )
+        parent_nm = (
+            item.get("nm_id")
+            or item.get("nmId")
+            or item.get("product_id")
+            or item.get("productId")
+            or item.get("nm")
+        )
+        parent_day_raw = item.get("day") or item.get("date") or item.get("to") or item.get("from")
+
+        nested_entries: list[dict[str, Any]] = []
+        for nested_key in ("stats", "clusters", "norm_queries", "normQueries", "items"):
+            candidate = item.get(nested_key)
+            if isinstance(candidate, list):
+                nested_entries.extend(sub for sub in candidate if isinstance(sub, dict))
+
+        excluded_raw = item.get("excluded")
+        if isinstance(excluded_raw, list) and parent_cid is not None:
+            for phrase in excluded_raw:
+                if isinstance(phrase, str) and phrase.strip():
+                    nested_entries.append({"norm_query": phrase.strip(), "excluded": True})
+                elif isinstance(phrase, dict):
+                    nested_entries.append({**phrase, "excluded": True})
+
+        entries = nested_entries if nested_entries else [item]
+        for entry in entries:
+            raw_cid = (
+                entry.get("advert_id")
+                or entry.get("advertId")
+                or entry.get("campaign_id")
+                or entry.get("campaignId")
+                or parent_cid
+            )
+            if raw_cid is None or str(raw_cid).strip() == "":
+                continue
+            campaign_id = str(raw_cid).strip()
+
+            raw_nm = (
+                entry.get("nm_id")
+                or entry.get("nmId")
+                or entry.get("product_id")
+                or entry.get("productId")
+                or entry.get("nm")
+                or parent_nm
+            )
+            product_id = str(raw_nm).strip() if raw_nm not in (None, "", 0, "0") else ""
+
+            norm_query = str(
+                entry.get("norm_query")
+                or entry.get("normQuery")
+                or entry.get("query")
+                or entry.get("keyword")
+                or entry.get("phrase")
+                or entry.get("cluster")
+                or entry.get("name")
+                or ""
+            ).strip()
+            raw_cluster_id = (
+                entry.get("cluster_id")
+                or entry.get("clusterId")
+                or entry.get("cluster")
+                or entry.get("id")
+                or norm_query
+            )
+            cluster_id = str(raw_cluster_id or "").strip()
+            if not cluster_id:
+                continue
+            if not norm_query:
+                norm_query = cluster_id
+
+            day_raw = entry.get("day") or entry.get("date") or entry.get("dt") or parent_day_raw
+            day_val = _parse_cluster_day(day_raw, fallback_day)
+
+            impressions = max(
+                0,
+                _safe_int(
+                    entry.get("impressions")
+                    if entry.get("impressions") is not None
+                    else entry.get("views")
+                    if entry.get("views") is not None
+                    else entry.get("shows")
+                    if entry.get("shows") is not None
+                    else entry.get("count")
+                ),
+            )
+            clicks = max(0, _safe_int(entry.get("clicks")))
+            adds_to_cart = max(
+                0,
+                _safe_int(
+                    entry.get("adds_to_cart")
+                    if entry.get("adds_to_cart") is not None
+                    else entry.get("addsToCart")
+                    if entry.get("addsToCart") is not None
+                    else entry.get("atbs")
+                    if entry.get("atbs") is not None
+                    else entry.get("add_to_cart")
+                    if entry.get("add_to_cart") is not None
+                    else entry.get("cart_count")
+                ),
+            )
+            orders = max(
+                0,
+                _safe_int(
+                    entry.get("orders")
+                    if entry.get("orders") is not None
+                    else entry.get("ordersCount")
+                ),
+            )
+            cost = max(
+                0.0,
+                _finite_float(
+                    entry.get("cost")
+                    if entry.get("cost") is not None
+                    else entry.get("sum")
+                    if entry.get("sum") is not None
+                    else entry.get("spend")
+                    if entry.get("spend") is not None
+                    else entry.get("spent")
+                ),
+            )
+            revenue = max(
+                0.0,
+                _finite_float(
+                    entry.get("revenue")
+                    if entry.get("revenue") is not None
+                    else entry.get("sum_price")
+                    if entry.get("sum_price") is not None
+                    else entry.get("orders_sum")
+                    if entry.get("orders_sum") is not None
+                    else entry.get("ordersSum")
+                ),
+            )
+            avg_pos = max(
+                0.0,
+                _finite_float(
+                    entry.get("avg_pos")
+                    if entry.get("avg_pos") is not None
+                    else entry.get("avgPos")
+                    if entry.get("avgPos") is not None
+                    else entry.get("avg_position")
+                    if entry.get("avg_position") is not None
+                    else entry.get("position")
+                ),
+            )
+            raw_bid = (
+                entry.get("current_bid")
+                if entry.get("current_bid") is not None
+                else entry.get("currentBid")
+                if entry.get("currentBid") is not None
+                else entry.get("bid")
+                if entry.get("bid") is not None
+                else entry.get("cpm")
+                if entry.get("cpm") is not None
+                else entry.get("bid_rub")
+            )
+            if raw_bid is not None:
+                current_bid = max(0.0, _finite_float(raw_bid))
+            elif entry.get("bid_kopecks") is not None:
+                current_bid = max(0.0, round(_finite_float(entry.get("bid_kopecks")) / 100.0, 2))
+            else:
+                current_bid = 0.0
+
+            raw_status = str(entry.get("status") or "").strip().lower()
+            is_excluded = (
+                entry.get("excluded") is True
+                or entry.get("is_excluded") is True
+                or raw_status in {"excluded", "minus", "disabled", "inactive"}
+            )
+            status = "excluded" if is_excluded else "active"
+
+            rows.append(
+                {
+                    "run_id": run_id,
+                    "account_id": account_id,
+                    "day": day_val,
+                    "campaign_id": campaign_id,
+                    "product_id": product_id,
+                    "cluster_id": cluster_id,
+                    "norm_query": norm_query,
+                    "impressions": impressions,
+                    "clicks": clicks,
+                    "adds_to_cart": adds_to_cart,
+                    "orders": orders,
+                    "cost": round(cost, 4),
+                    "revenue": round(revenue, 4),
+                    "avg_pos": round(avg_pos, 4),
+                    "current_bid": round(current_bid, 2),
+                    "status": status,
+                    "payload": json.dumps(entry, ensure_ascii=True),
                 }
             )
     return rows

@@ -46,3 +46,5 @@ playwright-report/
 # Marketing / SMM artifacts
 docs/marketing/
 
+# Data from collaborators (not for public)
+docs/collaborators

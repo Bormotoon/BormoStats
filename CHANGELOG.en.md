@@ -5,6 +5,84 @@
 All notable changes to this project are documented here. The project follows
 [Semantic Versioning](https://semver.org/); database migrations are listed per release.
 
+## [Unreleased]
+
+## [1.8.1] — 2026-12-20
+
+**Expanded bilingual onboarding tours for v1.7.5–v1.8.0 sections, full RU/EN README refresh with 36 regenerated screenshots, GitHub Wiki launch with beginner guides for all 27 sections, and `.dockerignore` fix (no new DB migrations).**
+
+### Added
+
+- **Expanded interactive page tours (RU/EN) across new & updated sections (`c303b2a`):**
+  - Added shared `data-tour="fulfillment"` anchor in `FulfillmentModelFilter.jsx` and tour step automatically attached to Stocks, Sales, Economics, and P&L.
+  - Added `data-tour` anchors and bilingual walkthrough steps for **Operational RNP** (`windows`, `sku-monitoring`), **Cashflow & Payment Calendar** (`summary`, `activities`, `calendar-horizon`), **Management Balance Sheet** (`assets-liabilities`), **Stocks & Landed Cost / FIFO Batches** (`stocks-tabs`, `cogs-method`, `sync-bridge`, `excel-supplies`), **Smart Ad Bidder v2** (`tabs`, `mode`, `simulate`), **Multi-tab Ads** (`attribution`, `sources`, `tabs`, `excel`), **Double ABC/XYZ + GMROI** (`filters`), **Economics v2** (`recognition`, `full-export`), and **Funnel Before/After**.
+- **RU/EN README refresh & 36 regenerated screenshots (`2ebf1b5`):**
+  - Updated [`frontend/scripts/readme-screenshots.mjs`](frontend/scripts/readme-screenshots.mjs) with new `rnp`, `cashflow`, and `balance` pages, v1.8.0 mocks for `ads/overview`, `bidder` v2, and double `abc-xyz` (including `marketplace=all` handling), `SCREENSHOT_PAGES` support, and Vite 8 `--bypass-lock`.
+  - Regenerated all 36 screenshots (`docs/screenshots/{ru,en}/*.png`), updated the README gallery, API endpoint overview, environment variables (`BormoBridge`, YM multi-Campaign ID), migration/test counts (`0001–0078`, `800+`), zero-host-dependency Quick Start, and Starlight documentation link in `README.en.md`.
+- **GitHub Wiki (17 pages):** initialized and published the official repository Wiki, including 5 beginner-friendly guides covering all 27 BormoStats sections with practical seller scenarios and examples.
+
+### Changed & Fixed
+
+- **Docker build:** ignored nested `node_modules` and `dist` directories in `.dockerignore` (`b16d255`).
+- **Documentation & release process:**
+  - Synced and expanded the full release changelog (`v1.0.0`–`v1.8.0`) covering all fixes, PRs `#129`–`#138`, and security updates (`3d53267`).
+  - Documented mandatory RU/EN CHANGELOG update policy for every versioned release in [`AGENTS.md`](AGENTS.md) (`7b86aa1`).
+
+### Migrations
+
+- No new ClickHouse migrations (current schema remains `0001`–`0078`).
+
+## [1.8.0] — 2026-12-20
+
+**Mega-release: Operational RNP & Plan-Fact Pacing (Wave 1), Smart Ad Bidder v2 across WB/Ozon/YM (Wave 2), CFO Financial Suite with Cashflow/Balance/FIFO (Wave 3), plus TZ 2.0/3.0 Finance & Ads Parity (migrations `0068`–`0078`).**
+
+### Added
+
+- **Wave 1 — Operational RNP, Plan-Fact Pacing, Double ABC+GMROI & Hypotheses (migrations `0070`–`0072`):**
+  - **Sales Plans, Pacing & Daily RNP Pulse Matrix (`/#/rnp`, `/api/v1/rnp/*`):** pure pacing math (`common/rnp_math.py`), `/plans`, `/copy-previous`, `/autofill`, `/monitoring`, `/pulse` (daily SKU & account matrix with order-level and buyout-level ACOS/DRR), and 4-sheet XLSX export `/api/v1/rnp/export.xlsx`.
+  - **Double ABC (Revenue × Margin) + `ROI` & `GMROI` (`/#/abc-xyz`, `GET /api/v1/abc-xyz/export.xlsx`):** 11 additive columns on `mrt_abc_xyz_analysis` (revenue × margin classes with loss marker `D`, stock valuation, 60d COGS & net profit, `ROI`, `GMROI`, `gmroi_annualized`, turnover days) plus margin-drainer quick filters.
+  - **Before/After Funnel Comparison (`GET /api/v1/funnel/compare`):** compare any two periods with absolute and percentage deltas across funnel steps and linked product hypotheses on `Funnel` and `OzonFunnel`.
+  - **Product Hypotheses & Notes Journal (`/api/v1/notes`, `/api/v1/notes/timeline`):** `dim_product_notes` (including `ab_hold_enabled` hook for Bidder v2) overlaid on Ads, Funnel, and RNP views.
+  - **SKU-level External Ads & Self-Buyouts (`/api/v1/adjustments`, CSV/XLSX bulk import):** `dim_sku_adjustment` integrated into `ArticleEconomicsService`, `DailyPnlService`, and `PnlService`, splitting `organic_revenue_rub` and `self_buyout_revenue_rub` without double-counting and preserving exact cent-level parity when no adjustments exist.
+- **Wave 2 — Smart Ad Bidder v2 across WB, Ozon & Yandex Market (migrations `0073`–`0075`):**
+  - **Deterministic Algorithmic Core (`common/bidder_engine.py`, `bidder_forecast.py`, `bidder_clusters.py`):** adaptive windows `(7, 14, 30, 60, 90)` + Bayesian CTR/CR smoothing, hierarchical `DRR → CPO` controller grounded in actual order value and unit margin, RNP plan pacing (`resolve CPO`), 7×24 schedules, `standby_bid`, out-of-stock turnover guard, `A/B Hold` mode, and `FULL/PFO/GAP` cluster lifecycle with auto-minus rules, cooldowns, and protective pauses.
+  - **3-Marketplace Write Adapters & Browser Extension v1.4.0:** new `OzonAdsActionsClient` (Ozon Performance CPC/CPM bids, daily budget, pause/resume), extended WB cluster/minus-phrase client (`wb_ad_clusters_daily`), YM boost % parity; `browser_extension` v1.4.0 separating `organic_position` vs `ad_position` and competitor SERP positions (`raw_serp_positions`).
+  - **Explainable Decision Memory & Bidder v2 UI (`/#/bidder`, `fct_bidder_decisions`):** full `reason_code`/`reason_human` & metrics snapshots, `dry_run=true` default, kill switch, strategy builder, 7×24 schedule grid, cluster table, decision timeline, and `A/B Hold` badges.
+- **Wave 3 — CFO Financial Suite (migrations `0076`–`0078`, `Owner`/`Admin` RBAC):**
+  - **Batch Landed Cost / FIFO / Weighted Avg (`/api/v1/supplies`, tab in `#/stocks`):** `dim_supply_batch`, `common/cogs_resolver.py` (`flat` default for 100% backward compatibility, plus `fifo` and `weighted_avg` with return restoration and `BormoBridge` sync with BormoSklad).
+  - **Cashflow (DDS), Payment Calendar & Loans (`/#/cashflow`, `/api/v1/cashflow/*`, `workers/app/tasks/cashflow.py`):** cash accounts (`dim_cash_account`), ledger with automatic WB/Ozon/YM payout sync and CSV/1C import, 30/60/90-day cash projection with **cash-gap detection** and Telegram alerts, and loan/investment schedules (`common/financing_math.py`: interest booked to P&L, principal + interest booked to Cashflow).
+  - **Management Balance Sheet (`/#/balance`, `/api/v1/balance/*`):** consolidated assets (cash + WB/Ozon/YM receivables + inventory at landed cost across MP warehouses, own stock, and in-transit), liabilities (loans + accrued unpaid taxes/VAT), equity, 12m EBITDA, capitalization (`k × EBITDA`), team efficiency KPIs, and multi-sheet XLSX export.
+- **TZ 2.0/3.0 Finance & Ads Parity (migrations `0068`–`0069`):**
+  - YM bank payment orders, bank-order deduplication & agent reports (`0068`), 3-marketplace empty-finance guards (`empty_*_with_sales`), non-sale order & return bonus fixes, `recognition_mode` (`operations` / `delivery`), multi-sheet Economics export with `Operations` sheet, and upgraded Finance summary.
+  - Business-wide shows-boost dual datasets & shop/campaign services split (`0069`), `AdsService` overview, 6-sheet Ads XLSX export, null-safe DRR, multi-tab Ads view with full WB / Ozon / YM parity, and TZ 2.0/3.0 acceptance suites.
+
+### Changed & Fixed
+
+- **Yandex Market & Migrations:**
+  - Validated united-netting CSV exports and preserved bonus transaction identity (#138).
+  - Fixed migration `0067` rollback aggregation and YM worker edge cases.
+- **Strict 4-mode parity (`wb`, `ozon`, `ym`, combined `all`):** enforced across all new and updated APIs, UI views, and XLSX exports with zero single-marketplace terminology leaks; platform-unique mechanics return `null` / `—` / `"N/A"`.
+- **Guided tours & E2E:** expanded interactive tours to all 27 pages and added Playwright specs `rnp-wave1.spec.js`, `bidder-v2.spec.js`, and `finance-wave3.spec.js` (28 E2E scenarios).
+- **Security, Dependencies & Infrastructure:**
+  - Waived `CVE-2026-147483` pending the upstream Python 3.16 fix.
+  - Updated dependencies and container images: `lucide-react` `0.460.0 → 1.93.0` (#135), `frontend-minor` (#134), `python-minor` (#137), `docs-minor` Starlight (#136), `github/codeql-action/upload-sarif` (#129), `redis` `8.12.1 → 8.12.2` (#131), `nginx` (#130), and `python` base images for `backend` (#132) and `workers` (#133).
+  - Added external PR attribution rules and mandatory 3-marketplace parity policy; git-ignored `docs/collaborators`.
+- **Code quality & test stabilization:** fixed `mypy` strict errors in `finance_ym_service.py` and `article_economics_service.py` (0 errors across 233 files), stabilized `test_history_store.py`, `test_ym_multi_campaign_workers.py`, `test_ym_ads_acceptance.py`, and `smoke.spec.js`, and formatted all 459 Python files with `ruff`.
+
+### Migrations
+
+- `0068_ym_finance_bank_orders_and_agent_reports`: YM bank payment orders, deduplication, and agent reports.
+- `0069_ym_ads_parity_and_services`: dual shows-boost datasets and shop/campaign services split.
+- `0070_abc_margin_gmroi_and_notes`: 11 double ABC (revenue × margin) / `ROI` / `GMROI` columns and `dim_product_notes`.
+- `0071_sku_adjustments_external_ads_buyouts`: `dim_sku_adjustment` for SKU-level external ads and self-buyouts.
+- `0072_sales_plans_rnp`: sales plans and RNP pulse matrix tables.
+- `0073_bidder_v2_rules_and_schedules`: Bidder v2 rules and 7×24 schedules.
+- `0074_ad_clusters_and_serp_ext`: `wb_ad_clusters_daily` and extended `raw_serp_positions`.
+- `0075_bidder_decision_memory`: explainable decision audit table `fct_bidder_decisions`.
+- `0076_supply_batches_landed_cost`: `dim_supply_batch` (Landed Cost / FIFO / Weighted Avg).
+- `0077_cashflow_calendar_and_loans`: `dim_cash_account`, payment calendar, and loans/investments.
+- `0078_balance_sheet_snapshots`: management balance sheet snapshots.
+
 ## [1.7.5] — 2026-12-16
 
 **End-to-end fulfillment model slice (`FBO/FBW/FBY` | `FBS` | `DBS/rFBS`), Yandex Market multi-Campaign ID (#128), WB/Ozon seller warehouses, and Unit Economics v2.**
@@ -26,8 +104,15 @@ All notable changes to this project are documented here. The project follows
 
 ### Changed & Fixed
 
-- **Settings workspace:** moved Settings from the sidebar into `#/settings` with updated guided tours and E2E tests.
+- **Settings workspace:** moved Settings from the sidebar into `#/settings` with updated guided tours, YM localization, and E2E tests.
+- **Economics & reconciliation parity (TZ 1.3 & Ozon TZ 1.0):** unified `reconciliation_status`, YM netting/returns and `commission_rf` parity, refined `netting_bonuses` fallback and campaign ID filtering; added Ozon TZ 1.0 acceptance suite (Tests 01–08), 3-marketplace parity matrix, and XLSX XML tests; documented YM multi-Campaign ID support (`FBY`/`FBS`/`DBS`/`Express`) and env templates.
 - **Reliability & correctness:** enforced strict `N:1` `LEFT JOIN`s in SQL transforms/marts, multi-model aggregation in `finance_daily.sql` and `funnel.py`, and full column rendering in `Sales.jsx`.
+
+### Migrations
+
+- `0065_economics_v2_precision`: Unit Economics v2 precision and Ozon source audit.
+- `0066_wb_ozon_warehouses_and_fbs_parity`: WB/Ozon seller warehouse directories, `fulfillment_model`, and FBS/rFBS stock parity.
+- `0067_fulfillment_model_analytics_parity`: end-to-end `fulfillment_model` slice across staging transforms and analytics marts.
 
 ## [1.7.0] — 2026-12-12
 
@@ -54,14 +139,26 @@ All notable changes to this project are documented here. The project follows
 - **API & export security:**
   - Disabled HTTP caching of API responses (`Cache-Control: no-store`) while preserving security headers on error responses (#126), plus hardened `X-Request-ID` fallback.
   - Extended CSV/spreadsheet formula-injection protection across headers and rows (#125) with stricter numeric checks.
-- **Production & infra fixes:** resolved funnel SQL, bridge worker import, WB Adverts v3, `llama.cpp` Redis DNS, and `host-gateway` compose override wiring.
+- **Production & infra fixes:** resolved funnel SQL, bridge worker import, WB Adverts v3, `llama.cpp` Redis DNS, `host-gateway` compose override wiring, `ruff` formatting, and a `mypy` loop-variable shadow in `bridge_service`.
+
+### Migrations
+
+- `0064_ym_economics_netting`: pre-netting service base, bonus contour, and stable `tx_id` tables/columns for Yandex Market (TZ 1.3).
 
 ## [1.6.0] — 2026-12-11
 
-**BormoBridge ↔ BormoSklad security, reliability, and feature upgrade (scheduled realization push, PIM catalog export, reactive Repricer mart refresh, batch FBS delegation, and diagnostics).**
+**BormoBridge v1 ↔ BormoSklad integration (DB schema, API, workers, UI ERP indicators, scheduled realization push, PIM catalog export, reactive Repricer mart refresh, batch FBS delegation, and diagnostics), plus the new Starlight documentation site (RU/EN) and dependency updates.**
 
 ### Added
 
+- **BormoBridge v1 ↔ BormoSklad (initial integration, Migration `0063_bormosklad_bridge`):**
+  - ClickHouse schema (`0063_bormosklad_bridge`), settings, Celery wiring, and BormoBridge v1 API, service, worker tasks, and tests.
+  - Integrated ERP COGS, OPEX, stocks, and FBS delegation into economics, pricing, and stocks.
+  - Added `BormoSkladBridgeCard` and ERP indicators in Pricing and Stocks.
+- **Starlight documentation site (`docs/starlight`, PR `#122`):**
+  - Seller, operator, and developer guides, marketplace capability matrix, integration examples, GitHub Pages workflow, and BormoStats favicon.
+  - BormoSklad ERP 1-Click setup guide, full English (`en`) locale, remaining screenshots, BormoBridge v1 API docs, edit links, and CI paths.
+  - Thanks to external contributor [@rGillyazanov](https://github.com/rGillyazanov) for contributing the Starlight docs (`#122`).
 - **PIM catalog & bridge diagnostics:**
   - `GET /api/v1/bridge/catalog-cards` for exporting marketplace cards/barcodes to BormoSklad (`sync_pim_catalog`).
   - `POST /api/v1/bridge/ping` (live peer connectivity and latency check) and `GET /api/v1/bridge/unmatched-skus`.
@@ -76,6 +173,14 @@ All notable changes to this project are documented here. The project follows
 - **Security:** fixed IDOR in `push_realization_to_sklad` (`INNER JOIN dim_account` scoped to `organization_id`), enforced `status == 'active'` and HMAC replay protection on mutating endpoints, removed hardcoded pairing fallback secret, and blocked IPv4-mapped IPv6 / `0.0.0.0` in SSRF validation.
 - **Data integrity:** FBO stock query now computes `max(day)` per `(marketplace, account_id)` of the organization; added OPEX tombstones (`is_deleted`) and month-drift cleanup in `dim_additional_expense`.
 - **Reliability & UX:** isolated per-org and per-stream errors in `sync_bormosklad_bridge` / `sync_now`; batched multi-item FBS delegation into a single `/fbs-stock-delegate-batch` call; added bidirectional `options` and `disconnect` sync; fixed keystroke status refetch bug in `BormoSkladBridgeCard`.
+- **Dependencies & security (Dependabot):**
+  - Python: `cryptography` `50.0.2 → 51.0.1` (`#121`), `types-pyyaml` (`#120`), `python-minor` group (`#119`).
+  - Frontend & docs: `motion` `14.14.0 → 15.0.1` (`#118`), `frontend-minor` (`#117`), `css-what` override `^8.1.0` in `docs/starlight`.
+  - Docker & CI: `redis` `8.12.0 → 8.12.1` (`#123`), `clickhouse/clickhouse-server` (`#116`), `nginx` (`#115`), GitHub Actions group (`#124`).
+
+### Migrations
+
+- `0063_bormosklad_bridge`: BormoBridge v1 ↔ BormoSklad schema, settings, and sync log tables.
 
 ## [1.5.5] — 2026-12-09
 
@@ -109,7 +214,7 @@ Upgrading: take a ClickHouse backup first (`make backup`), then apply migrations
 
 ### Added
 
-- **Optional `llama.cpp` Review Auto-Replies (Migration `0058_llama_cpp_review_auto_replies`)**:
+- **Optional `llama.cpp` Review Auto-Replies (Migration `0058_llama_cpp_review_auto_replies`, committed before `v1.4.4`)**:
   - Added `llama_cpp_enabled`, `auto_with_text_enabled`, and `text_mode_1..text_mode_5` to `dim_review_settings` (with rollback in `rollbacks/0058_llama_cpp_review_auto_replies.sql`); added `dim_review_settings` to `EXPECTED_SCHEMA` (`data_quality.py`).
   - Two-stage `REVIEW_SYSTEM_PROMPT` with `<review>...</review>` prompt-injection isolation and `RATING_GUIDELINES` for all 10 `(rating 1..5, has_text True/False)` combinations; `llama.cpp` client (`LLAMA_CPP_URL`, `LLAMA_CPP_API_KEY`, `LLAMA_CPP_MODEL`, `LLAMA_CPP_TIMEOUT_SECONDS`), dedicated `REVIEW_AUTO_REPLY_ACTIONS_ENABLED` kill switch, and `infra/docker/docker-compose.llamacpp.yml` overlay.
   - Added `llama.cpp` toggles and rating-only vs. commented review mode matrices in `Reviews.jsx` and `SettingsPanel.jsx` with RU/EN i18n.
@@ -138,10 +243,11 @@ Upgrading: take a ClickHouse backup first (`make backup`), then apply migrations
   - Extracted WB campaign CPM fallbacks (`autoParams`, `unitedParams`, `params`) in `parse_wb_campaigns`; allowed `plan_bid_change` when `current_cpm` is `None`; added Ozon read-only notice in `Bidder.jsx`.
   - Added URL validation + retries in `YmClient._download_report`; expanded `_ADMIN_PREFIXES` in `ratelimit.py` (`/api/v1/sync`, `/pricing`, `/costs`, `/ai`, `/reviews`).
   - Added 14 new tables to `TRUNCATE_TABLES` in `tests/integration/conftest.py` and multi-warehouse `stocks.sql` contract tests.
+- **Docs & screenshots:** updated the screenshot generator and regenerated RU/EN screenshots, READMEs, CHANGELOGs, and `Makefile` for `v1.5.0`.
 
 ## [1.4.4] — 2026-12-09
 
-**Legacy Yandex Market unit-economics self-healing, SQL contract verification, and config fixes (Migration `0059`).**
+**Legacy Yandex Market unit-economics self-healing, SQL contract verification, report date/Celery fixes, and early landing of the `llama.cpp` review auto-reply module (Migrations `0058`–`0059`).**
 
 ### Fixed & Added
 
@@ -149,8 +255,10 @@ Upgrading: take a ClickHouse backup first (`make backup`), then apply migrations
   - Rebuilt YM marts and backfilled `buyer_price` / `buyer_revenue` for historical orders, multi-SKU fee allocation, and calculations across `ArticleEconomicsService`, `DailyPnlService`, `mrt_price_current.sql`, and `ym_sales_to_stg.sql`.
 - **Schema Alignment, Config & Contract Tests**:
   - Aligned `v_offer_cost` and ad performance queries with the ClickHouse schema (`funnel.py`, `ArticleEconomicsService`).
+  - Parsed `dd-mm-yyyy` Yandex Market report dates and authenticated `CELERY_BROKER_URL`; removed the `CELERY_BROKER_URL` override from `docker-compose.llamacpp.yml`.
   - Accepted empty `REVIEW_AUTO_REPLY_ACTIONS_ENABLED` in `Settings` (`backend/app/core/config.py`).
   - Added cross-marketplace contract tests for `ArticleEconomicsService` and `DailyPnlService` across `wb`, `ozon`, and `ym` (`tests/integration/test_sql_contracts.py`, `test_ym_finwhale_repro.py`).
+- **Optional `llama.cpp` auto-replies (Migration `0058_llama_cpp_review_auto_replies`):** the auto-reply implementation, dedicated `REVIEW_AUTO_REPLY_ACTIONS_ENABLED` flag, and `docker-compose.llamacpp.yml` overlay landed in git in this range (full release notes under `[1.5.0]`).
 
 ## [1.4.3] — 2026-12-09
 
@@ -206,7 +314,9 @@ Upgrading: take a ClickHouse backup first (`make backup`), then apply migrations
     generation invalidation (`0053_password_session_generation`).
   - **Settings → Marketplace Connections** (`0052_marketplace_connections`): enter, rotate, or
     disconnect Wildberries, Ozon, and Yandex Market API credentials encrypted at rest in ClickHouse
-    without restarting services.
+    without restarting services; installer supports independent optional marketplace credentials.
+- **Docs & repository hygiene:** tidied repository root (organized `docs/` and articles) and made
+  the Russian `README.md` primary.
 - **Scale Data Reliability, Rate-Limit Resume & Sync Controls (Migrations `0054`–`0055`)**:
   - Resumable pagination/backfill on Wildberries `HTTP 429` and Yandex Market `HTTP 420` rate
     limits, per-account sync settings, and economics reconciliation across WB, Ozon, and YM.
@@ -225,6 +335,9 @@ Upgrading: take a ClickHouse backup first (`make backup`), then apply migrations
     alignment for `finance_balance` `as_of` and WB collectors, Ozon batching/locks, circuit-breaker
     4xx handling, and Pricing/DataTable/i18n UI issues.
 - **Supply Chain & Dependencies**:
+  - Resolved Code Scanning alerts and consolidated dependency updates (`#89`–`#93`, `#96`–`#100`,
+    `#101`, `#87`, `#113`), including `@vitejs/plugin-react` and stripping oversized env vars in
+    docker subprocess tests.
   - Updated Python (`httpx` 0.29.0, `pydantic` 2.14.4, `PyYAML` 6.0.4, `redis` 8.2.0, `uvicorn`
     0.55.0, `ruff` 0.17.6, `filelock` 4.3.0), Frontend (`react-router-dom` 7.18.7, `recharts`
     3.11.3, `postcss` 8.5.34, `vite` 8.4.1), Docker base images (`nginx:1.31.9-alpine`,
@@ -375,7 +488,13 @@ Upgrading: take a ClickHouse backup first (`make backup`), then apply migrations
   `DataTable.jsx`, `Reviews.jsx`, `Pricing.jsx`, and `Economics.jsx` to block `javascript:` and
   unsafe URI schemes.
 - **Runtime & Supply Chain**: Updated Python images to `3.14.10`, ClickHouse to `26.3.62.3 LTS`,
-  Redis to `8.10.2`, Nginx to `1.31.8-alpine`, and `clickhouse-connect` to `0.15.1`.
+  Redis to `8.10.2`, Nginx to `1.31.8-alpine`, and `clickhouse-connect` to `0.15.1` (PRs `#70`,
+  `#73`, `#74`, `#77`, `#78`, `#81`, `#82`). Updated `python-dateutil`, `clickhouse-cityhash`,
+  `types-pyyaml`, `types-python-dateutil`, `python-minor`, `frontend-minor`, and GitHub Actions
+  groups; added `ym` queue to `WORKER_QUEUES` env templates; configured
+  `asyncio_default_fixture_loop_scope` and filtered `pytest`/Cython warnings; waived
+  `CVE-2025-15367` (3.14.x) and `CVE-2026-103995`; published the comprehensive total security audit
+  report.
 
 ### Migrations
 
@@ -640,6 +759,8 @@ destructive) and rebuild the stack.
   both until they are adapted.
 - Dependabot groups minor and patch Python updates into one weekly PR.
 - The Playwright smoke tests follow the sign-in screen added on 2026-10-05.
+- Fixed bidder/insights/repricer workers (aligned with the live API), 3 real SQL bugs, `mypy` decoupling, and `ruff` formatting (PRs `#50`, `#59`, `#60`, `#64`).
+- Docs: added donation banner, unified sponsor badge, and link to the project page on `педобраз.рф` (separate RU/EN versions).
 
 ### Migrations
 
@@ -693,7 +814,19 @@ Remediation of the September 2026 audit ([docs/AUDIT_REPORT.md](docs/AUDIT_REPOR
 
 ### Added
 
-- `AuthContext` with an explicit role matrix and scopes; `/users/me` principal info; key expiry,
+- **Product modules & multi-tenant architecture (pre-audit feature wave, Migrations `0012`–`0020`):**
+  - **Multi-tenancy & RBAC (`0012_multi_tenant`):** organizations, shop accounts, org members, user auth dependency, role-based access control, and account switcher dropdown in the React UI.
+  - **Bidder (`0013_bidder`):** ad campaign bid management system.
+  - **Repricer (`0014_repricer`):** dynamic pricing with break-even analysis.
+  - **P&L (`0015_pnl`):** profit and loss reporting.
+  - **ABC/XYZ (`0016_abc_xyz`):** assortment analysis by revenue and demand stability.
+  - **Browser extension (`0017_extension`):** SERP positions and competitor price tracking.
+  - **Insights & actionable tasks (Phase 5, `0018_actionable_tasks`):** insights engine, API, UI widget, and Telegram digest.
+  - **PIM module (Phase 6.1, `0019_pim`):** brands, categories, and product enrichment.
+  - **Webhooks & stock push (Phase 6.2, `0020_webhooks`):** webhook subscriptions and stock update integration.
+  - **Docs & audit report:** updated bilingual `README`s (Phases 5–6 and CRUD endpoints), fixed config imports in `pim.py`/`integrations.py`, and added the September 2026 audit report (`docs/AUDIT_REPORT.md`).
+- **Audit remediation (Migrations `0021`–`0026`):**
+  - `AuthContext` with an explicit role matrix and scopes; `/users/me` principal info; key expiry,
   revocation and org-wide revoke; admin network allowlist; audit log of all mutating requests.
 - Webhook delivery engine: HMAC-SHA256 signatures with timestamp, idempotency key, retries with
   backoff, dead letters, SSRF protection with IP pinning, test delivery and secret rotation.
@@ -742,9 +875,46 @@ Remediation of the September 2026 audit ([docs/AUDIT_REPORT.md](docs/AUDIT_REPOR
 
 ### Migrations
 
-`0021_api_key_hashing`, `0022_marketplace_actions`, `0023_insights_dedupe`,
-`0024_webhook_delivery`, `0025_audit_actor`, `0026_export_jobs` (all with rollback scripts).
+`0012_multi_tenant`, `0013_bidder`, `0014_repricer`, `0015_pnl`, `0016_abc_xyz`,
+`0017_extension`, `0018_actionable_tasks`, `0019_pim`, `0020_webhooks`, `0021_api_key_hashing`,
+`0022_marketplace_actions`, `0023_insights_dedupe`, `0024_webhook_delivery`, `0025_audit_actor`,
+`0026_export_jobs` (all with rollback scripts).
 
 ## [1.0.0] — 2026-06-25
 
-Initial public release.
+Initial public release of **BormoStats**, a self-hosted marketplace analytics platform (Wildberries and Ozon): FastAPI backend, ClickHouse warehouse with migration runner, Celery workers and Beat scheduler, modern React SPA, Chrome extension, YAML/Telegram automation, Prometheus/Grafana observability, Metabase dashboards, and full production-readiness audit hardening (`P0`–`P2`).
+
+### Added
+
+- **Core platform & infrastructure (Tasks 1–12):**
+  - Monorepo with OSS stack (`backend/`, `workers/`, `collectors/`, `warehouse/`, `common/`, `automation/`, `dashboards/`, `frontend/`, `infra/`).
+  - ClickHouse schema and migration runner (`0001`–`0011`), watermark progression, and Redis locking utilities.
+  - FastAPI metrics/admin endpoints, Celery Beat schedules and queue routing, Docker Compose stack with healthchecks and isolated ports/naming, and `.env.example` template.
+  - Automation engine with YAML rules and Telegram alerts, Prometheus/Grafana observability metrics, SQL query pack, and 6 baseline Metabase dashboards.
+  - Deployment & tooling: multi-stage Docker build, ClickHouse 26.x and Python 3.14 compatibility, systemd units, install/run scripts, and bootstrap/smoke workflows.
+- **Wildberries & Ozon collectors:**
+  - WB: daily orders/sales backfill, funnel roll/backfill, token TTL checks, and auth validation.
+  - Ozon: postings pagination, finance ingestion and staging pipeline, and capability degradation for optional methods.
+  - Shared HTTP client with retries, `HTTP 429` handling, and circuit breaker; deterministic transform/mart reruns and `dim_product` sync.
+- **Analytics & product modules:**
+  - External competitor analytics (WB product card collector and Ozon public API analytics).
+  - Niche search (category analytics mart) and SEO tools (keyword search result tracking).
+  - Unit economics (product cost tracking and profit mart) and supply planning (stockout forecast and reorder calculator).
+  - Ad performance/bidder analytics mart and Chrome browser extension with product overlay.
+  - AI features (description generation and review reply drafts) and multi-user collaboration with role-based API keys.
+- **Web UI & localization:**
+  - Modern React SPA with MD3 light theme, bento grid layout, HashRouter, and synchronous `loadSettings()`.
+  - Full Russian/English localization with language toggle and bilingual READMEs with screenshots of all 10 pages.
+- **Production readiness hardening (Audit `P0`–`P2`):**
+  - **P0 (critical):** removed insecure defaults with startup validation (`P0-01`), restricted admin control plane (`P0-02`), in-memory admin key (`P0-03`), retry/circuit-breaker fixes (`P0-04`), Ozon `canceled_at` parsing fix (`P0-05`), serialized rebuild jobs (`P0-06`), renewable Redis locks (`P0-07`), green CI gates and migration smoke (`P0-08`–`P0-09`), pinned deps/images (`P0-10`).
+  - **P1 (operations):** worker/beat metrics and alerts (`P1-01`–`P1-02`), Celery Redis metadata limits (`P1-03`), Docker runtime hardening (`P1-04`), expanded integration/E2E tests (`P1-05`), scheduled data-quality checks (`P1-06`), API contract/query safety (`P1-07`), error sanitization (`P1-08`), SQL template caching (`P1-09`), operations docs/runbooks (`P1-10`).
+  - **P2 (resilience & process):** reverse proxy and network segmentation (`P2-01`), environment separation (`P2-02`), backups and restore drill (`P2-03`), supply-chain security checks (`P2-04`), perf smoke and concurrency limits (`P2-05`), release management (`P2-06`), credential rotation and least privilege (`P2-07`), migration discipline (`P2-08`).
+- **CI, security & dependencies:**
+  - GitHub Actions pipeline (lint, tests, build, migrations, switched Black to `ruff format`), temporary Grype waiver for Python 3.14.x, and removed Grype SARIF upload to CodeQL.
+  - Dependency bumps: `starlette` `1.3.1`, `httpx2` (`TestClient` compat), `packaging` `26.2`, `pygments` `2.20.0`, `ruff` `0.15.19`, `urllib3` `2.7.0`, `prometheus-client` `0.25.0`, `idna` `3.15`, `pydantic-settings` `2.14.2`, `pytest` `9.0.3`, `black` `26.3.1`, `actions/checkout` `7`.
+
+### Migrations
+
+- `0001_init`, `0002_stg`, `0003_marts`, `0004_finance`, `0005_audit`, `0006_fix_order_by`,
+  `0007_competitor_tracking`, `0008_unit_economics`, `0009_supply_planning`, `0010_ad_performance`,
+  `0011_collaboration`.

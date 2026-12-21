@@ -25,6 +25,8 @@ def economics(
     eaeu_mode: Literal["exclude", "confirmed", "preliminary"] = Query(default="confirmed"),
     ad_mode: Literal["strict", "disabled"] = Query(default="strict"),
     fulfillment_model: str | None = Query(default=None, pattern=r"^(fbo|fbs|dbs)$"),
+    recognition_mode: Literal["operations", "delivery"] = Query(default="operations"),
+    cogs_method: Literal["flat", "fifo", "weighted_avg"] | None = Query(default=None),
 ) -> dict[str, Any]:
     stop = date_to or datetime.now(ZoneInfo("Europe/Moscow")).date()
     start = date_from or stop - timedelta(days=29)
@@ -39,6 +41,8 @@ def economics(
         eaeu_mode=eaeu_mode,
         ad_mode=ad_mode,
         fulfillment_model=fulfillment_model or "",
+        recognition_mode=recognition_mode,
+        cogs_method=cogs_method,
     )
 
 
@@ -65,6 +69,8 @@ def economics_operations(
     eaeu_mode: Literal["exclude", "confirmed", "preliminary"] = Query(default="confirmed"),
     ad_mode: Literal["strict", "disabled"] = Query(default="strict"),
     fulfillment_model: str | None = Query(default=None, pattern=r"^(fbo|fbs|dbs)$"),
+    recognition_mode: Literal["operations", "delivery"] = Query(default="operations"),
+    cogs_method: Literal["flat", "fifo", "weighted_avg"] | None = Query(default=None),
 ) -> dict[str, Any]:
     stop = date_to or datetime.now(ZoneInfo("Europe/Moscow")).date()
     start = date_from or stop - timedelta(days=29)
@@ -80,4 +86,6 @@ def economics_operations(
         eaeu_mode=eaeu_mode,
         ad_mode=ad_mode,
         fulfillment_model=fulfillment_model or "",
+        recognition_mode=recognition_mode,
+        cogs_method=cogs_method,
     )

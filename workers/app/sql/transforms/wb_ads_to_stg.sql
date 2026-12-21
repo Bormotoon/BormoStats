@@ -15,7 +15,14 @@ INSERT INTO stg_ads_daily
   bonus_compensated,
   promo_type,
   meta_json,
-  ingested_at
+  ingested_at,
+  business_id,
+  shop_id,
+  attribution_level,
+  attribution_type,
+  calculated_cost,
+  cart_additions,
+  joint_promo_discount
 )
 SELECT
   day,
@@ -33,6 +40,13 @@ SELECT
   0 AS bonus_compensated,
   'wb_promotion' AS promo_type,
   payload AS meta_json,
-  ingested_at
+  ingested_at,
+  '' AS business_id,
+  account_id AS shop_id,
+  'shop' AS attribution_level,
+  '' AS attribution_type,
+  0 AS calculated_cost,
+  0 AS cart_additions,
+  0 AS joint_promo_discount
 FROM raw_wb_ads_daily FINAL
 WHERE day >= toDate(now(), 'Europe/Moscow') - %(days)s

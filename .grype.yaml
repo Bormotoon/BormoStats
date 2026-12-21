@@ -85,3 +85,12 @@ ignore:
       name: python
       type: binary
       location: /usr/local/bin/python3.14
+  - vulnerability: CVE-2026-147483
+    reason: >-
+      CPython http.client multiple Content-Length headers parsing (CVSS medium); fixed in
+      3.16.0 (no released fix in 3.14.11); BormoStats does not use http.client or
+      urllib.request directly (HTTP clients use httpx and urllib3).
+    package:
+      name: python
+      type: binary
+      location: /usr/local/bin/python3.14

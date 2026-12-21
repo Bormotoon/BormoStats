@@ -124,6 +124,123 @@ class WbApiClient:
             cur_from = cur_to + timedelta(days=1)
         return stats
 
+    @staticmethod
+    def _normalize_cluster_items(
+        items: Sequence[tuple[int, int] | dict[str, Any] | int],
+    ) -> list[dict[str, int]]:
+        normalized: list[dict[str, int]] = []
+        seen: set[tuple[int, int]] = set()
+        for raw in items:
+            advert_id = 0
+            nm_id = 0
+            if isinstance(raw, dict):
+                try:
+                    advert_id = int(
+                        raw.get("advert_id") or raw.get("advertId") or raw.get("id") or 0
+                    )
+                except TypeError, ValueError:
+                    advert_id = 0
+                try:
+                    nm_id = int(raw.get("nm_id") or raw.get("nmId") or 0)
+                except TypeError, ValueError:
+                    nm_id = 0
+            elif isinstance(raw, tuple | list) and len(raw) >= 2:
+                try:
+                    advert_id = int(raw[0])
+                    nm_id = int(raw[1])
+                except TypeError, ValueError:
+                    advert_id = 0
+            elif isinstance(raw, int):
+                advert_id = raw
+            if advert_id <= 0 or nm_id < 0:
+                continue
+            key = (advert_id, nm_id)
+            if key in seen:
+                continue
+            seen.add(key)
+            entry: dict[str, int] = {"advert_id": advert_id}
+            if nm_id > 0:
+                entry["nm_id"] = nm_id
+            normalized.append(entry)
+        return normalized
+
+    @staticmethod
+    def _extract_cluster_records(payload: Any) -> list[dict[str, Any]]:
+        if isinstance(payload, list):
+            return [item for item in payload if isinstance(item, dict)]
+        if isinstance(payload, dict):
+            has_campaign = any(
+                payload.get(k) is not None
+                for k in ("advert_id", "advertId", "campaign_id", "campaignId", "id")
+            )
+            if not has_campaign:
+                for key in ("stats", "items", "clusters", "data"):
+                    nested = payload.get(key)
+                    if isinstance(nested, list):
+                        return [item for item in nested if isinstance(item, dict)]
+            if payload:
+                return [payload]
+        return []
+
+    def promotion_cluster_stats(
+        self,
+        items: Sequence[tuple[int, int] | dict[str, Any] | int],
+        date_from: date,
+        date_to: date,
+    ) -> list[dict[str, Any]]:
+        """Search cluster / normquery stats over ``[date_from, date_to]`` (<=31d, <=100 items)."""
+        normalized = self._normalize_cluster_items(items)
+        if not normalized or date_from > date_to:
+            return []
+        records: list[dict[str, Any]] = []
+        cur_from = date_from
+        while cur_from <= date_to:
+            cur_to = min(cur_from + timedelta(days=30), date_to)
+            for idx in range(0, len(normalized), 100):
+                chunk = normalized[idx : idx + 100]
+                body = {
+                    "from": cur_from.isoformat(),
+                    "to": cur_to.isoformat(),
+                    "items": chunk,
+                }
+                payload = self.advert.post(
+                    endpoints.ADVERT_NORMQUERY_STATS_PATH,
+                    headers=self._advert_headers(),
+                    json=body,
+                )
+                records.extend(self._extract_cluster_records(payload))
+            cur_from = cur_to + timedelta(days=1)
+        return records
+
+    def promotion_normquery_list(
+        self, items: Sequence[tuple[int, int] | dict[str, Any] | int]
+    ) -> list[dict[str, Any]]:
+        """Active and excluded normqueries for ``(advert_id, nm_id)`` pairs."""
+        normalized = self._normalize_cluster_items(items)
+        if not normalized:
+            return []
+        records: list[dict[str, Any]] = []
+        for idx in range(0, len(normalized), 100):
+            chunk = normalized[idx : idx + 100]
+            payload = self.advert.post(
+                endpoints.ADVERT_NORMQUERY_LIST_PATH,
+                headers=self._advert_headers(),
+                json={"items": chunk},
+            )
+            records.extend(self._extract_cluster_records(payload))
+        return records
+
+    def promotion_auto_stat_words(self, advert_id: int) -> dict[str, Any]:
+        """Word clusters and excluded phrases for an auto campaign."""
+        if advert_id <= 0:
+            return {}
+        payload = self.advert.get(
+            endpoints.ADVERT_AUTO_STAT_WORDS_PATH,
+            headers=self._advert_headers(),
+            params={"id": advert_id},
+        )
+        return payload if isinstance(payload, dict) else {}
+
     # -- Finance --
 
     def account_balance(self) -> dict[str, Any]:

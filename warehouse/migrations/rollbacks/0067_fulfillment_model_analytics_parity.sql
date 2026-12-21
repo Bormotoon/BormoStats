@@ -33,25 +33,47 @@ SELECT
     organization_id,
     marketplace,
     account_id,
-    sum(revenue_rub) AS revenue_rub,
-    sum(commission_rub) AS commission_rub,
-    sum(logistics_rub) AS logistics_rub,
-    sum(returns_cost_rub) AS returns_cost_rub,
-    sum(gross_profit_rub) AS gross_profit_rub,
-    sum(ad_cost_rub) AS ad_cost_rub,
-    sum(additional_expenses_rub) AS additional_expenses_rub,
-    sum(operating_profit_rub) AS operating_profit_rub,
-    sum(ebitda_rub) AS ebitda_rub,
-    sum(net_profit_rub) AS net_profit_rub,
-    if(sum(revenue_rub) - sum(returns_cost_rub) > 0,
-       sum(gross_profit_rub) / (sum(revenue_rub) - sum(returns_cost_rub)) * 100, 0) AS margin_pct,
-    max(updated_at) AS updated_at,
-    sum(storage_rub) AS storage_rub,
-    sum(other_costs_rub) AS other_costs_rub,
-    sum(net_accrued_rub) AS net_accrued_rub,
-    sum(cogs_rub) AS cogs_rub
-FROM mrt_pnl_monthly FINAL
-GROUP BY month, organization_id, marketplace, account_id;
+    revenue_rub,
+    commission_rub,
+    logistics_rub,
+    returns_cost_rub,
+    gross_profit_rub,
+    ad_cost_rub,
+    additional_expenses_rub,
+    operating_profit_rub,
+    ebitda_rub,
+    net_profit_rub,
+    if(revenue_rub - returns_cost_rub > 0,
+       gross_profit_rub / (revenue_rub - returns_cost_rub) * 100, 0) AS margin_pct,
+    updated_at,
+    storage_rub,
+    other_costs_rub,
+    net_accrued_rub,
+    cogs_rub
+FROM (
+    SELECT
+        month,
+        organization_id,
+        marketplace,
+        account_id,
+        sum(revenue_rub) AS revenue_rub,
+        sum(commission_rub) AS commission_rub,
+        sum(logistics_rub) AS logistics_rub,
+        sum(returns_cost_rub) AS returns_cost_rub,
+        sum(gross_profit_rub) AS gross_profit_rub,
+        sum(ad_cost_rub) AS ad_cost_rub,
+        sum(additional_expenses_rub) AS additional_expenses_rub,
+        sum(operating_profit_rub) AS operating_profit_rub,
+        sum(ebitda_rub) AS ebitda_rub,
+        sum(net_profit_rub) AS net_profit_rub,
+        max(updated_at) AS updated_at,
+        sum(storage_rub) AS storage_rub,
+        sum(other_costs_rub) AS other_costs_rub,
+        sum(net_accrued_rub) AS net_accrued_rub,
+        sum(cogs_rub) AS cogs_rub
+    FROM mrt_pnl_monthly FINAL
+    GROUP BY month, organization_id, marketplace, account_id
+);
 
 DROP TABLE mrt_pnl_monthly;
 RENAME TABLE mrt_pnl_monthly_old TO mrt_pnl_monthly;
@@ -84,19 +106,36 @@ SELECT
     marketplace,
     account_id,
     product_id,
-    any(nm_id) AS nm_id,
-    any(ozon_product_id) AS ozon_product_id,
-    anyLast(product_name) AS product_name,
-    sum(revenue_rub) AS revenue_rub,
-    sum(payout_rub) AS payout_rub,
-    max(cost_price_rub) AS cost_price_rub,
-    sum(total_cost_rub) AS total_cost_rub,
-    sum(profit_rub) AS profit_rub,
-    if(sum(revenue_rub) > 0, sum(profit_rub) / sum(revenue_rub) * 100, 0) AS margin_pct,
-    toUInt32(sum(quantity)) AS quantity,
-    toUInt32(sum(return_qty)) AS return_qty
-FROM mrt_profit_daily FINAL
-GROUP BY day, marketplace, account_id, product_id;
+    nm_id,
+    ozon_product_id,
+    product_name,
+    revenue_rub,
+    payout_rub,
+    cost_price_rub,
+    total_cost_rub,
+    profit_rub,
+    if(revenue_rub > 0, profit_rub / revenue_rub * 100, 0) AS margin_pct,
+    quantity,
+    return_qty
+FROM (
+    SELECT
+        day,
+        marketplace,
+        account_id,
+        product_id,
+        any(nm_id) AS nm_id,
+        any(ozon_product_id) AS ozon_product_id,
+        anyLast(product_name) AS product_name,
+        sum(revenue_rub) AS revenue_rub,
+        sum(payout_rub) AS payout_rub,
+        max(cost_price_rub) AS cost_price_rub,
+        sum(total_cost_rub) AS total_cost_rub,
+        sum(profit_rub) AS profit_rub,
+        toUInt32(sum(quantity)) AS quantity,
+        toUInt32(sum(return_qty)) AS return_qty
+    FROM mrt_profit_daily FINAL
+    GROUP BY day, marketplace, account_id, product_id
+);
 
 DROP TABLE mrt_profit_daily;
 RENAME TABLE mrt_profit_daily_old TO mrt_profit_daily;
