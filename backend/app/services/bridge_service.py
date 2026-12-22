@@ -37,8 +37,10 @@ from common.bridge import (
     decode_bridge_secrets,
     decode_pairing_code,
     encode_bridge_secrets,
+    resolve_bridge_peer_url,
     validate_bridge_peer_url,
 )
+from common.url_safety import pinned_request
 
 LOGGER = structlog.get_logger(__name__)
 
@@ -150,6 +152,54 @@ class BridgeService:
             last_error=str(conn.get("last_error") or "") or None,
         )
 
+    def _prepare_peer_request(
+        self,
+        url: str,
+        *,
+        headers: dict[str, str] | None = None,
+        transport: httpx.BaseTransport | None = None,
+    ) -> tuple[str, dict[str, str], dict[str, Any]]:
+        """Validate peer URL, resolve DNS and pin the connection IP to prevent DNS rebinding."""
+        target = resolve_bridge_peer_url(
+            url,
+            allow_private=self._settings.bridge_allow_private_targets,
+            resolve=(transport is None),
+        )
+        req_headers = dict(headers) if headers else {}
+        extensions: dict[str, Any] = {}
+        final_url = target.url
+        if target.addresses:
+            final_url, req_headers["Host"], extensions = pinned_request(
+                target.url, target.addresses[0]
+            )
+        return final_url, req_headers, extensions
+
+    def _peer_request(
+        self,
+        method: str,
+        url: str,
+        *,
+        timeout: float,
+        transport: httpx.BaseTransport | None = None,
+        headers: dict[str, str] | None = None,
+        json: Any = None,
+        content: bytes | None = None,
+        params: dict[str, Any] | None = None,
+    ) -> httpx.Response:
+        final_url, req_headers, extensions = self._prepare_peer_request(
+            url, headers=headers, transport=transport
+        )
+        with httpx.Client(timeout=timeout, follow_redirects=False, transport=transport) as client:
+            return client.request(
+                method,
+                final_url,
+                headers=req_headers,
+                json=json,
+                content=content,
+                params=params,
+                extensions=extensions,
+            )
+
     def _write_connection(
         self,
         *,
@@ -224,6 +274,7 @@ class BridgeService:
         peer_base_url = validate_bridge_peer_url(
             raw_url,
             allow_private=self._settings.bridge_allow_private_targets,
+            resolve=(transport is None),
         )
 
         # Provision or rotate service user for inbound BormoSklad calls
@@ -282,28 +333,28 @@ class BridgeService:
                 "sync_options": payload.sync_options.model_dump(),
             }
             try:
-                with httpx.Client(timeout=15.0, transport=transport) as client:
-                    resp = client.post(
-                        f"{peer_base_url}/api/v2/integrations/bridge/connect",
-                        json=handshake_body,
-                        headers=headers,
-                    )
-                    resp.raise_for_status()
-                    data = resp.json()
-                    sklad_token = str(
-                        data.get("bridge_token") or data.get("peer_bridge_token") or ""
-                    )
-                    if data.get("hmac_secret"):
-                        hmac_secret = str(data["hmac_secret"])
-                    if data.get("local_token_jti"):
-                        local_token_jti = str(data["local_token_jti"])
-                    peer_tenant_id = str(
-                        data.get("tenant_id") or data.get("peer_tenant_id") or peer_tenant_id
-                    )
-                    linked_skus_count = int(data.get("linked_skus_count") or linked_skus_count)
-                    fbo_warehouses_count = int(
-                        data.get("fbo_mirror_warehouses_count") or fbo_warehouses_count
-                    )
+                resp = self._peer_request(
+                    "POST",
+                    f"{peer_base_url}/api/v2/integrations/bridge/connect",
+                    timeout=15.0,
+                    transport=transport,
+                    json=handshake_body,
+                    headers=headers,
+                )
+                resp.raise_for_status()
+                data = resp.json()
+                sklad_token = str(data.get("bridge_token") or data.get("peer_bridge_token") or "")
+                if data.get("hmac_secret"):
+                    hmac_secret = str(data["hmac_secret"])
+                if data.get("local_token_jti"):
+                    local_token_jti = str(data["local_token_jti"])
+                peer_tenant_id = str(
+                    data.get("tenant_id") or data.get("peer_tenant_id") or peer_tenant_id
+                )
+                linked_skus_count = int(data.get("linked_skus_count") or linked_skus_count)
+                fbo_warehouses_count = int(
+                    data.get("fbo_mirror_warehouses_count") or fbo_warehouses_count
+                )
             except httpx.HTTPError as exc:
                 raise BridgeProtocolError(f"BormoSklad handshake failed: {exc}") from exc
 
@@ -365,12 +416,14 @@ class BridgeService:
                     body_bytes = options.model_dump_json().encode("utf-8")
                     headers = self._peer_headers(secrets_dict, body_bytes)
                     headers["X-BormoBridge-Origin"] = "bormostats"
-                    with httpx.Client(timeout=10.0, transport=transport) as client:
-                        client.put(
-                            f"{peer_url}/api/v2/integrations/bridge/options",
-                            content=body_bytes,
-                            headers=headers,
-                        )
+                    self._peer_request(
+                        "PUT",
+                        f"{peer_url}/api/v2/integrations/bridge/options",
+                        timeout=10.0,
+                        transport=transport,
+                        content=body_bytes,
+                        headers=headers,
+                    )
                 except Exception as exc:
                     LOGGER.warning("bridge_peer_options_sync_failed", error=str(exc))
         return self.get_status()
@@ -398,12 +451,14 @@ class BridgeService:
                 body_bytes = json.dumps({"organization_id": self._org}).encode("utf-8")
                 headers = self._peer_headers(secrets_dict, body_bytes)
                 headers["X-BormoBridge-Origin"] = "bormostats"
-                with httpx.Client(timeout=10.0, transport=transport) as client:
-                    client.post(
-                        f"{peer_base_url}/api/v2/integrations/bridge/disconnect",
-                        content=body_bytes,
-                        headers=headers,
-                    )
+                self._peer_request(
+                    "POST",
+                    f"{peer_base_url}/api/v2/integrations/bridge/disconnect",
+                    timeout=10.0,
+                    transport=transport,
+                    content=body_bytes,
+                    headers=headers,
+                )
             except Exception as exc:
                 LOGGER.warning("bridge_peer_disconnect_notify_failed", error=str(exc))
 
@@ -670,13 +725,15 @@ class BridgeService:
         transport: httpx.BaseTransport | None = None,
     ) -> int:
         _, peer_url, secrets_dict = self._require_active_peer()
-        with httpx.Client(timeout=30.0, transport=transport) as client:
-            resp = client.get(
-                f"{peer_url}/api/v2/integrations/bridge/cogs",
-                headers=self._peer_headers(secrets_dict),
-            )
-            resp.raise_for_status()
-            payload = resp.json()
+        resp = self._peer_request(
+            "GET",
+            f"{peer_url}/api/v2/integrations/bridge/cogs",
+            timeout=30.0,
+            transport=transport,
+            headers=self._peer_headers(secrets_dict),
+        )
+        resp.raise_for_status()
+        payload = resp.json()
         raw_items = payload.get("items", []) if isinstance(payload, dict) else payload
         items = [BridgeCogsPushItem.model_validate(item) for item in raw_items]
         return self.ingest_cogs_batch(items, cache=cache)
@@ -692,14 +749,16 @@ class BridgeService:
         params: dict[str, str] = {"include_deleted": "true"}
         if updated_since is not None:
             params["updated_since"] = updated_since.isoformat()
-        with httpx.Client(timeout=30.0, transport=transport) as client:
-            resp = client.get(
-                f"{peer_url}/api/v2/integrations/bridge/opex",
-                params=params,
-                headers=self._peer_headers(secrets_dict),
-            )
-            resp.raise_for_status()
-            payload = resp.json()
+        resp = self._peer_request(
+            "GET",
+            f"{peer_url}/api/v2/integrations/bridge/opex",
+            timeout=30.0,
+            transport=transport,
+            params=params,
+            headers=self._peer_headers(secrets_dict),
+        )
+        resp.raise_for_status()
+        payload = resp.json()
         raw_items = payload.get("items", []) if isinstance(payload, dict) else payload
         items = [BridgeOpexPushItem.model_validate(item) for item in raw_items]
         return self.ingest_opex_batch(items, cache=cache)
@@ -718,17 +777,21 @@ class BridgeService:
         raw_items: list[dict[str, Any]] = []
         used_fallback_cogs = False
 
-        with httpx.Client(timeout=30.0, transport=transport) as client:
-            resp = client.get(
-                f"{peer_url}/api/v2/integrations/bridge/batches",
-                headers=headers,
-            )
+        batches_url, batches_headers, batches_ext = self._prepare_peer_request(
+            f"{peer_url}/api/v2/integrations/bridge/batches",
+            headers=headers,
+            transport=transport,
+        )
+        with httpx.Client(timeout=30.0, follow_redirects=False, transport=transport) as client:
+            resp = client.get(batches_url, headers=batches_headers, extensions=batches_ext)
             if resp.status_code in (404, 405, 501):
                 used_fallback_cogs = True
-                cogs_resp = client.get(
+                cogs_url, cogs_headers, cogs_ext = self._prepare_peer_request(
                     f"{peer_url}/api/v2/integrations/bridge/cogs",
                     headers=headers,
+                    transport=transport,
                 )
+                cogs_resp = client.get(cogs_url, headers=cogs_headers, extensions=cogs_ext)
                 cogs_resp.raise_for_status()
                 payload = cogs_resp.json()
                 raw_items = payload.get("items", []) if isinstance(payload, dict) else payload
@@ -882,13 +945,15 @@ class BridgeService:
             for r in rows
         ]
         body_bytes = json.dumps(items).encode("utf-8")
-        with httpx.Client(timeout=30.0, transport=transport) as client:
-            resp = client.post(
-                f"{peer_url}/api/v2/integrations/bridge/fbo-stocks",
-                content=body_bytes,
-                headers=self._peer_headers(secrets_dict, body_bytes),
-            )
-            resp.raise_for_status()
+        resp = self._peer_request(
+            "POST",
+            f"{peer_url}/api/v2/integrations/bridge/fbo-stocks",
+            timeout=30.0,
+            transport=transport,
+            content=body_bytes,
+            headers=self._peer_headers(secrets_dict, body_bytes),
+        )
+        resp.raise_for_status()
         return len(items)
 
     def push_realization_to_sklad(
@@ -987,14 +1052,16 @@ class BridgeService:
             "lines": lines,
         }
         body_bytes = json.dumps(payload).encode("utf-8")
-        with httpx.Client(timeout=30.0, transport=transport) as client:
-            resp = client.post(
-                f"{peer_url}/api/v2/integrations/bridge/realization-report",
-                content=body_bytes,
-                headers=self._peer_headers(secrets_dict, body_bytes),
-            )
-            resp.raise_for_status()
-            result = resp.json()
+        resp = self._peer_request(
+            "POST",
+            f"{peer_url}/api/v2/integrations/bridge/realization-report",
+            timeout=30.0,
+            transport=transport,
+            content=body_bytes,
+            headers=self._peer_headers(secrets_dict, body_bytes),
+        )
+        resp.raise_for_status()
+        result = resp.json()
         return dict(result) if isinstance(result, dict) else {"status": "ok", "lines": len(lines)}
 
     def create_erp_draft_in_sklad(
@@ -1085,14 +1152,16 @@ class BridgeService:
             payload["counterparty_id"] = req.counterparty_id
 
         body_bytes = json.dumps(payload).encode("utf-8")
-        with httpx.Client(timeout=20.0, transport=transport) as client:
-            resp = client.post(
-                f"{peer_url}/api/v2/integrations/bridge/erp-drafts",
-                content=body_bytes,
-                headers=self._peer_headers(secrets_dict, body_bytes),
-            )
-            resp.raise_for_status()
-            result = resp.json()
+        resp = self._peer_request(
+            "POST",
+            f"{peer_url}/api/v2/integrations/bridge/erp-drafts",
+            timeout=20.0,
+            transport=transport,
+            content=body_bytes,
+            headers=self._peer_headers(secrets_dict, body_bytes),
+        )
+        resp.raise_for_status()
+        result = resp.json()
         return dict(result) if isinstance(result, dict) else {"status": "created"}
 
     def list_catalog_cards(self, limit: int = 5000) -> list[dict[str, Any]]:
@@ -1174,12 +1243,18 @@ class BridgeService:
         t0 = time.perf_counter()
         try:
             validated = validate_bridge_peer_url(
-                peer_url, allow_private=self._settings.bridge_allow_private_targets
+                peer_url,
+                allow_private=self._settings.bridge_allow_private_targets,
+                resolve=(transport is None),
             )
-            with httpx.Client(timeout=8.0, transport=transport) as client:
-                resp = client.get(f"{validated}/api/v2/integrations/bridge/discover")
-                resp.raise_for_status()
-                data = resp.json()
+            resp = self._peer_request(
+                "GET",
+                f"{validated}/api/v2/integrations/bridge/discover",
+                timeout=8.0,
+                transport=transport,
+            )
+            resp.raise_for_status()
+            data = resp.json()
             latency_ms = round((time.perf_counter() - t0) * 1000, 1)
             return {"ok": True, "latency_ms": latency_ms, "peer": data}
         except Exception as exc:
@@ -1210,23 +1285,28 @@ class BridgeService:
                 batch.append(entry)
         if not batch:
             return {"status": "delegated", "delegated": 0}
-        with httpx.Client(timeout=20.0, transport=transport) as client:
-            if len(batch) == 1:
-                body_bytes = json.dumps(batch[0]).encode("utf-8")
-                resp = client.post(
-                    f"{peer_url}/api/v2/integrations/bridge/fbs-stock-delegate",
-                    content=body_bytes,
-                    headers=self._peer_headers(secrets_dict, body_bytes),
-                )
-                resp.raise_for_status()
-            else:
-                body_bytes = json.dumps(batch).encode("utf-8")
-                resp = client.post(
-                    f"{peer_url}/api/v2/integrations/bridge/fbs-stock-delegate-batch",
-                    content=body_bytes,
-                    headers=self._peer_headers(secrets_dict, body_bytes),
-                )
-                resp.raise_for_status()
+        if len(batch) == 1:
+            body_bytes = json.dumps(batch[0]).encode("utf-8")
+            resp = self._peer_request(
+                "POST",
+                f"{peer_url}/api/v2/integrations/bridge/fbs-stock-delegate",
+                timeout=20.0,
+                transport=transport,
+                content=body_bytes,
+                headers=self._peer_headers(secrets_dict, body_bytes),
+            )
+            resp.raise_for_status()
+        else:
+            body_bytes = json.dumps(batch).encode("utf-8")
+            resp = self._peer_request(
+                "POST",
+                f"{peer_url}/api/v2/integrations/bridge/fbs-stock-delegate-batch",
+                timeout=20.0,
+                transport=transport,
+                content=body_bytes,
+                headers=self._peer_headers(secrets_dict, body_bytes),
+            )
+            resp.raise_for_status()
         return {"status": "delegated", "delegated": len(batch)}
 
     def sync_now(

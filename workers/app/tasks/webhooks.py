@@ -22,7 +22,6 @@ import uuid
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Any
-from urllib.parse import urlsplit, urlunsplit
 
 import httpx
 import structlog
@@ -34,7 +33,7 @@ from clickhouse_connect.driver import Client
 
 from common.secret_box import SecretBoxError, decrypt_secret
 from common.sql import insert_values_sql
-from common.url_safety import UnsafeUrlError, validate_outbound_url
+from common.url_safety import UnsafeUrlError, pinned_request, validate_outbound_url
 from common.webhooks import (
     MAX_DELIVERY_ATTEMPTS,
     compute_signature,
@@ -138,16 +137,7 @@ def build_body(
     return json.dumps(envelope, ensure_ascii=False, separators=(",", ":"), default=str).encode()
 
 
-def _pinned_request(url: str, address: str) -> tuple[str, str, dict[str, Any]]:
-    """Rewrite ``url`` to connect to the validated IP while keeping Host/SNI."""
-    parts = urlsplit(url)
-    host = parts.hostname or ""
-    ip_host = f"[{address}]" if ":" in address else address
-    netloc = ip_host if parts.port is None else f"{ip_host}:{parts.port}"
-    pinned = urlunsplit((parts.scheme, netloc, parts.path or "/", parts.query, ""))
-    host_header = host if parts.port is None else f"{host}:{parts.port}"
-    extensions: dict[str, Any] = {"sni_hostname": host} if parts.scheme == "https" else {}
-    return pinned, host_header, extensions
+_pinned_request = pinned_request
 
 
 def send_signed(

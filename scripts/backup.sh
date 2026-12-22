@@ -30,9 +30,24 @@ compose exec -T -e CLICKHOUSE_PASSWORD="$BOOTSTRAP_CH_ADMIN_PASSWORD" clickhouse
 compose exec -T clickhouse tar -C /var/lib/clickhouse/backups -cf - "$STAMP" > "$TARGET/clickhouse.tar"
 compose exec -T clickhouse rm -rf "/var/lib/clickhouse/backups/${STAMP}"
 
-echo "[2/4] Redis snapshot"
+echo "[2/4] Redis snapshot (non-blocking BGSAVE)"
+PREV_LASTSAVE="$(compose exec -T -e REDISCLI_AUTH="$REDIS_PASSWORD" redis \
+  redis-cli --user "${REDIS_USERNAME:-bormostats}" --no-auth-warning LASTSAVE | tr -d '[:space:]')"
 compose exec -T -e REDISCLI_AUTH="$REDIS_PASSWORD" redis \
-  redis-cli --user "${REDIS_USERNAME:-bormostats}" --no-auth-warning SAVE >/dev/null
+  redis-cli --user "${REDIS_USERNAME:-bormostats}" --no-auth-warning BGSAVE >/dev/null
+DEADLINE=$(( $(date +%s) + ${REDIS_BGSAVE_TIMEOUT_SECONDS:-120} ))
+while true; do
+  CUR_LASTSAVE="$(compose exec -T -e REDISCLI_AUTH="$REDIS_PASSWORD" redis \
+    redis-cli --user "${REDIS_USERNAME:-bormostats}" --no-auth-warning LASTSAVE | tr -d '[:space:]')"
+  if [[ "$CUR_LASTSAVE" != "$PREV_LASTSAVE" ]]; then
+    break
+  fi
+  if (( $(date +%s) >= DEADLINE )); then
+    echo "ERROR: Redis BGSAVE did not finish within ${REDIS_BGSAVE_TIMEOUT_SECONDS:-120}s" >&2
+    exit 1
+  fi
+  sleep 1
+done
 compose cp redis:/data/dump.rdb "$TARGET/redis-dump.rdb"
 
 echo "[3/4] Metabase application database"
@@ -45,6 +60,13 @@ if [[ -n "${BACKUP_GPG_RECIPIENT:-}" ]]; then
   gpg --batch --yes --encrypt --recipient "$BACKUP_GPG_RECIPIENT" --output "$ARCHIVE.gpg" "$ARCHIVE"
   rm -f "$ARCHIVE"
   ARCHIVE="$ARCHIVE.gpg"
+elif [[ "${APP_ENV:-prod}" == "prod" || "${APP_ENV:-prod}" == "production" ]]; then
+  if [[ "${ALLOW_UNENCRYPTED_BACKUP:-0}" != "1" ]]; then
+    echo "ERROR: BACKUP_GPG_RECIPIENT is required in prod (or set ALLOW_UNENCRYPTED_BACKUP=1)" >&2
+    rm -f "$ARCHIVE"
+    exit 1
+  fi
+  echo "WARNING: writing unencrypted backup because ALLOW_UNENCRYPTED_BACKUP=1" >&2
 fi
 (cd "$(dirname "$ARCHIVE")" && sha256sum "$(basename "$ARCHIVE")" > "$(basename "$ARCHIVE").sha256")
 

@@ -138,3 +138,25 @@ def test_check_tokens_rejects_placeholder_bootstrap_clickhouse_password() -> Non
 
     assert result.returncode == 1
     assert "BOOTSTRAP_CH_ADMIN_PASSWORD" in f"{result.stdout}\n{result.stderr}"
+
+
+@pytest.mark.parametrize("app_env", ["prod", "stage"])
+def test_strict_env_rejects_bridge_allow_private_targets(app_env: str) -> None:
+    from common.env_validation import (
+        collect_backend_startup_issues,
+        collect_worker_startup_issues,
+    )
+
+    env = {
+        "APP_ENV": app_env,
+        "CH_USER": "analytics_app",
+        "CH_PASSWORD": "strong-clickhouse-password-123",
+        "ADMIN_API_KEY": "strong-admin-key-123",
+        "REDIS_PASSWORD": "strong-redis-password-123",
+        "WEBHOOK_SECRET_KEY": "strong-webhook-secret-123",
+        "BORMO_BRIDGE_ALLOW_PRIVATE_TARGETS": "true",
+    }
+    backend_issues = collect_backend_startup_issues(env)
+    worker_issues = collect_worker_startup_issues(env)
+    assert any("BORMO_BRIDGE_ALLOW_PRIVATE_TARGETS" in i for i in backend_issues)
+    assert any("BORMO_BRIDGE_ALLOW_PRIVATE_TARGETS" in i for i in worker_issues)

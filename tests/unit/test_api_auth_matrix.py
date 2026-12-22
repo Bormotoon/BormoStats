@@ -390,3 +390,100 @@ def test_wave3_supplies_rbac_matrix(
         as_role(admin_role)
         resp = client.request(method, path, headers={"X-API-Key": "user-key"}, json=payload)
         assert resp.status_code not in (401, 403), (admin_role, method, path, resp.text)
+
+
+@pytest.mark.parametrize("marketplace", ["wb", "ozon", "ym"])
+def test_plugin_product_overlay_scopes_tenant_and_uses_final(
+    monkeypatch: pytest.MonkeyPatch,
+    marketplace: str,
+) -> None:
+    import app.core.auth as auth_module
+
+    from tests.fakes import FakeResult
+
+    queries: list[tuple[str, dict[str, Any]]] = []
+
+    class _TenantAwareCh:
+        def query(self, sql: str, parameters: dict[str, Any] | None = None, **_: Any) -> FakeResult:
+            params = dict(parameters or {})
+            queries.append((sql, params))
+            if "dim_product FINAL" in sql:
+                # Only org-a owns/tracks product 123456
+                return FakeResult([{"ok": 1}] if params.get("oid") == "org-a" else [])
+            if "raw_competitor_products FINAL" in sql:
+                return FakeResult(
+                    [
+                        {
+                            "name": "Test",
+                            "brand": "Brand",
+                            "category_name": "Cat",
+                            "supplier_name": "Sup",
+                            "rating": 4.9,
+                            "review_count": 10,
+                        }
+                    ]
+                )
+            if "raw_competitor_prices FINAL" in sql:
+                return FakeResult(
+                    [
+                        {
+                            "price_rub": 1000.0,
+                            "price_old_rub": 1200.0,
+                            "sale_percent": 17,
+                            "in_stock": 5,
+                            "snapshot_ts": "2026-12-20 10:00:00",
+                        }
+                    ]
+                )
+            if "raw_competitor_search FINAL" in sql:
+                return FakeResult(
+                    [
+                        {
+                            "query": "test query",
+                            "position": 3,
+                            "price_rub": 1000.0,
+                            "snapshot_ts": "2026-12-20 10:00:00",
+                        }
+                    ]
+                )
+            return FakeResult([])
+
+    ch = _TenantAwareCh()
+    app.dependency_overrides[get_ch_client] = lambda: ch
+    try:
+        with TestClient(app) as tc:
+            # Org B viewer must get 404 (not allowed to read Org A's product)
+            monkeypatch.setattr(
+                auth_module,
+                "resolve_auth_context",
+                lambda *a, **k: _context(OrgMemberRole.viewer, "org-b"),
+            )
+            resp_b = tc.get(
+                f"/api/v1/plugin/product/{marketplace}/123456",
+                headers={"X-API-Key": "user-key-b"},
+            )
+            assert resp_b.status_code == 404, resp_b.text
+            assert not any("raw_competitor_products" in sql for sql, _ in queries)
+
+            # Org A viewer gets 200 and all raw_competitor_* reads use FINAL
+            queries.clear()
+            monkeypatch.setattr(
+                auth_module,
+                "resolve_auth_context",
+                lambda *a, **k: _context(OrgMemberRole.viewer, "org-a"),
+            )
+            resp_a = tc.get(
+                f"/api/v1/plugin/product/{marketplace}/123456",
+                headers={"X-API-Key": "user-key-a"},
+            )
+            assert resp_a.status_code == 200, resp_a.text
+            assert resp_a.json()["product_id"] == 123456
+            comp_sqls = [
+                sql for sql, _ in queries if "raw_competitor_" in sql and "tracker" not in sql
+            ]
+            assert len(comp_sqls) == 3
+            for sql in comp_sqls:
+                assert "FINAL" in sql
+                assert "account_id" not in sql
+    finally:
+        app.dependency_overrides.clear()

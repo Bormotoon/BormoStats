@@ -180,6 +180,7 @@ export default function Economics() {
     }
     return row.data_status_reason || undefined;
   };
+  const taxDisabled = !data?.tax_enabled || data?.tax_status === 'disabled';
   const enrichRow = (r) => {
     if (!r) return r;
     const rowMp = r.marketplace || marketplace;
@@ -270,7 +271,6 @@ export default function Economics() {
       completeness_status: isInc ? 'incomplete' : 'complete',
     });
   }, [hasActiveSkuFilter, filtered, eaeuMode, adMode, data]);
-  const taxDisabled = !data?.tax_enabled || data?.tax_status === 'disabled';
   const exportView=async (fullContract = false)=>{
     if (exporting) return;
     setExportError('');

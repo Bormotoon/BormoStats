@@ -237,3 +237,78 @@ def test_audit_log_records_mutations(integration_runtime: Any, tenants: dict[str
     finally:
         client.close()
     assert rows and rows[0][0] == "platform-admin" and rows[0][2] == 201
+
+
+@pytest.mark.parametrize("marketplace", ["wb", "ozon", "ym"])
+def test_plugin_overlay_is_isolated_across_tenants(
+    integration_runtime: Any,
+    api_client: TestClient,
+    tenants: dict[str, Any],
+    marketplace: str,
+) -> None:
+    from datetime import UTC, datetime
+
+    pid = 99887766
+    now = datetime.now(UTC).replace(microsecond=0)
+    client = integration_runtime.ch_client()
+    try:
+        client.insert(
+            "dim_product",
+            [[f"acc-a-{tenants['suffix']}", marketplace, str(pid), f"OFFER-{pid}", "Prod A", now]],
+            column_names=[
+                "account_id",
+                "marketplace",
+                "product_id",
+                "offer_id",
+                "name",
+                "updated_at",
+            ],
+        )
+        client.insert(
+            "raw_competitor_products",
+            [
+                [
+                    "run-1",
+                    marketplace,
+                    pid,
+                    "Prod A",
+                    "Brand",
+                    1,
+                    "Cat",
+                    1,
+                    "Sup",
+                    4.8,
+                    12,
+                    "{}",
+                    now,
+                ]
+            ],
+            column_names=[
+                "run_id",
+                "marketplace",
+                "product_id",
+                "name",
+                "brand",
+                "category_id",
+                "category_name",
+                "supplier_id",
+                "supplier_name",
+                "rating",
+                "review_count",
+                "payload",
+                "updated_at",
+            ],
+        )
+    finally:
+        client.close()
+
+    resp_b = api_client.get(
+        f"/api/v1/plugin/product/{marketplace}/{pid}", headers=_as(tenants["key_b"])
+    )
+    assert resp_b.status_code == 404, resp_b.text
+
+    resp_a = api_client.get(
+        f"/api/v1/plugin/product/{marketplace}/{pid}", headers=_as(tenants["key_a"])
+    )
+    assert resp_a.status_code == 200, resp_a.text
+    assert resp_a.json()["product_id"] == pid

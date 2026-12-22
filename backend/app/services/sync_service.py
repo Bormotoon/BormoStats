@@ -200,14 +200,9 @@ def _map_task_status(raw_status: str) -> str:
 
 
 def _sanitize_error(msg: str) -> str:
-    text = (msg or "").strip()
-    if not text:
-        return ""
-    # Strip potential API keys / tokens from error strings
-    for marker in ("Api-Key", "Authorization", "Bearer "):
-        if marker in text:
-            return "Ошибка обращения к API маркетплейса (подробности скрыты)."
-    return text[:400]
+    from collectors.common.redaction import sanitize_error_message
+
+    return sanitize_error_message(msg, max_len=400)
 
 
 class SyncService:

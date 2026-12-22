@@ -150,7 +150,7 @@ def test_bridge_lifecycle_cogs_opex_and_zero_data_loss(monkeypatch: pytest.Monke
 
     settings = Settings(
         webhook_secret_key="super-secret-master-key",
-        bridge_allow_private_targets=True,
+        BORMO_BRIDGE_ALLOW_PRIVATE_TARGETS=True,
     )
     cache = MagicMock()
 
@@ -300,7 +300,7 @@ def test_bridge_http_hmac_endpoints() -> None:
             }
         ],
     )
-    settings = Settings(webhook_secret_key=master_key)
+    settings = Settings(webhook_secret_key=master_key, BORMO_BRIDGE_ALLOW_PRIVATE_TARGETS=True)
     cache = MagicMock()
 
     app.dependency_overrides[get_ch_client] = lambda: ch
@@ -416,7 +416,11 @@ def test_bridge_outbound_contracts_match_bormosklad() -> None:
         return httpx.Response(200, json={"status": "ok"})
 
     transport = httpx.MockTransport(handler)
-    service = BridgeService(ch, Settings(webhook_secret_key=master_key), "org-a")
+    service = BridgeService(
+        ch,
+        Settings(webhook_secret_key=master_key, BORMO_BRIDGE_ALLOW_PRIVATE_TARGETS=True),
+        "org-a",
+    )
 
     # 1. FBO stocks -> JSON list with stock_qty
     pushed = service.push_fbo_stocks_to_sklad(transport=transport)
@@ -517,7 +521,7 @@ def test_bridge_hmac_rejects_paused_connection() -> None:
             }
         ],
     )
-    settings = Settings(webhook_secret_key=master_key)
+    settings = Settings(webhook_secret_key=master_key, BORMO_BRIDGE_ALLOW_PRIVATE_TARGETS=True)
     app.dependency_overrides[get_ch_client] = lambda: ch
     app.dependency_overrides[get_app_settings] = lambda: settings
     app.dependency_overrides[get_query_cache] = lambda: MagicMock()
@@ -549,7 +553,11 @@ def test_bridge_opex_tombstones_and_month_drift() -> None:
         "SELECT external_ref, month FROM dim_additional_expense",
         [{"external_ref": "sklad_moved", "month": date(2026, 11, 1)}],
     )
-    service = BridgeService(ch, Settings(webhook_secret_key="k"), "org-a")
+    service = BridgeService(
+        ch,
+        Settings(webhook_secret_key="k", BORMO_BRIDGE_ALLOW_PRIVATE_TARGETS=True),
+        "org-a",
+    )
     cache = MagicMock()
     count = service.ingest_opex_batch(
         [
@@ -618,7 +626,7 @@ def test_bridge_hmac_replay_is_rejected_and_batch_fbs_uses_single_call() -> None
             }
         ],
     )
-    settings = Settings(webhook_secret_key=master_key)
+    settings = Settings(webhook_secret_key=master_key, BORMO_BRIDGE_ALLOW_PRIVATE_TARGETS=True)
     app.dependency_overrides[get_ch_client] = lambda: ch
     app.dependency_overrides[get_app_settings] = lambda: settings
     app.dependency_overrides[get_query_cache] = lambda: MagicMock()
@@ -712,7 +720,11 @@ def test_bridge_pim_cards_unmatched_skus_ping_and_multiline_drafts() -> None:
             {"offer_id": "SKU-B", "assortment_id": "aid-b"},
         ],
     )
-    svc = BridgeService(ch, Settings(webhook_secret_key=master_key), "org-3")
+    svc = BridgeService(
+        ch,
+        Settings(webhook_secret_key=master_key, BORMO_BRIDGE_ALLOW_PRIVATE_TARGETS=True),
+        "org-3",
+    )
 
     cards = svc.list_catalog_cards()
     assert len(cards) == 1 and cards[0]["offer_id"] == "UNLINKED-1"
@@ -759,3 +771,45 @@ def test_bridge_pim_cards_unmatched_skus_ping_and_multiline_drafts() -> None:
             BridgeErpDraftCreateRequest(draft_type="productiontask", offer_id="SKU-A", quantity=2),
             transport=httpx.MockTransport(draft_handler),
         )
+
+
+def test_bridge_blocks_dns_rebinding_and_defaults_private_false(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import socket
+
+    from common.bridge import resolve_bridge_peer_url
+    from common.url_safety import pinned_request
+
+    assert Settings(webhook_secret_key="x" * 32).bridge_allow_private_targets is False
+
+    # Even with allow_private=True, DNS resolving to cloud metadata or 0.0.0.0/8 is blocked.
+    def fake_getaddrinfo(host: str, port: int, **_: Any) -> list[Any]:
+        if "nip.io" in host:
+            return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("169.254.169.254", port))]
+        if "zero.test" in host:
+            return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("0.1.2.3", port))]
+        if "mapped.test" in host:
+            return [
+                (socket.AF_INET6, socket.SOCK_STREAM, 6, "", ("::ffff:169.254.169.254", port, 0, 0))
+            ]
+        return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", port))]
+
+    monkeypatch.setattr(socket, "getaddrinfo", fake_getaddrinfo)
+
+    for bad_url in (
+        "https://169.254.169.254.nip.io/api",
+        "http://zero.test:8000",
+        "https://mapped.test/api",
+    ):
+        with pytest.raises(BridgeProtocolError):
+            resolve_bridge_peer_url(bad_url, allow_private=True, resolve=True)
+
+    target = resolve_bridge_peer_url("https://sklad.example.com", allow_private=False, resolve=True)
+    assert target.addresses == ("93.184.216.34",)
+    pinned_url, host_hdr, exts = pinned_request(
+        f"{target.url}/api/v2/integrations/bridge/cogs", target.addresses[0]
+    )
+    assert pinned_url == "https://93.184.216.34/api/v2/integrations/bridge/cogs"
+    assert host_hdr == "sklad.example.com"
+    assert exts == {"sni_hostname": "sklad.example.com"}

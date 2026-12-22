@@ -14,7 +14,14 @@ from typing import Any
 from urllib.parse import urlsplit
 
 from common.secret_box import SecretBoxError, decrypt_secret, encrypt_secret
-from common.url_safety import MAX_URL_LENGTH, UnsafeUrlError, validate_outbound_url
+from common.url_safety import (
+    MAX_URL_LENGTH,
+    ResolvedTarget,
+    UnsafeUrlError,
+    is_always_forbidden_ip,
+    resolve_host,
+    validate_outbound_url,
+)
 
 _PAIRING_PREFIX = "bbp_"
 _SIG_PREFIX = "v1="
@@ -128,8 +135,13 @@ def decode_pairing_code(
     return dict(payload)
 
 
-def validate_bridge_peer_url(url: str, *, allow_private: bool = True) -> str:
-    """Validate peer base URL, blocking control chars, link-local, and cloud metadata."""
+def resolve_bridge_peer_url(
+    url: str,
+    *,
+    allow_private: bool = False,
+    resolve: bool = True,
+) -> ResolvedTarget:
+    """Validate and DNS-resolve peer base URL, blocking metadata/link-local even in dev mode."""
     cleaned = url.strip()
     if not cleaned or len(cleaned) > MAX_URL_LENGTH:
         raise BridgeProtocolError("peer URL is empty or too long")
@@ -150,6 +162,12 @@ def validate_bridge_peer_url(url: str, *, allow_private: bool = True) -> str:
         raise BridgeProtocolError("cloud metadata host is forbidden")
 
     try:
+        port = parts.port or (443 if scheme == "https" else 80)
+    except ValueError as exc:
+        raise BridgeProtocolError("invalid port") from exc
+
+    addresses: tuple[str, ...] = ()
+    try:
         ip = ipaddress.ip_address(host)
     except ValueError:
         ip = None
@@ -157,16 +175,48 @@ def validate_bridge_peer_url(url: str, *, allow_private: bool = True) -> str:
         v4 = ip.ipv4_mapped if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped else ip
         if str(v4) in _METADATA_HOSTS:
             raise BridgeProtocolError("cloud metadata host is forbidden")
-        if v4.is_link_local or v4.is_multicast or v4.is_unspecified:
+        if is_always_forbidden_ip(v4):
             raise BridgeProtocolError("link-local or reserved addresses are forbidden")
+        addresses = (str(ip),)
+    elif resolve:
+        try:
+            addresses = resolve_host(host, port)
+        except UnsafeUrlError as exc:
+            raise BridgeProtocolError(str(exc)) from exc
+        for raw in addresses:
+            resolved_ip = ipaddress.ip_address(raw)
+            v4 = (
+                resolved_ip.ipv4_mapped
+                if isinstance(resolved_ip, ipaddress.IPv6Address) and resolved_ip.ipv4_mapped
+                else resolved_ip
+            )
+            if str(v4) in _METADATA_HOSTS or is_always_forbidden_ip(v4):
+                raise BridgeProtocolError(f"peer URL resolves to a forbidden address ({raw})")
 
     if not allow_private:
         try:
-            validate_outbound_url(cleaned, allow_private=False, resolve=True)
+            resolved_target = validate_outbound_url(cleaned, allow_private=False, resolve=resolve)
+            addresses = resolved_target.addresses or addresses
         except UnsafeUrlError as exc:
             raise BridgeProtocolError(str(exc)) from exc
 
-    return cleaned.rstrip("/")
+    return ResolvedTarget(
+        url=cleaned.rstrip("/"),
+        scheme=scheme,
+        host=host,
+        port=port,
+        addresses=addresses,
+    )
+
+
+def validate_bridge_peer_url(
+    url: str,
+    *,
+    allow_private: bool = False,
+    resolve: bool = True,
+) -> str:
+    """Validate peer base URL, blocking control chars, link-local, and cloud metadata."""
+    return resolve_bridge_peer_url(url, allow_private=allow_private, resolve=resolve).url
 
 
 def _bridge_master_key(master_key: str) -> str:

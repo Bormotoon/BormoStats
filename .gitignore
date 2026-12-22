@@ -48,3 +48,13 @@ docs/marketing/
 
 # Data from collaborators (not for public)
 docs/collaborators
+
+# Local exports and secrets
+BormoStats_*/
+191226/
+*.xlsx
+*.xls
+*.csv
+*.key
+*.pem
+!tests/fixtures/**

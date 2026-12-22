@@ -13,6 +13,7 @@ import clickhouse_connect
 from app.utils.metrics import observe_task
 from redis import Redis
 
+from collectors.common.redaction import sanitize_error_message
 from common.redis_url import build_redis_url
 
 
@@ -75,7 +76,9 @@ def log_task_run(
             "finished_at": finished_at_utc,
             "status": status,
             "rows_ingested": rows_ingested,
-            "message": message,
+            "message": sanitize_error_message(message, max_len=1000)
+            if status in {"error", "failed", "warning"}
+            else message,
             "meta_json": json.dumps(payload, ensure_ascii=True),
         },
     )

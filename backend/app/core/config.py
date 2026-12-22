@@ -132,7 +132,7 @@ class Settings(BaseSettings):
     bridge_self_url: str = Field(default="", alias="BORMO_BRIDGE_SELF_URL")
     bridge_shared_secret: str = Field(default="", alias="BORMO_BRIDGE_SHARED_SECRET")
     bridge_allow_private_targets: bool = Field(
-        default=True, alias="BORMO_BRIDGE_ALLOW_PRIVATE_TARGETS"
+        default=False, alias="BORMO_BRIDGE_ALLOW_PRIVATE_TARGETS"
     )
 
     @field_validator("review_auto_reply_actions_enabled", mode="before")

@@ -25,6 +25,11 @@ DEFAULT_CONNECT_TIMEOUT_SECONDS = 5
 DEFAULT_QUERY_TIMEOUT_SECONDS = 30
 
 
+def build_pool_manager(pool_maxsize: int = DEFAULT_CH_POOL_MAXSIZE) -> Any:
+    """Create a shared urllib3 PoolManager for thread-local ClickHouse clients."""
+    return get_pool_manager(maxsize=max(1, pool_maxsize))
+
+
 def build_raw_client(
     *,
     host: str,
@@ -35,14 +40,17 @@ def build_raw_client(
     pool_maxsize: int = DEFAULT_CH_POOL_MAXSIZE,
     connect_timeout: int = DEFAULT_CONNECT_TIMEOUT_SECONDS,
     query_timeout: int = DEFAULT_QUERY_TIMEOUT_SECONDS,
+    pool_mgr: Any = None,
 ) -> clickhouse_connect.driver.Client:
+    owns_pool = pool_mgr is None
+    effective_pool = get_pool_manager(maxsize=max(1, pool_maxsize)) if owns_pool else pool_mgr
     client = clickhouse_connect.get_client(
         host=host,
         port=port,
         username=username,
         password=password,
         database=database,
-        pool_mgr=get_pool_manager(maxsize=max(1, pool_maxsize)),
+        pool_mgr=effective_pool,
         autogenerate_session_id=False,
         connect_timeout=connect_timeout,
         # the HTTP read timeout is slightly above the server-side limit so the
@@ -50,10 +58,10 @@ def build_raw_client(
         send_receive_timeout=query_timeout + 5,
         settings={"max_execution_time": query_timeout},
     )
-    # The pool above belongs to this client alone, but clickhouse-connect treats a passed-in
-    # pool as shared: close() would leave its sockets open and the manager registered
-    # forever, leaking descriptors for every short-lived client (e.g. the metrics refresher).
-    client._owns_pool_manager = True  # type: ignore[attr-defined,unused-ignore]
+    # When we created the pool above, it belongs to this client alone; clickhouse-connect
+    # treats a passed-in pool as shared so close() would otherwise leak descriptors.
+    # When a caller passes a shared pool_mgr, the caller owns closing it.
+    client._owns_pool_manager = owns_pool  # type: ignore[attr-defined,unused-ignore]
     return client
 
 

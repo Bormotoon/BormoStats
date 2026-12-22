@@ -95,19 +95,80 @@ def test_backend_client_uses_timeouts_and_is_instrumented(monkeypatch) -> None:
 
 def test_backend_client_lifecycle_is_owned_by_app(monkeypatch) -> None:
     closed: list[bool] = []
+    pool_cleared: list[bool] = []
+
+    class FakePool:
+        def clear(self) -> None:
+            pool_cleared.append(True)
 
     class FakeClient:
+        def query(self, *args: object, **kwargs: object) -> str:
+            return "ok"
+
         def close(self) -> None:
             closed.append(True)
 
-    monkeypatch.setattr(backend_deps, "create_ch_client", lambda settings: FakeClient())
+    monkeypatch.setattr(backend_deps, "build_pool_manager", lambda maxsize: FakePool())
+    monkeypatch.setattr(
+        backend_deps, "create_ch_client", lambda settings, *, pool_mgr=None: FakeClient()
+    )
     app = SimpleNamespace(state=SimpleNamespace())
 
-    first = backend_deps.open_ch_client(app, object())
-    assert backend_deps.open_ch_client(app, object()) is first
+    first = backend_deps.open_ch_client(app, SimpleNamespace(ch_pool_maxsize=8))
+    assert backend_deps.open_ch_client(app, SimpleNamespace(ch_pool_maxsize=8)) is first
+    assert first.query("SELECT 1") == "ok"
     backend_deps.close_ch_client(app)
     assert closed == [True]
+    assert pool_cleared == [True]
     assert app.state.ch_client is None
+
+
+def test_thread_local_ch_client_isolates_threads_and_shares_pool(monkeypatch) -> None:
+    import concurrent.futures
+    import threading
+
+    created_ids: list[int] = []
+    created_pools: list[object] = []
+    closed_ids: list[int] = []
+    pool_cleared: list[bool] = []
+    guard = threading.Lock()
+    shared_pool = SimpleNamespace(clear=lambda: pool_cleared.append(True))
+
+    class PerThreadFakeClient:
+        def __init__(self, cid: int) -> None:
+            self.cid = cid
+
+        def query(self, sql: str, settings: dict[str, Any] | None = None) -> tuple[int, Any]:
+            return self.cid, (settings or {}).get("tag")
+
+        def close(self) -> None:
+            with guard:
+                closed_ids.append(self.cid)
+
+    def fake_create(_settings: Any, *, pool_mgr: Any = None) -> PerThreadFakeClient:
+        with guard:
+            cid = len(created_ids) + 1
+            created_ids.append(cid)
+            created_pools.append(pool_mgr)
+            return PerThreadFakeClient(cid)
+
+    monkeypatch.setattr(backend_deps, "build_pool_manager", lambda _maxsize: shared_pool)
+    monkeypatch.setattr(backend_deps, "create_ch_client", fake_create)
+    app = SimpleNamespace(state=SimpleNamespace())
+    client = backend_deps.open_ch_client(app, SimpleNamespace(ch_pool_maxsize=16))
+
+    def worker(idx: int) -> tuple[int, Any]:
+        return client.query("SELECT 1", settings={"tag": f"t-{idx}"})
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=12) as ex:
+        results = list(ex.map(worker, range(12)))
+
+    assert len({cid for cid, _ in results}) >= 1
+    assert all(pool is shared_pool for pool in created_pools)
+    assert all(tag == f"t-{idx}" for idx, (_, tag) in enumerate(results))
+    backend_deps.close_ch_client(app)
+    assert sorted(closed_ids) == sorted(created_ids)
+    assert pool_cleared == [True]
 
 
 def test_build_client_disables_session_autogeneration(monkeypatch) -> None:

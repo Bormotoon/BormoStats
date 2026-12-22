@@ -202,6 +202,13 @@ def _collect_shared_secret_issues(env: Mapping[str, str | None]) -> list[str]:
         "on",
     }:
         issues.append("WEBHOOK_ALLOW_PRIVATE_TARGETS must be disabled in stage/prod")
+    if _normalized(env.get("BORMO_BRIDGE_ALLOW_PRIVATE_TARGETS")).casefold() in {
+        "1",
+        "true",
+        "yes",
+        "on",
+    }:
+        issues.append("BORMO_BRIDGE_ALLOW_PRIVATE_TARGETS must be disabled in stage/prod")
     return issues
 
 
