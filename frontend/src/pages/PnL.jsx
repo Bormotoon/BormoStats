@@ -94,8 +94,14 @@ export default function PnL() {
     : salesRevFallback || daily.reduce((s, r) => s + r.revenue, 0);
   const totalNetAccrued = daily.reduce((s, r) => s + r.net_accrued, 0);
   const totalCogs = daily.reduce((s, r) => s + r.cogs, 0);
-  const totalGross = daily.reduce((s, r) => s + (r.net_accrued - r.cogs + r.ads), 0);
-  const totalOperating = daily.reduce((s, r) => s + (r.net_accrued - r.cogs), 0);
+  const totalGross = daily.reduce(
+    (s, r) => s + (r.gross_profit_rub != null ? r.gross_profit_rub : (r.net_accrued - r.cogs + (r.ads_in_accrued_rub || 0))),
+    0,
+  );
+  const totalOperating = daily.reduce(
+    (s, r) => s + (r.operating_profit_rub != null ? r.operating_profit_rub : (r.before_tax ?? (r.net_accrued - r.cogs))),
+    0,
+  );
   const totalNet = daily.reduce((s, r) => s + (r.profit || 0), 0);
   const totalAdCost = daily.reduce((s, r) => s + r.ads, 0);
   const totalAdditional = daily.reduce((s, r) => s + r.external, 0);
@@ -133,6 +139,11 @@ export default function PnL() {
           {Math.abs(dailyMeta?.excluded_unattributed_rub || 0) > 0.01 ? (
             <>: <span className="font-mono font-semibold">{moneyFmt(dailyMeta.excluded_unattributed_rub)}</span></>
           ) : null}
+        </div>
+      )}
+      {(marketplace || fulfillmentModel) && Math.abs(dailyMeta?.excluded_loan_interest_rub || 0) > 0.01 && (
+        <div className="rounded-xl border border-[var(--color-outline-variant)] bg-[var(--color-surface-container-low)] px-3 py-2 text-xs text-[var(--color-on-surface-variant)]">
+          {t("fulfillment.excludedLoanInterestNotice")}: <span className="font-mono font-semibold">{moneyFmt(dailyMeta.excluded_loan_interest_rub)}</span>
         </div>
       )}
       {loadError && <p role="alert" className="rounded-xl p-3 text-sm text-[var(--color-error)]">{loadError}</p>}

@@ -6,11 +6,9 @@ import base64
 import csv
 import io
 import uuid
-import zipfile
-from datetime import UTC, date, datetime, timedelta
+from datetime import UTC, date, datetime
 from decimal import ROUND_HALF_UP, Decimal
 from typing import Any
-from xml.sax.saxutils import escape as xml_escape
 
 import structlog
 from app.db.ch import PARTITION_LOCAL_FINAL, utc_now
@@ -36,6 +34,7 @@ from fastapi import HTTPException, status
 from common.cogs_resolver import BatchLot
 from common.decimal_utils import safe_decimal
 from common.xlsx_reader import excel_serial_to_date, normalize_identifier, read_xlsx_sheet_rows
+from common.xlsx_writer import build_xlsx_stdlib as _build_xlsx_stdlib
 
 LOGGER = structlog.get_logger(__name__)
 
@@ -107,15 +106,9 @@ def _to_date(value: Any) -> date:
 
 
 def _next_updated_at(existing_updated_at: datetime | None) -> datetime:
-    now = utc_now()
-    if existing_updated_at is not None:
-        base = (
-            existing_updated_at.astimezone(UTC)
-            if existing_updated_at.tzinfo is not None
-            else existing_updated_at.replace(tzinfo=UTC)
-        ).replace(microsecond=0)
-        return max(now, base + timedelta(seconds=1))
-    return now
+    from common.dates_msk import next_updated_at
+
+    return next_updated_at(existing_updated_at)
 
 
 def _norm_mp(value: str | None) -> str:
@@ -141,115 +134,6 @@ def _compute_unit_cost(
     if qty_initial <= Decimal("0"):
         return Decimal("0.00")
     return _q2(total / qty_initial)
-
-
-def _col_letter(col_idx: int) -> str:
-    result = ""
-    n = col_idx
-    while n > 0:
-        n, rem = divmod(n - 1, 26)
-        result = chr(65 + rem) + result
-    return result
-
-
-def _sanitize_xml_text(text: str) -> str:
-    return "".join(
-        ch
-        for ch in text
-        if ch in ("\t", "\n", "\r") or 0x20 <= ord(ch) <= 0xD7FF or 0xE000 <= ord(ch) <= 0xFFFD
-    )
-
-
-def _build_xlsx_stdlib(sheets: list[tuple[str, list[list[Any]]]]) -> bytes:
-    """Build a valid multi-sheet OOXML .xlsx archive using only Python stdlib."""
-    buf = io.BytesIO()
-    with zipfile.ZipFile(buf, mode="w", compression=zipfile.ZIP_DEFLATED) as zf:
-        sheet_overrides = "".join(
-            f'<Override PartName="/xl/worksheets/sheet{i}.xml" '
-            'ContentType="application/vnd.openxmlformats-officedocument.'
-            'spreadsheetml.worksheet+xml"/>'
-            for i in range(1, len(sheets) + 1)
-        )
-        content_types = (
-            '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
-            '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">'
-            '<Default Extension="rels" '
-            'ContentType="application/vnd.openxmlformats-package.relationships+xml"/>'
-            '<Default Extension="xml" ContentType="application/xml"/>'
-            '<Override PartName="/xl/workbook.xml" '
-            'ContentType="application/vnd.openxmlformats-officedocument.'
-            'spreadsheetml.sheet.main+xml"/>'
-            f"{sheet_overrides}"
-            "</Types>"
-        )
-        zf.writestr("[Content_Types].xml", content_types.encode("utf-8"))
-
-        root_rels = (
-            '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
-            '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
-            '<Relationship Id="rId1" '
-            'Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/'
-            'officeDocument" Target="xl/workbook.xml"/>'
-            "</Relationships>"
-        )
-        zf.writestr("_rels/.rels", root_rels.encode("utf-8"))
-
-        wb_sheets = "".join(
-            f'<sheet name="{xml_escape(_sanitize_xml_text(title[:31]))}" '
-            f'sheetId="{i}" r:id="rId{i}"/>'
-            for i, (title, _rows) in enumerate(sheets, start=1)
-        )
-        workbook_xml = (
-            '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
-            '<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" '
-            'xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">'
-            f"<sheets>{wb_sheets}</sheets>"
-            "</workbook>"
-        )
-        zf.writestr("xl/workbook.xml", workbook_xml.encode("utf-8"))
-
-        wb_rels_items = "".join(
-            f'<Relationship Id="rId{i}" '
-            'Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" '
-            f'Target="worksheets/sheet{i}.xml"/>'
-            for i in range(1, len(sheets) + 1)
-        )
-        wb_rels = (
-            '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
-            '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
-            f"{wb_rels_items}"
-            "</Relationships>"
-        )
-        zf.writestr("xl/_rels/workbook.xml.rels", wb_rels.encode("utf-8"))
-
-        for i, (_title, rows) in enumerate(sheets, start=1):
-            row_parts: list[str] = []
-            for r_idx, row in enumerate(rows, start=1):
-                cell_parts: list[str] = []
-                for c_idx, val in enumerate(row, start=1):
-                    ref = f"{_col_letter(c_idx)}{r_idx}"
-                    if val is None:
-                        continue
-                    if isinstance(val, bool):
-                        cell_parts.append(f'<c r="{ref}" t="b"><v>{1 if val else 0}</v></c>')
-                    elif isinstance(val, (int, float, Decimal)):
-                        cell_parts.append(f'<c r="{ref}" t="n"><v>{val}</v></c>')
-                    else:
-                        txt = xml_escape(_sanitize_xml_text(str(val)))
-                        cell_parts.append(
-                            f'<c r="{ref}" t="inlineStr"><is><t xml:space="preserve">'
-                            f"{txt}</t></is></c>"
-                        )
-                row_parts.append(f'<row r="{r_idx}">{"".join(cell_parts)}</row>')
-            ws_xml = (
-                '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
-                '<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">'
-                f"<sheetData>{''.join(row_parts)}</sheetData>"
-                "</worksheet>"
-            )
-            zf.writestr(f"xl/worksheets/sheet{i}.xml", ws_xml.encode("utf-8"))
-
-    return buf.getvalue()
 
 
 def _render_xlsx(sheets: list[tuple[str, list[list[Any]]]]) -> bytes:
@@ -422,7 +306,7 @@ class SupplyBatchService:
             return []
         lots: list[BatchLot] = []
         for b in batches:
-            if b.stage == "written_off" or b.batch_date > date_to:
+            if b.stage not in ("own_warehouse", "mp_warehouse") or b.batch_date > date_to:
                 continue
             lots.append(
                 BatchLot(

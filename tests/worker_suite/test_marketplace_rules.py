@@ -205,7 +205,22 @@ def test_ozon_never_prices_on_the_accounts_median() -> None:
 
 def test_other_modes_and_bounds() -> None:
     assert desired_price(_price_rule(mode="seller_price", target_price=450.0), _snap()).price == 450
-    assert desired_price(_price_rule(mode="margin"), _snap()).price == 360  # 300 + 20 %
+    assert desired_price(_price_rule(mode="margin"), _snap()).price == 375  # 300 / (1 - 0.20)
+    # FIN-09 counterexample: breakeven=800 (cost+fees=600, c=25% -> breakeven=600/0.75=800)
+    # Target margin 25% -> 800 * (1 - 0.25) / (1 - 0.25 - 0.25) = 1200
+    snap_comm = _snap(breakeven_price=800.0, commission_pct=25.0)
+    assert (
+        desired_price(
+            _price_rule(mode="margin", target_margin_percent=25.0, min_price=0, max_price=0),
+            snap_comm,
+        ).price
+        == 1200
+    )
+    unreachable = desired_price(
+        _price_rule(mode="margin", target_margin_percent=75.0, min_price=0, max_price=0),
+        snap_comm,
+    )
+    assert unreachable.price is None and unreachable.reason == "unreachable_target_margin"
     no_cost = desired_price(_price_rule(mode="margin"), _snap(breakeven_price=None))
     assert no_cost.price is None and no_cost.reason == "no_cost"
     # never below break-even or min_price, never above max_price

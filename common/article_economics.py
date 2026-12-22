@@ -356,7 +356,7 @@ class AccrualEconomics:
             # never in transferred pool A (`marketing`).
             if cat == "marketing":
                 self.rows[str(sku)]["promotion"] -= amt
-                self.rows[str(sku)]["ad_direct_in_f"] += amt
+                self.rows[str(sku)]["ad_direct_in_f"] -= amt
             else:
                 self.rows[str(sku)][cat] -= amt
         else:
@@ -451,7 +451,7 @@ class AccrualEconomics:
             row["recalculation_in_f"] += total_amount
         elif bucket == "promotion":
             row["promotion"] -= total_amount
-            row["ad_direct_in_f"] += total_amount
+            row["ad_direct_in_f"] -= total_amount
         else:
             row[bucket] -= total_amount
 
@@ -1159,7 +1159,7 @@ class AccrualEconomics:
         qty = number(_pick("quantity", default=0))
         seller_amount = number(
             _pick("retail_price_withdisc_rub", "retailPriceWithDisc", default=0)
-        ) * (qty or Decimal(1))
+        ) * abs(qty)
         buyer_amount = number(_pick("retail_amount", "retailAmount", default=0))
         for_pay = number(_pick("ppvz_for_pay", "forPay", default=0))
         delivery = abs(
@@ -1180,8 +1180,11 @@ class AccrualEconomics:
         additional = number(_pick("additional_payment", "additionalPayment", default=0))
         acquiring = abs(number(_pick("acquiring_fee", "acquiringFee", default=0)))
 
-        is_return = "возврат" in doc_type or "возврат" in oper_name
-        is_sale = ("продаж" in doc_type or "продаж" in oper_name) and not is_return
+        is_storno = "сторно" in doc_type or "сторно" in oper_name
+        has_return = "возврат" in doc_type or "возврат" in oper_name
+        has_sale = ("продаж" in doc_type or "продаж" in oper_name) and not has_return
+        is_sale = (has_sale and not is_storno) or (has_return and is_storno)
+        is_return = (has_return and not is_storno) or (has_sale and is_storno)
         base_bucket = "unallocated" if sku == "unallocated" else "F"
 
         target = self.rows[sku]
@@ -1988,10 +1991,11 @@ def _assign_abc_classes(rows: list[ArticleEconomicsRow]) -> list[ArticleEconomic
             if total <= 0 or val <= 0:
                 classes[key] = "C"
                 continue
+            prior_cumulative = cumulative
             cumulative += val / total
-            if cumulative <= 0.80:
+            if prior_cumulative < 0.80:
                 classes[key] = "A"
-            elif cumulative <= 0.95:
+            elif prior_cumulative < 0.95:
                 classes[key] = "B"
             else:
                 classes[key] = "C"

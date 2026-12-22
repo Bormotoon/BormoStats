@@ -637,7 +637,7 @@ class _FakeBalanceClickHouse:
                     and r["amount_rub"] < 0
                 ]
                 return _FakeResult(["category", "marketplace", "account_id", "amount_rub"], rows)
-            if "SELECT category_group, marketplace, account_id, amount_rub" in sql:
+            if "FROM fct_cashflow_operation" in sql and "category_group" in sql:
                 dfrom = params["dfrom"]
                 dto = params["dto"]
                 rows = [

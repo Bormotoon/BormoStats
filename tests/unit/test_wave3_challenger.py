@@ -100,7 +100,7 @@ def challenger_env(
     real_app.dependency_overrides[get_query_cache] = lambda: None
     real_app.dependency_overrides[get_app_settings] = lambda: Settings(
         webhook_secret_key="challenger-secret",
-        bridge_allow_private_targets=True,
+        BORMO_BRIDGE_ALLOW_PRIVATE_TARGETS=True,
     )
     orig_resolve = auth_module.resolve_auth_context
     state: dict[str, Any] = {"role": OrgMemberRole.admin, "org": "org-a"}
@@ -547,7 +547,7 @@ def test_double_sync_payouts_double_bridge_and_cash_gap_suppression(
             },
         )
 
-    bsvc = BridgeService(ch, Settings(bridge_allow_private_targets=True), "org-a")
+    bsvc = BridgeService(ch, Settings(BORMO_BRIDGE_ALLOW_PRIVATE_TARGETS=True), "org-a")
     br1 = bsvc.pull_batches_from_sklad(transport=httpx.MockTransport(_mock_transport))
     br2 = bsvc.pull_batches_from_sklad(transport=httpx.MockTransport(_mock_transport))
     assert br1["created"] == 2 and br1["updated"] == 0

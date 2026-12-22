@@ -162,6 +162,7 @@ class PriceSnapshot:
     price_limit: float | None = None
     # Ozon's price index colour: SUPER, GREEN, YELLOW, RED, WITHOUT_INDEX; "" on WB
     price_index_color: str = ""
+    commission_pct: float = 0.0
 
     @classmethod
     def from_row(cls, row: dict[str, Any]) -> PriceSnapshot:
@@ -177,6 +178,7 @@ class PriceSnapshot:
             price_seen_at=_as_utc(row["price_seen_at"]),
             price_limit=_opt_float(row.get("min_price")),
             price_index_color=str(row.get("price_index_color") or ""),
+            commission_pct=float(row.get("commission_pct") or 0.0),
         )
 
 
@@ -222,7 +224,7 @@ def fetch_snapshot(client: Client, rule: PriceRule) -> PriceSnapshot | None:
     rows = client.query(
         "SELECT product_id, list_price, seller_discount_pct, seller_price, mp_discount_pct,"
         " mp_discount_scope, mp_discount_samples, breakeven_price, price_seen_at, min_price,"
-        " price_index_color"
+        " price_index_color, commission_pct"
         " FROM mrt_price_current FINAL"
         " WHERE marketplace = {mp:String} AND account_id = {aid:String}"
         " AND offer_id = {offer:String}"
@@ -364,7 +366,11 @@ def desired_price(rule: PriceRule, snap: PriceSnapshot) -> PriceDecision:
     elif rule.mode == MODE_MARGIN:
         if not snap.breakeven_price or snap.breakeven_price <= 0:
             return PriceDecision(None, "no_cost")
-        price = snap.breakeven_price * (1 + max(0.0, rule.target_margin_percent) / 100)
+        c = max(0.0, float(snap.commission_pct) / 100.0)
+        m = max(0.0, float(rule.target_margin_percent) / 100.0)
+        if c + m >= 0.98:
+            return PriceDecision(None, "unreachable_target_margin")
+        price = snap.breakeven_price * (1.0 - c) / (1.0 - c - m)
     else:
         return PriceDecision(None, "unknown_mode")
 
@@ -569,9 +575,15 @@ def repricer_evaluate_rules() -> dict[str, object]:
                 return ym_clients[target_cid]
 
             budget = max_actions_per_run()
+            circuit_open: set[tuple[str, str]] = set()
+            consecutive_failures: Counter[tuple[str, str]] = Counter()
             for rule in fetch_active_rules(client):
                 if not credentials.permits(rule.marketplace, rule.account_id, rule.organization_id):
                     stats[f"{rule.marketplace}_account_mismatch"] += 1
+                    continue
+                acct_key = (rule.marketplace, rule.account_id)
+                if acct_key in circuit_open:
+                    stats["deferred_circuit_open"] += 1
                     continue
                 stats["checked"] += 1
                 try:
@@ -606,6 +618,12 @@ def repricer_evaluate_rules() -> dict[str, object]:
                     executor = price_executor(wb, ozon, ym_client, rule, snap, action)
                     status = execute_action(client, action, executor)
                     stats[status] += 1
+                    if status == STATUS_APPLIED:
+                        consecutive_failures[acct_key] = 0
+                    elif status == STATUS_FAILED:
+                        consecutive_failures[acct_key] += 1
+                        if consecutive_failures[acct_key] >= 3:
+                            circuit_open.add(acct_key)
                     if status in (STATUS_APPLIED, STATUS_FAILED):
                         budget -= 1
                         emit_event(

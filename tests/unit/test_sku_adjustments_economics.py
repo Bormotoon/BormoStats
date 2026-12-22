@@ -891,7 +891,11 @@ def test_penny_exact_invariance_when_zero_adjustments(mp: str | None) -> None:
     assert day_item["organic_revenue_rub"] == day_item["revenue"]
     assert abs(
         Decimal(str(day_item["before_tax"]))
-        - (Decimal(str(day_item["net_accrued"])) - Decimal(str(day_item["cogs"])))
+        - (
+            Decimal(str(day_item["net_accrued"]))
+            - Decimal(str(day_item["cogs"]))
+            - Decimal(str(day_item.get("ads_unaccounted_rub") or 0))
+        )
     ) <= Decimal("0.01")
 
     pnl_rows = PnlService(ch, "org-a").get_pnl(

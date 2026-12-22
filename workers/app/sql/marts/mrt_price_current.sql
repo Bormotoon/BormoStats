@@ -237,7 +237,7 @@ WITH
             c -> if(
               JSONExtractString(c, 'type') = 'FEE',
               if(
-                JSONExtract(c, 'actual', 'Nullable(Float64)') > 0,
+                JSONExtract(c, 'actual', 'Nullable(Float64)') IS NOT NULL,
                 JSONExtractFloat(c, 'actual'),
                 JSONExtractFloat(c, 'predicted')
               ),
@@ -255,7 +255,7 @@ WITH
             c -> if(
               JSONExtractString(c, 'type') IN ('AGENCY', 'PAYMENT_TRANSFER'),
               if(
-                JSONExtract(c, 'actual', 'Nullable(Float64)') > 0,
+                JSONExtract(c, 'actual', 'Nullable(Float64)') IS NOT NULL,
                 JSONExtractFloat(c, 'actual'),
                 JSONExtractFloat(c, 'predicted')
               ),
@@ -280,7 +280,7 @@ WITH
                 'AGENCY_COMMISSION_3PL'
               ),
               if(
-                JSONExtract(c, 'actual', 'Nullable(Float64)') > 0,
+                JSONExtract(c, 'actual', 'Nullable(Float64)') IS NOT NULL,
                 JSONExtractFloat(c, 'actual'),
                 JSONExtractFloat(c, 'predicted')
               ),

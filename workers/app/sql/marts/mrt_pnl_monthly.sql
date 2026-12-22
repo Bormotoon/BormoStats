@@ -35,8 +35,15 @@ WITH
       s.marketplace AS marketplace,
       s.account_id AS account_id,
       s.fulfillment_model AS fulfillment_model,
-      sum(s.qty * if(ifNull(oc.cost_price_rub, 0) > 0, oc.cost_price_rub,
-        if(da.organization_id = 'default', ifNull(c.cost_price_rub, 0), 0))) AS cogs
+      sum(s.qty * if(
+        ifNull(ch.cost_price_rub, 0) > 0,
+        ch.cost_price_rub,
+        if(
+          ifNull(oc.cost_price_rub, 0) > 0,
+          oc.cost_price_rub,
+          if(da.organization_id = 'default', ifNull(c.cost_price_rub, 0), 0)
+        )
+      )) AS cogs
     FROM stg_sales AS s FINAL
     LEFT JOIN dim_account AS da FINAL
       ON s.marketplace = da.marketplace
@@ -48,6 +55,21 @@ WITH
       ON s.marketplace = oc.marketplace
       AND s.account_id = oc.account_id
       AND s.product_id = oc.product_id
+    LEFT JOIN (
+      SELECT marketplace, account_id, product_id, anyLast(offer_id) AS offer_id
+      FROM dim_product FINAL
+      GROUP BY marketplace, account_id, product_id
+    ) AS dp
+      ON s.marketplace = dp.marketplace
+      AND s.account_id = dp.account_id
+      AND s.product_id = dp.product_id
+    ASOF LEFT JOIN (
+      SELECT organization_id, offer_id, effective_day, cost_price_rub
+      FROM dim_offer_cost_history FINAL
+    ) AS ch
+      ON da.organization_id = ch.organization_id
+      AND coalesce(nullIf(s.offer_id, ''), dp.offer_id) = ch.offer_id
+      AND s.day >= ch.effective_day
     WHERE s.day >= from_month
     GROUP BY month, s.marketplace, s.account_id, s.fulfillment_model
   ),
@@ -90,6 +112,48 @@ WITH
     WHERE event_date >= from_month
     GROUP BY month, account_id
   ),
+  ozon_netting_ads AS
+  (
+    SELECT
+      toStartOfMonth(day) AS month,
+      'ozon' AS marketplace,
+      account_id,
+      '' AS fulfillment_model,
+      sum(
+        greatest(-details['pay_per_click'], 0)
+        + greatest(-details['promotion_with_cost_per_order'], 0)
+        + greatest(-details['brand_promotion'], 0)
+        + greatest(-details['banner'], 0)
+        + greatest(-details['stars'], 0)
+        + greatest(-details['marketing'], 0)
+        + greatest(-details['promotion'], 0)
+        + greatest(-details['advertising'], 0)
+        + greatest(-details['cpc'], 0)
+        + greatest(-details['cpo'], 0)
+        + greatest(-details['search_promotion'], 0)
+      ) AS deducted_cost
+    FROM mrt_finance_daily FINAL
+    WHERE marketplace = 'ozon' AND day >= from_month
+    GROUP BY month, account_id
+  ),
+  wb_netting_ads AS
+  (
+    SELECT
+      toStartOfMonth(day) AS month,
+      'wb' AS marketplace,
+      account_id,
+      '' AS fulfillment_model,
+      sumIf(
+        greatest(-other, 0),
+        positionCaseInsensitiveUTF8(oper_name, 'продвижен') > 0
+        OR positionCaseInsensitiveUTF8(oper_name, 'реклам') > 0
+        OR positionCaseInsensitiveUTF8(oper_name, 'вб.продвижение') > 0
+        OR positionCaseInsensitiveUTF8(oper_name, 'бонус') > 0
+      ) AS deducted_cost
+    FROM raw_wb_sales_report FINAL
+    WHERE day >= from_month
+    GROUP BY month, account_id
+  ),
   keys AS
   (
     SELECT DISTINCT month, marketplace, account_id, fulfillment_model FROM finance
@@ -115,9 +179,13 @@ SELECT
   net_accrued_rub - cogs_rub AS gross_profit_rub,
   if(
     k.fulfillment_model = '',
-    if(
+    multiIf(
       k.marketplace = 'ym',
-      greatest(ifNull(ad.cost, 0) - ifNull(ya.deducted_cost, 0) - ifNull(ysa.joint_promo_discount, 0), 0),
+        greatest(ifNull(ad.cost, 0) - ifNull(ya.deducted_cost, 0) - ifNull(ysa.joint_promo_discount, 0), 0),
+      k.marketplace = 'ozon',
+        greatest(ifNull(ad.cost, 0) - ifNull(oa.deducted_cost, 0), 0),
+      k.marketplace = 'wb',
+        greatest(ifNull(ad.cost, 0) - ifNull(wa.deducted_cost, 0), 0),
       ifNull(ad.cost, 0)
     ),
     0
@@ -142,4 +210,8 @@ LEFT JOIN ym_netting_ads AS ya
   ON k.month = ya.month AND k.marketplace = ya.marketplace AND k.account_id = ya.account_id AND k.fulfillment_model = ya.fulfillment_model
 LEFT JOIN ym_service_ads AS ysa
   ON k.month = ysa.month AND k.marketplace = ysa.marketplace AND k.account_id = ysa.account_id AND k.fulfillment_model = ysa.fulfillment_model
+LEFT JOIN ozon_netting_ads AS oa
+  ON k.month = oa.month AND k.marketplace = oa.marketplace AND k.account_id = oa.account_id AND k.fulfillment_model = oa.fulfillment_model
+LEFT JOIN wb_netting_ads AS wa
+  ON k.month = wa.month AND k.marketplace = wa.marketplace AND k.account_id = wa.account_id AND k.fulfillment_model = wa.fulfillment_model
 SETTINGS join_use_nulls = 1

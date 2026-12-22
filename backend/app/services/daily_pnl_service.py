@@ -17,6 +17,7 @@ from app.services.tenancy import filter_active_accounts
 
 from common.article_economics import AccrualEconomics
 from common.cogs_resolver import CogsMethod, InventoryEvent, resolve_cogs_multi_sku
+from common.finance import allocate_amount
 from common.financing_math import build_repayment_schedule
 from common.fulfillment import expand_fulfillment_filter, normalize_fulfillment_model
 from common.ozon_buyouts import parse_buyouts
@@ -28,15 +29,8 @@ CENT = Decimal("0.01")
 
 
 def allocate(amount: Decimal, weights: list[Decimal]) -> list[Decimal]:
-    """Allocate a monthly amount with deterministic rounding; signed returns are allowed."""
-    total = sum(weights, Decimal(0))
-    if not total:
-        weights = [Decimal(1)] * len(weights)
-        total = Decimal(len(weights))
-    parts = [(amount * w / total).quantize(CENT, rounding=ROUND_HALF_UP) for w in weights]
-    if parts:
-        parts[-1] += amount - sum(parts)
-    return parts
+    """Allocate a monthly amount with deterministic kopeck-exact rounding."""
+    return allocate_amount(amount, weights)
 
 
 class DailyPnlService:
@@ -89,6 +83,7 @@ class DailyPnlService:
                 net_accrued=Decimal(0),
                 cogs=Decimal(0),
                 ads=Decimal(0),
+                ads_in_accrued=Decimal(0),
                 buyer=Decimal(0),
                 tax=Decimal(0),
                 external=Decimal(0),
@@ -105,7 +100,19 @@ class DailyPnlService:
         for r in self.ch.query(
             "SELECT day,marketplace,account_id,sales+returns AS revenue,net_accrued,"
             "if(marketplace='ozon',-details['loans_and_factoring'],0) AS financing,"
-            "if(marketplace='ozon',-details['pay_per_click'],0) AS ads"
+            "if(marketplace='ozon',"
+            "  greatest(-details['pay_per_click'],0)"
+            "  + greatest(-details['promotion_with_cost_per_order'],0)"
+            "  + greatest(-details['brand_promotion'],0)"
+            "  + greatest(-details['banner'],0)"
+            "  + greatest(-details['stars'],0)"
+            "  + greatest(-details['marketing'],0)"
+            "  + greatest(-details['promotion'],0)"
+            "  + greatest(-details['advertising'],0)"
+            "  + greatest(-details['cpc'],0)"
+            "  + greatest(-details['cpo'],0)"
+            "  + greatest(-details['search_promotion'],0),"
+            "0) AS ads"
             " FROM mrt_finance_daily FINAL WHERE day BETWEEN {start:Date} AND {stop:Date}"
             + scope
             + fin_model_filter,
@@ -117,7 +124,9 @@ class DailyPnlService:
             target = rows[(day_str, r["marketplace"], r["account_id"])]
             for k in ("revenue", "net_accrued"):
                 target[k] += Decimal(str(r[k]))
-            target["ads"] += Decimal(str(r.get("ads") or 0))
+            ozon_fin_ads = Decimal(str(r.get("ads") or 0))
+            target["ads"] += ozon_fin_ads
+            target["ads_in_accrued"] += ozon_fin_ads
             target["net_accrued"] += Decimal(str(r.get("financing") or 0))
 
         excluded_unattributed = Decimal(0)
@@ -181,6 +190,58 @@ class DailyPnlService:
                     accounts=wb_ym_accounts,
                 )
                 warnings.append("Не удалось загрузить расходы на рекламу WB/ЯМ из ClickHouse.")
+
+        # Track WB/YM netting ads already deducted inside net_accrued so FIN-01 never double-counts
+        wb_accounts_for_netting = [aid for mp, aid in accounts if mp == "wb"]
+        if wb_accounts_for_netting and not allowed_models:
+            try:
+                for r in self.ch.query(
+                    "SELECT day, account_id,"
+                    " sumIf(greatest(-other, 0),"
+                    "  positionCaseInsensitiveUTF8(oper_name, 'продвижен') > 0"
+                    "  OR positionCaseInsensitiveUTF8(oper_name, 'реклам') > 0"
+                    "  OR positionCaseInsensitiveUTF8(oper_name, 'вб.продвижение') > 0"
+                    "  OR positionCaseInsensitiveUTF8(oper_name, 'бонус') > 0"
+                    " ) AS deducted_cost"
+                    " FROM raw_wb_sales_report FINAL"
+                    " WHERE account_id IN {aids:Array(String)}"
+                    " AND day BETWEEN {start:Date} AND {stop:Date}"
+                    " GROUP BY day, account_id",
+                    parameters={
+                        "aids": wb_accounts_for_netting,
+                        "start": first,
+                        "stop": last,
+                    },
+                ).named_results():
+                    rows[(str(r["day"]), "wb", str(r["account_id"]))]["ads_in_accrued"] += Decimal(
+                        str(r.get("deducted_cost") or 0)
+                    )
+            except Exception:
+                LOGGER.debug("daily_pnl_wb_netting_ads_query_failed", organization_id=self.org)
+        ym_accounts_for_netting = [aid for mp, aid in accounts if mp == "ym"]
+        if ym_accounts_for_netting and not allowed_models:
+            try:
+                for r in self.ch.query(
+                    "SELECT event_date AS day, account_id,"
+                    " sumIf(-amount, amount < 0 AND payout = 0 AND match("
+                    "  lowerUTF8(trim(concat(service_type, ' ', transaction_type))),"
+                    "  'буст.*продаж|продаж.*буст|boost|буст|продвижен'"
+                    " )) AS deducted_cost"
+                    " FROM raw_ym_finance FINAL"
+                    " WHERE account_id IN {aids:Array(String)}"
+                    " AND event_date BETWEEN {start:Date} AND {stop:Date}"
+                    " GROUP BY event_date, account_id",
+                    parameters={
+                        "aids": ym_accounts_for_netting,
+                        "start": first,
+                        "stop": last,
+                    },
+                ).named_results():
+                    rows[(str(r["day"]), "ym", str(r["account_id"]))]["ads_in_accrued"] += Decimal(
+                        str(r.get("deducted_cost") or 0)
+                    )
+            except Exception:
+                LOGGER.debug("daily_pnl_ym_netting_ads_query_failed", organization_id=self.org)
 
         # Same COGS fallback as monthly P&L; never silently hide missing costs.
         sql = (
@@ -456,7 +517,11 @@ class DailyPnlService:
                         engine.add_buyouts(r["day"], p_obj)
             for day, engine in engines.items():
                 rows[(day, mp, aid)]["buyer"] = sum(
-                    (v["buyer_revenue"] for v in engine.rows.values()), Decimal(0)
+                    (
+                        v["buyer_revenue"] + v.get("buyer_cis", Decimal(0))
+                        for v in engine.rows.values()
+                    ),
+                    Decimal(0),
                 )
 
         # Fallback buyer prices from mrt_sales_daily only when stg_sales did not populate them
@@ -510,6 +575,24 @@ class DailyPnlService:
         if wb_accounts and not allowed_models:
             wb_report_sql = (
                 "SELECT day, account_id, sum(multiIf("
+                "positionCaseInsensitiveUTF8(if(doc_type != '', doc_type, "
+                "if(JSONHas(payload, 'docTypeName'), JSONExtractString(payload, 'docTypeName'), "
+                "JSONExtractString(payload, 'doc_type_name'))), 'сторно') > 0 "
+                "AND positionCaseInsensitiveUTF8(if(doc_type != '', doc_type, "
+                "if(JSONHas(payload, 'docTypeName'), JSONExtractString(payload, 'docTypeName'), "
+                "JSONExtractString(payload, 'doc_type_name'))), 'возврат') > 0, "
+                "abs(if(JSONHas(payload, 'retailAmount'), "
+                "toDecimal64OrZero(toString(JSONExtractRaw(payload, 'retailAmount')), 2), "
+                "toDecimal64OrZero(toString(JSONExtractRaw(payload, 'retail_amount')), 2))), "
+                "positionCaseInsensitiveUTF8(if(doc_type != '', doc_type, "
+                "if(JSONHas(payload, 'docTypeName'), JSONExtractString(payload, 'docTypeName'), "
+                "JSONExtractString(payload, 'doc_type_name'))), 'сторно') > 0 "
+                "AND positionCaseInsensitiveUTF8(if(doc_type != '', doc_type, "
+                "if(JSONHas(payload, 'docTypeName'), JSONExtractString(payload, 'docTypeName'), "
+                "JSONExtractString(payload, 'doc_type_name'))), 'продаж') > 0, "
+                "-abs(if(JSONHas(payload, 'retailAmount'), "
+                "toDecimal64OrZero(toString(JSONExtractRaw(payload, 'retailAmount')), 2), "
+                "toDecimal64OrZero(toString(JSONExtractRaw(payload, 'retail_amount')), 2))), "
                 "lowerUTF8(if(doc_type != '', doc_type, "
                 "if(JSONHas(payload, 'docTypeName'), JSONExtractString(payload, 'docTypeName'), "
                 "JSONExtractString(payload, 'doc_type_name')))) LIKE 'продаж%', "
@@ -827,66 +910,79 @@ class DailyPnlService:
             )
 
         daily_loan_interest: dict[str, Decimal] = defaultdict(Decimal)
-        if not marketplace and not allowed_models:
+        excluded_loan_interest = Decimal(0)
+        is_filtered_for_loans = bool(marketplace or allowed_models)
+        try:
+            loan_rows = list(
+                self.ch.query(
+                    "SELECT instrument_id, principal_rub, received_date, term_months,"
+                    " annual_rate_pct, repayment_type"
+                    " FROM dim_financing_instrument FINAL"
+                    " WHERE organization_id = {oid:String} AND is_deleted = 0"
+                    " AND status = 'active'",
+                    parameters={"oid": self.org},
+                ).named_results()
+            )
+        except Exception:
+            loan_rows = []
+        for lr in loan_rows:
             try:
-                loan_rows = list(
-                    self.ch.query(
-                        "SELECT instrument_id, principal_rub, received_date, term_months,"
-                        " annual_rate_pct, repayment_type"
-                        " FROM dim_financing_instrument FINAL"
-                        " WHERE organization_id = {oid:String} AND is_deleted = 0"
-                        " AND status = 'active'",
-                        parameters={"oid": self.org},
-                    ).named_results()
+                rec_raw = lr.get("received_date")
+                if rec_raw is None:
+                    continue
+                rec_date = (
+                    rec_raw if isinstance(rec_raw, date) else date.fromisoformat(str(rec_raw)[:10])
                 )
-            except Exception:
-                loan_rows = []
-            for lr in loan_rows:
-                try:
-                    rec_raw = lr.get("received_date")
-                    if rec_raw is None:
-                        continue
-                    rec_date = (
-                        rec_raw
-                        if isinstance(rec_raw, date)
-                        else date.fromisoformat(str(rec_raw)[:10])
-                    )
-                    principal = Decimal(str(lr.get("principal_rub") or 0))
-                    term_months = int(lr.get("term_months") or 0)
-                    annual_rate = Decimal(str(lr.get("annual_rate_pct") or 0))
-                    rep_type = str(lr.get("repayment_type") or "annuity").strip().lower()
-                    if (
-                        principal <= Decimal(0)
-                        or term_months < 1
-                        or annual_rate < Decimal(0)
-                        or rep_type not in ("bullet_end", "annuity", "differentiated")
-                    ):
-                        continue
-                    sched = build_repayment_schedule(
-                        principal_rub=principal,
-                        received_date=rec_date,
-                        term_months=term_months,
-                        annual_rate_pct=annual_rate,
-                        repayment_type=rep_type,  # type: ignore[arg-type]
-                    )
-                    for inst in sched:
-                        if start <= inst.due_date <= stop and inst.interest_payment_rub > Decimal(
-                            0
-                        ):
+                principal = Decimal(str(lr.get("principal_rub") or 0))
+                term_months = int(lr.get("term_months") or 0)
+                annual_rate = Decimal(str(lr.get("annual_rate_pct") or 0))
+                rep_type = str(lr.get("repayment_type") or "annuity").strip().lower()
+                if (
+                    principal <= Decimal(0)
+                    or term_months < 1
+                    or annual_rate < Decimal(0)
+                    or rep_type not in ("bullet_end", "annuity", "differentiated")
+                ):
+                    continue
+                sched = build_repayment_schedule(
+                    principal_rub=principal,
+                    received_date=rec_date,
+                    term_months=term_months,
+                    annual_rate_pct=annual_rate,
+                    repayment_type=rep_type,  # type: ignore[arg-type]
+                )
+                for inst in sched:
+                    if start <= inst.due_date <= stop and inst.interest_payment_rub > Decimal(0):
+                        if is_filtered_for_loans:
+                            excluded_loan_interest += inst.interest_payment_rub
+                        else:
                             daily_loan_interest[inst.due_date.isoformat()] += (
                                 inst.interest_payment_rub
                             )
-                except Exception:
-                    continue
+            except Exception:
+                continue
 
         for i in range((stop - start).days + 1):
             day = (start + timedelta(days=i)).isoformat()
             parts = [rows[(day, mp, aid)] for mp, aid in accounts]
             result: dict[str, Any] = {
                 k: sum((r[k] for r in parts), Decimal(0))
-                for k in ("revenue", "net_accrued", "cogs", "ads", "buyer", "tax", "qty")
+                for k in (
+                    "revenue",
+                    "net_accrued",
+                    "cogs",
+                    "ads",
+                    "ads_in_accrued",
+                    "buyer",
+                    "tax",
+                    "qty",
+                )
             }
             result["external"] = external[day] if accounts else Decimal(0)
+            ads_in_accrued = min(result["ads_in_accrued"], result["ads"])
+            ads_unaccounted = max(Decimal(0), result["ads"] - ads_in_accrued)
+            result["ads_in_accrued_rub"] = ads_in_accrued
+            result["ads_unaccounted_rub"] = ads_unaccounted
             day_sales_keys = [k for k in sales_keys if k[0] == day]
             day_has_finance = (
                 day in fin_days
@@ -897,18 +993,30 @@ class DailyPnlService:
                     and total_sales_revenue > Decimal(0)
                 )
             )
-            if day_has_finance or (result["cogs"] == Decimal(0) and result["qty"] == Decimal(0)):
-                # net_accrued already includes every marketplace charge, including ads.
-                result["before_tax"] = result["net_accrued"] - result["cogs"] - result["external"]
-                result["profit"] = result["before_tax"] - result["tax"]
-            else:
-                result["before_tax"] = None
-                result["profit"] = None
-
             ext_ad = daily_ext_ad[day]
             buyout_rev = daily_buyout_rev[day]
             buyout_extra = daily_buyout_extra[day]
             loan_int = daily_loan_interest[day]
+            if day_has_finance or (result["cogs"] == Decimal(0) and result["qty"] == Decimal(0)):
+                # net_accrued already deducts ads_in_accrued; add back for gross,
+                # subtract only ads_unaccounted for operating so ads are counted once.
+                result["gross_profit_rub"] = result["net_accrued"] - result["cogs"] + ads_in_accrued
+                result["operating_profit_rub"] = (
+                    result["net_accrued"]
+                    - result["cogs"]
+                    - ads_unaccounted
+                    - result["external"]
+                    - ext_ad
+                    - buyout_extra
+                )
+                result["before_tax"] = result["operating_profit_rub"] - loan_int
+                result["profit"] = result["before_tax"] - result["tax"]
+            else:
+                result["gross_profit_rub"] = None
+                result["operating_profit_rub"] = None
+                result["before_tax"] = None
+                result["profit"] = None
+
             result["external_ad_rub"] = ext_ad
             result["self_buyout_revenue_rub"] = buyout_rev
             result["self_buyout_extra_cost_rub"] = buyout_extra
@@ -922,9 +1030,6 @@ class DailyPnlService:
                 if result["organic_revenue_rub"] > Decimal(0)
                 else None
             )
-            if result["before_tax"] is not None:
-                result["before_tax"] = result["before_tax"] - ext_ad - buyout_extra - loan_int
-                result["profit"] = result["before_tax"] - result["tax"]
             result["missing_costs"] = sum(r["missing_costs"] for r in parts)
             result["stock"] = stocks.get(day, {}).get("stock")
             result["stock_cost"] = stocks.get(day, {}).get("stock_cost")
@@ -978,6 +1083,7 @@ class DailyPnlService:
             fulfillment_model=fulfillment_model,
             cogs_method=resolved_cogs_method,
             excluded_unattributed_rub=float(excluded_unattributed),
+            excluded_loan_interest_rub=float(excluded_loan_interest),
             finance_status=finance_status,
             last_finance_report_at=last_finance_report_at,
             finance_error_message=finance_error_message,
@@ -1025,9 +1131,12 @@ class DailyPnlService:
         if not lots:
             return
 
+        # FIN-04: replay FIFO/WA chronologically from min(batch_date) so COGS is
+        # invariant to date_from; only apply deltas for events inside [first, last].
+        replay_start = min(first, min(lot.batch_date for lot in lots))
         params: dict[str, Any] = {
             "oid": self.org,
-            "start": first,
+            "start": replay_start,
             "stop": last,
             "accounts": accounts,
         }
@@ -1239,10 +1348,14 @@ class DailyPnlService:
             method=method,
             flat_unit_costs=flat_costs_by_key,
         )
+        first_iso = first.isoformat()
+        last_iso = last.isoformat()
         for key, res in resolved_map.items():
             if res.total_cogs_rub is None:
                 continue
             day_str, mp_s, aid_s, _ = key
+            if not (first_iso <= day_str <= last_iso):
+                continue
             delta = flat_totals_by_key[key] - res.total_cogs_rub
             if delta != Decimal(0):
                 rows[(day_str, mp_s, aid_s)]["cogs"] -= delta

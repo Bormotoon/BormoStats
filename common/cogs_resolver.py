@@ -113,7 +113,7 @@ class CogsResolutionResult:
 
 def _lot_specificity(lot: BatchLot, event: InventoryEvent) -> int | None:
     """Return specificity rank (2=account, 1=marketplace, 0=shared) or None if ineligible."""
-    if lot.stage == "written_off":
+    if lot.stage not in ("own_warehouse", "mp_warehouse"):
         return None
     if lot.batch_date > event.event_date:
         return None
@@ -228,17 +228,23 @@ def _deduct_lot(
     acc: _Accumulator,
     ev: InventoryEvent,
     order_stacks: dict[tuple[str, str, str, str], list[tuple[str | None, Decimal, Decimal]]],
-    sku_stacks: dict[tuple[str, str], list[tuple[str | None, Decimal, Decimal]]],
-    sku_token: tuple[str, str],
+    sku_stacks: dict[tuple[str, str, str], list[tuple[str | None, Decimal, Decimal]]],
+    sku_token: tuple[str, str, str],
+    lot_value_remaining: dict[str, Decimal] | None = None,
+    val_delta_override: Decimal | None = None,
+    stack_unit_rate: Decimal | None = None,
 ) -> Decimal:
     if take <= ZERO:
         return ZERO
     lot.qty_remaining -= take
-    cost_delta = take * unit_rate
+    cost_delta = val_delta_override if val_delta_override is not None else (take * unit_rate)
+    if lot_value_remaining is not None:
+        lot_value_remaining[lot.batch_id] -= cost_delta
     acc.total_cogs += cost_delta
     acc.batch_covered_qty += take
     acc.lot_consumptions.append((lot.batch_id, take, cost_delta))
-    entry: tuple[str | None, Decimal, Decimal] = (lot.batch_id, take, unit_rate)
+    entry_rate = stack_unit_rate if stack_unit_rate is not None else unit_rate
+    entry: tuple[str | None, Decimal, Decimal] = (lot.batch_id, take, entry_rate)
     if ev.order_id:
         order_stacks[
             (
@@ -272,13 +278,18 @@ def resolve_cogs_multi_sku[KeyT: Hashable](
 
     pool = [lot.copy() for lot in lots]
     lots_by_id = {lot.batch_id: lot for lot in pool}
+    lot_value_remaining: dict[str, Decimal] = {
+        lot.batch_id: lot.qty_remaining * lot.unit_landed_cost_rub for lot in pool
+    }
     accs: dict[KeyT, _Accumulator] = {key: _Accumulator() for key in grouped_events}
 
     # Stack entries: (batch_id | None if fallback, qty_taken, unit_cost_rub)
     order_stacks: dict[tuple[str, str, str, str], list[tuple[str | None, Decimal, Decimal]]] = (
         defaultdict(list)
     )
-    sku_stacks: dict[tuple[str, str], list[tuple[str | None, Decimal, Decimal]]] = defaultdict(list)
+    sku_stacks: dict[tuple[str, str, str], list[tuple[str | None, Decimal, Decimal]]] = defaultdict(
+        list
+    )
 
     indexed = list(enumerate(events_with_keys))
     indexed.sort(
@@ -296,7 +307,7 @@ def resolve_cogs_multi_sku[KeyT: Hashable](
         flat_cost_raw = flat_unit_costs.get(key)
         flat_cost = _d(flat_cost_raw) if flat_cost_raw is not None else None
         is_ret = ev.is_return or ev.qty < ZERO
-        sku_token = (ev.marketplace, ev.offer_id or ev.product_id)
+        sku_token = (ev.marketplace, ev.account_id, ev.offer_id or ev.product_id)
 
         if not is_ret:
             qty_needed = ev.qty
@@ -315,6 +326,7 @@ def resolve_cogs_multi_sku[KeyT: Hashable](
                         continue
                     lot.qty_remaining -= take
                     cost_delta = take * lot.unit_landed_cost_rub
+                    lot_value_remaining[lot.batch_id] -= cost_delta
                     acc.total_cogs += cost_delta
                     acc.batch_covered_qty += take
                     acc.lot_consumptions.append((lot.batch_id, take, cost_delta))
@@ -358,23 +370,41 @@ def resolve_cogs_multi_sku[KeyT: Hashable](
                 covered = min(qty_needed, pool_qty)
                 if covered > ZERO and pool_qty > ZERO:
                     pool_val = sum(
-                        (lot.qty_remaining * lot.unit_landed_cost_rub for lot in available_wa),
+                        (lot_value_remaining[lot.batch_id] for lot in available_wa),
                         ZERO,
                     )
-                    wa_cost = _q4(pool_val / pool_qty)
+                    wa_cost = pool_val / pool_qty
                     left_to_deduct = covered
                     for idx_lot, lot in enumerate(available_wa):
                         if left_to_deduct <= ZERO:
                             break
+                        old_qty = lot.qty_remaining
                         if idx_lot == len(available_wa) - 1:
-                            take = min(lot.qty_remaining, left_to_deduct)
+                            take = min(old_qty, left_to_deduct)
                         else:
-                            share = (covered * lot.qty_remaining / pool_qty).quantize(
+                            share = (covered * old_qty / pool_qty).quantize(
                                 QTY_QUANT, rounding=ROUND_HALF_UP
                             )
-                            take = min(lot.qty_remaining, left_to_deduct, share)
+                            take = min(old_qty, left_to_deduct, share)
+                        if take <= ZERO:
+                            continue
+                        if take == old_qty:
+                            lot_val_delta = lot_value_remaining[lot.batch_id]
+                        else:
+                            lot_val_delta = lot_value_remaining[lot.batch_id] * (take / old_qty)
+                        unit_rate = (lot_val_delta / take) if take > ZERO else wa_cost
                         left_to_deduct -= _deduct_lot(
-                            lot, take, wa_cost, acc, ev, order_stacks, sku_stacks, sku_token
+                            lot,
+                            take,
+                            unit_rate,
+                            acc,
+                            ev,
+                            order_stacks,
+                            sku_stacks,
+                            sku_token,
+                            lot_value_remaining=lot_value_remaining,
+                            val_delta_override=lot_val_delta,
+                            stack_unit_rate=wa_cost,
                         )
 
                     if left_to_deduct > ZERO:
@@ -383,15 +413,25 @@ def resolve_cogs_multi_sku[KeyT: Hashable](
                                 break
                             if lot.qty_remaining <= ZERO:
                                 continue
+                            old_qty = lot.qty_remaining
+                            take = min(old_qty, left_to_deduct)
+                            if take == old_qty:
+                                lot_val_delta = lot_value_remaining[lot.batch_id]
+                            else:
+                                lot_val_delta = lot_value_remaining[lot.batch_id] * (take / old_qty)
+                            unit_rate = (lot_val_delta / take) if take > ZERO else wa_cost
                             left_to_deduct -= _deduct_lot(
                                 lot,
-                                min(lot.qty_remaining, left_to_deduct),
-                                wa_cost,
+                                take,
+                                unit_rate,
                                 acc,
                                 ev,
                                 order_stacks,
                                 sku_stacks,
                                 sku_token,
+                                lot_value_remaining=lot_value_remaining,
+                                val_delta_override=lot_val_delta,
+                                stack_unit_rate=wa_cost,
                             )
 
                 uncovered = qty_needed - covered
@@ -442,6 +482,7 @@ def resolve_cogs_multi_sku[KeyT: Hashable](
                         if lot_restore > ZERO:
                             lot.qty_remaining += lot_restore
                             cost_credit = lot_restore * unit_rate
+                            lot_value_remaining[lot.batch_id] += cost_credit
                             acc.total_cogs -= cost_credit
                             acc.batch_covered_qty -= lot_restore
                             acc.lot_consumptions.append((lot.batch_id, -lot_restore, -cost_credit))
@@ -478,6 +519,7 @@ def resolve_cogs_multi_sku[KeyT: Hashable](
                         lot.qty_remaining += restore_q
                         recent_stack[idx] = (b_id, taken_q - restore_q, unit_rate)
                         cost_credit = restore_q * unit_rate
+                        lot_value_remaining[lot.batch_id] += cost_credit
                         acc.total_cogs -= cost_credit
                         acc.batch_covered_qty -= restore_q
                         acc.lot_consumptions.append((lot.batch_id, -restore_q, -cost_credit))
@@ -496,11 +538,11 @@ def resolve_cogs_multi_sku[KeyT: Hashable](
                     if avail_for_wa:
                         pq = sum((lot.qty_remaining for lot in avail_for_wa), ZERO)
                         pv = sum(
-                            (lot.qty_remaining * lot.unit_landed_cost_rub for lot in avail_for_wa),
+                            (lot_value_remaining[lot.batch_id] for lot in avail_for_wa),
                             ZERO,
                         )
                         if pq > ZERO:
-                            wa_rate = _q4(pv / pq)
+                            wa_rate = pv / pq
                     for _spec, lot in matched:
                         if remaining_ret <= ZERO:
                             break
@@ -511,6 +553,7 @@ def resolve_cogs_multi_sku[KeyT: Hashable](
                         rate_to_use = wa_rate if wa_rate is not None else lot.unit_landed_cost_rub
                         lot.qty_remaining += restore_q
                         cost_credit = restore_q * rate_to_use
+                        lot_value_remaining[lot.batch_id] += cost_credit
                         acc.total_cogs -= cost_credit
                         acc.batch_covered_qty -= restore_q
                         acc.lot_consumptions.append((lot.batch_id, -restore_q, -cost_credit))
@@ -525,6 +568,7 @@ def resolve_cogs_multi_sku[KeyT: Hashable](
                             continue
                         lot.qty_remaining += restore_q
                         cost_credit = restore_q * lot.unit_landed_cost_rub
+                        lot_value_remaining[lot.batch_id] += cost_credit
                         acc.total_cogs -= cost_credit
                         acc.batch_covered_qty -= restore_q
                         acc.lot_consumptions.append((lot.batch_id, -restore_q, -cost_credit))

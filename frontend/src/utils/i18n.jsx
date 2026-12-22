@@ -251,6 +251,7 @@ const ru = {
     ymPayoutNotice: "Для Яндекс Маркета сумма «к выплате» здесь не учитывает удержания площадки. Сверяйте выплаты и расходы в разделе «Финансы».",
     revenue: "Выручка", qty: "Кол-во", returns: "Возвраты", payout: "За товары после комиссии",
     revenueHint: "выкупы по цене продавца, без возвратов", qtyHint: "выкуплено, шт.",
+    netRevenue: "Чистая выручка", netRevenueHint: "выкупы за вычетом возвратов",
     returnsHint: "возвращено, шт.", payoutHint: "до логистики, хранения и удержаний; итог к выплате — в «Финансах»",
     revenueByDay: "Выручка и к выплате по дням", salesDaily: "Продажи по дням", payoutByDay: "К выплате",
     empty: "Нет данных по продажам за выбранный период",
@@ -273,6 +274,12 @@ const ru = {
     mixed: "Смешанная",
     excludedEconomicsNotice: "Общекабинетные и внешние расходы без привязки к модели фулфилмента исключены из среза и учтены в режиме «Все модели»",
     excludedPnlNotice: "Общекабинетные удержания, реклама и внешние расходы без привязки к модели фулфилмента учитываются только в режиме «Все модели»",
+    excludedLoanInterestNotice: "Проценты по займам и кредитам организации не распределяются по площадкам и моделям фулфилмента — учтены только в сводном P&L",
+  },
+  taxes: {
+    over300kAnnual: "Взносы 1% свыше 300 000 ₽ (годовой порог)",
+    deductedContributions: "Вычтено из УСН",
+    hasEmployees: "ИП с сотрудниками (вычет до 50%)",
   },
   funnel: {
     views: "Просмотры", addsToCart: "В корзину", orders: "Заказы",
@@ -290,8 +297,8 @@ const ru = {
     empty: "Нет данных по рекламе за выбранный период",
   },
   kpis: {
-    revenue30d: "Выручка 30д", qty30d: "Кол-во 30д",
-    returns30d: "Возвраты 30д", adsCost30d: "Расходы на рекламу 30д",
+    revenue30d: "Выручка 30д", netRevenue30d: "Чистая выручка 30д", qty30d: "Кол-во 30д",
+    returns30d: "Возвраты 30д", adsCost30d: "Расходы на рекламу 30д", acos30d: "ДРР 30д",
     accounts: "Аккаунтов",
     revenueByAccount: "Выручка за 30д по аккаунтам", kpi30d: "KPI за 30 дней",
     empty: "Нет KPI данных",
@@ -676,6 +683,7 @@ const en = {
     ymPayoutNotice: "Yandex Market payout here excludes marketplace fees. Check payments and charges in Finance.",
     revenue: "Revenue", qty: "Qty", returns: "Returns", payout: "Goods after commission",
     revenueHint: "buyouts at the seller's price, returns excluded", qtyHint: "units sold",
+    netRevenue: "Net Revenue", netRevenueHint: "buyouts net of returns",
     returnsHint: "units returned", payoutHint: "before logistics, storage and charges; the payout is on Finance",
     revenueByDay: "Revenue and payout by day", salesDaily: "Sales Daily", payoutByDay: "Payout",
     empty: "No sales data for the selected period",
@@ -698,6 +706,12 @@ const en = {
     mixed: "Mixed",
     excludedEconomicsNotice: "Account-wide and external expenses without a fulfillment model are excluded from this slice and included under \"All models\"",
     excludedPnlNotice: "Account-wide deductions, ads, and external expenses without a fulfillment model are included only under \"All models\"",
+    excludedLoanInterestNotice: "Organization loan interest is not allocated across marketplaces or fulfillment models — included only in consolidated P&L",
+  },
+  taxes: {
+    over300kAnnual: "1% contributions over 300,000 ₽ (annual threshold)",
+    deductedContributions: "Deducted from USN",
+    hasEmployees: "Sole proprietor with employees (up to 50% deduction)",
   },
   funnel: {
     views: "Views", addsToCart: "Adds to Cart", orders: "Orders",
@@ -715,8 +729,8 @@ const en = {
     empty: "No ad data for the selected period",
   },
   kpis: {
-    revenue30d: "Revenue 30d", qty30d: "Qty 30d",
-    returns30d: "Returns 30d", adsCost30d: "Ads Cost 30d",
+    revenue30d: "Revenue 30d", netRevenue30d: "Net Revenue 30d", qty30d: "Qty 30d",
+    returns30d: "Returns 30d", adsCost30d: "Ads Cost 30d", acos30d: "ACoS 30d",
     accounts: "Accounts",
     revenueByAccount: "Revenue 30d by Account", kpi30d: "KPI 30d",
     empty: "No KPI data",

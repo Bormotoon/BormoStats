@@ -45,10 +45,10 @@ def test_decompose_sales_plan_explicit_orders_qty_override() -> None:
         plan_drr_pct=5.0,
         plan_orders_qty=600,
     )
-    assert res["plan_revenue_rub"] == 500_000.0
-    assert res["plan_orders_rub"] == 1_000_000.0
+    assert res["plan_revenue_rub"] == 600_000.0
+    assert res["plan_orders_rub"] == 1_200_000.0
     assert res["plan_orders_qty"] == 600
-    assert res["plan_ad_spend_rub"] == 25_000.0
+    assert res["plan_ad_spend_rub"] == 30_000.0
 
 
 @pytest.mark.parametrize(
@@ -100,23 +100,34 @@ def test_compute_pacing_statuses_and_boundaries() -> None:
     assert p_before["required_daily_pace"] == 10_000.0
     assert p_before["status"] == "on_track"
 
-    # First day of month with sales already -> ahead
+    # First day of month (closed day 1) with 50k fact -> elapsed = 1/31, remaining = 30
     p_ahead = compute_pacing(
         month_plan=310_000.0,
         fact_mtd=50_000.0,
         as_of_date=date(2026, 10, 1),
         plan_month=pm,
     )
-    assert p_ahead["elapsed_ratio"] == 0.0
-    assert p_ahead["remaining_days"] == 31
+    assert p_ahead["elapsed_ratio"] == pytest.approx(1 / 31)
+    assert p_ahead["remaining_days"] == 30
     assert p_ahead["status"] == "ahead"
-    assert p_ahead["required_daily_pace"] == round(260_000.0 / 31, 2)
+    assert p_ahead["required_daily_pace"] == round(260_000.0 / 30, 2)
 
-    # Day 11 => elapsed = 10/31 (~0.32258), remaining = 21
+    # Day 10 => elapsed = 10/31 (~0.32258), remaining = 21 (FIN-13 counterexample)
+    p_mild = compute_pacing(
+        month_plan=310_000.0,
+        fact_mtd=95_000.0,
+        as_of_date=date(2026, 12, 10),
+        plan_month=date(2026, 12, 1),
+    )
+    assert p_mild["pace_gap"] == pytest.approx(-0.016129, abs=1e-4)
+    assert p_mild["status"] == "behind_mild"
+    assert p_mild["required_daily_pace"] == 10_238.10
+
+    # Day 10 (closed) => elapsed = 10/31 (~0.32258), remaining = 21
     p_on_track = compute_pacing(
         month_plan=310_000.0,
         fact_mtd=100_000.0,
-        as_of_date=date(2026, 10, 11),
+        as_of_date=date(2026, 10, 10),
         plan_month=pm,
     )
     assert p_on_track["elapsed_ratio"] == pytest.approx(10 / 31)
@@ -128,7 +139,7 @@ def test_compute_pacing_statuses_and_boundaries() -> None:
     p_mild = compute_pacing(
         month_plan=310_000.0,
         fact_mtd=85_000.0,  # 0.27419 - 0.32258 = -0.04839
-        as_of_date=date(2026, 10, 11),
+        as_of_date=date(2026, 10, 10),
         plan_month=pm,
     )
     assert p_mild["status"] == "behind_mild"
@@ -137,7 +148,7 @@ def test_compute_pacing_statuses_and_boundaries() -> None:
     p_crit = compute_pacing(
         month_plan=310_000.0,
         fact_mtd=50_000.0,  # 0.16129 - 0.32258 = -0.16129
-        as_of_date=date(2026, 10, 11),
+        as_of_date=date(2026, 10, 10),
         plan_month=pm,
     )
     assert p_crit["status"] == "behind_critical"
@@ -183,9 +194,9 @@ def test_compute_pacing_leap_year_february() -> None:
         plan_month=date(2024, 2, 1),
     )
     assert res["days_in_month"] == 29
-    assert res["remaining_days"] == 15
-    assert res["elapsed_ratio"] == pytest.approx(14 / 29)
-    assert res["required_daily_pace"] == 10_000.0
+    assert res["remaining_days"] == 14
+    assert res["elapsed_ratio"] == pytest.approx(15 / 29)
+    assert res["required_daily_pace"] == round(150_000.0 / 14, 2)
 
 
 def test_drr_helpers() -> None:

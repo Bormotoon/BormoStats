@@ -3,6 +3,7 @@ import { useI18n } from "../utils/i18n.jsx";
 import { requestAll, request, safeCall } from "../utils/api.js";
 import { usePageFilters } from "../utils/usePageFilters.js";
 import { sum, moneyFmt } from "../utils/formats.js";
+import { calculateUsnIncomeTax } from "../utils/taxCalc.js";
 import { Spinner, EmptyState } from "../components/StatusChip.jsx";
 import DataTable from "../components/DataTable.jsx";
 
@@ -11,8 +12,15 @@ export default function Taxes() {
   const { searchParams, query, period, dateFrom, dateTo, marketplace, accountId } = usePageFilters();
   const [data, setData] = useState(null);
   const [pnlData, setPnlData] = useState([]);
+  const [dailyTaxSummary, setDailyTaxSummary] = useState(null);
+  const [hasEmployees, setHasEmployees] = useState(false);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
+
+  const isCustomSubMonth = Boolean(dateFrom && dateTo && (
+    dateFrom.slice(8, 10) !== "01" ||
+    dateTo.slice(0, 7) !== dateFrom.slice(0, 7)
+  ));
 
   useEffect(() => {
     let cancelled = false;
@@ -20,22 +28,34 @@ export default function Taxes() {
     setError("");
     Promise.all([
       requestAll("/api/v1/finance/daily", { query }),
-      safeCall(() => request("/api/v1/pnl", { query, admin: true })),
+      isCustomSubMonth
+        ? safeCall(() => request("/api/v1/pnl/daily", { query, admin: true }))
+        : safeCall(() => request("/api/v1/pnl", { query, admin: true })),
     ])
       .then(([res, pnlRes]) => {
         if (!cancelled) {
           setData(res);
-          const pnlRows = pnlRes?.ok && Array.isArray(pnlRes.data) ? pnlRes.data : [];
-          setPnlData(
-            pnlRows.filter(
-              (r) =>
-                r.month?.slice(0, 7) >= dateFrom.slice(0, 7) &&
-                r.month?.slice(0, 7) <= dateTo.slice(0, 7) &&
-                (!r.marketplace ||
-                  ((!marketplace || r.marketplace === marketplace) &&
-                    (!accountId || r.account_id === accountId)))
-            )
-          );
+          if (isCustomSubMonth) {
+            const items = pnlRes?.ok && Array.isArray(pnlRes.data?.items) ? pnlRes.data.items : [];
+            const taxSum = items.reduce((s, r) => s + Number(r.tax || 0), 0);
+            const buyerSum = items.reduce((s, r) => s + Number(r.buyer || 0), 0);
+            const hasTax = items.some((r) => r.tax_status && r.tax_status !== "disabled");
+            setDailyTaxSummary(hasTax ? { taxSum, buyerSum, items } : null);
+            setPnlData([]);
+          } else {
+            setDailyTaxSummary(null);
+            const pnlRows = pnlRes?.ok && Array.isArray(pnlRes.data) ? pnlRes.data : [];
+            setPnlData(
+              pnlRows.filter(
+                (r) =>
+                  r.month?.slice(0, 7) >= dateFrom.slice(0, 7) &&
+                  r.month?.slice(0, 7) <= dateTo.slice(0, 7) &&
+                  (!r.marketplace ||
+                    ((!marketplace || r.marketplace === marketplace) &&
+                      (!accountId || r.account_id === accountId)))
+              )
+            );
+          }
           setLoading(false);
         }
       })
@@ -48,7 +68,7 @@ export default function Taxes() {
     return () => {
       cancelled = true;
     };
-  }, [searchParams, dateFrom, dateTo, marketplace, accountId]);
+  }, [searchParams, dateFrom, dateTo, marketplace, accountId, isCustomSubMonth]);
 
   if (loading) return <Spinner />;
   if (error)
@@ -67,10 +87,16 @@ export default function Taxes() {
   const grossSales = rows.reduce((acc, r) => acc + Number(r.sales || 0) + Number(r.returns || 0), 0);
   const income = grossSales > 0 ? grossSales : (sum(rows, "revenue") || 0);
   const netAccrued = sum(rows, "net_accrued") || 0;
-  const usn = income * 0.06;
-  const over300k = income > 300000 ? (income - 300000) * 0.01 : 0;
-  const fixed = 0;
-  const total = usn + over300k + fixed;
+  const calc = calculateUsnIncomeTax({
+    income,
+    rate: 0.06,
+    fixedContributions: 0,
+    hasEmployees,
+  });
+  const usn = calc.usnCalculated;
+  const over300k = calc.over300k;
+  const fixed = calc.fixedContributions;
+  const total = dailyTaxSummary ? dailyTaxSummary.taxSum : calc.totalPayable;
 
   if (taxEnabled && taxRows.length > 0) {
     const isEstimated = taxRows.some((r) => r.tax_status !== "confirmed");
@@ -187,12 +213,23 @@ export default function Taxes() {
           <div className="text-lg font-semibold">{moneyFmt(usn)}</div>
         </div>
         <div className="md3-card-elevated p-4">
-          <div className="text-xs text-[var(--color-on-surface-variant)]">Взносы 1% свыше 300000</div>
+          <div className="text-xs text-[var(--color-on-surface-variant)]">{t("taxes.over300kAnnual")}</div>
           <div className="text-lg font-semibold">{moneyFmt(over300k)}</div>
+          <div className="text-xs text-[var(--color-on-surface-variant)] mt-0.5">
+            {t("taxes.deductedContributions")}: {moneyFmt(calc.deductedContributions)}
+          </div>
         </div>
         <div className="md3-card-elevated p-4">
           <div className="text-xs text-[var(--color-on-surface-variant)]">Итого налоги</div>
           <div className="text-lg font-semibold">{moneyFmt(total)}</div>
+          <label className="mt-1 flex items-center gap-1.5 text-xs text-[var(--color-on-surface-variant)] cursor-pointer">
+            <input
+              type="checkbox"
+              checked={hasEmployees}
+              onChange={(e) => setHasEmployees(e.target.checked)}
+            />
+            {t("taxes.hasEmployees")}
+          </label>
         </div>
       </div>
       <section className="md3-card-elevated p-4">

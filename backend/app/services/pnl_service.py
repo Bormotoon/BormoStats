@@ -400,10 +400,13 @@ class PnlService:
         if not lots:
             return
 
+        # FIN-04: replay FIFO/WA chronologically from min(batch_date) so COGS is
+        # invariant to date_from; mp_rows loop below applies deltas only to requested months.
+        replay_start = min(start_d, min(lot.batch_date for lot in lots))
         accts = sorted({(r.marketplace, r.account_id) for r in mp_rows})
         params: dict[str, Any] = {
             "oid": self._org,
-            "start": start_d,
+            "start": replay_start,
             "stop": stop_d,
             "accts": accts,
         }
@@ -1001,6 +1004,28 @@ class PnlService:
                 wb_query = (
                     "SELECT account_id, toStartOfMonth(day) AS month, count() AS rows_cnt, "
                     "sum(multiIf("
+                    "positionCaseInsensitiveUTF8(if(doc_type != '', doc_type, "
+                    "if(JSONHas(payload, 'docTypeName'), "
+                    "JSONExtractString(payload, 'docTypeName'), "
+                    "JSONExtractString(payload, 'doc_type_name'))), 'сторно') > 0 "
+                    "AND positionCaseInsensitiveUTF8(if(doc_type != '', doc_type, "
+                    "if(JSONHas(payload, 'docTypeName'), "
+                    "JSONExtractString(payload, 'docTypeName'), "
+                    "JSONExtractString(payload, 'doc_type_name'))), 'возврат') > 0, "
+                    "abs(if(JSONHas(payload, 'retailAmount'), "
+                    "toDecimal64OrZero(toString(JSONExtractRaw(payload, 'retailAmount')), 2), "
+                    "toDecimal64OrZero(toString(JSONExtractRaw(payload, 'retail_amount')), 2))), "
+                    "positionCaseInsensitiveUTF8(if(doc_type != '', doc_type, "
+                    "if(JSONHas(payload, 'docTypeName'), "
+                    "JSONExtractString(payload, 'docTypeName'), "
+                    "JSONExtractString(payload, 'doc_type_name'))), 'сторно') > 0 "
+                    "AND positionCaseInsensitiveUTF8(if(doc_type != '', doc_type, "
+                    "if(JSONHas(payload, 'docTypeName'), "
+                    "JSONExtractString(payload, 'docTypeName'), "
+                    "JSONExtractString(payload, 'doc_type_name'))), 'продаж') > 0, "
+                    "-abs(if(JSONHas(payload, 'retailAmount'), "
+                    "toDecimal64OrZero(toString(JSONExtractRaw(payload, 'retailAmount')), 2), "
+                    "toDecimal64OrZero(toString(JSONExtractRaw(payload, 'retail_amount')), 2))), "
                     "lowerUTF8(if(doc_type != '', doc_type, "
                     "if(JSONHas(payload, 'docTypeName'), "
                     "JSONExtractString(payload, 'docTypeName'), "
@@ -1245,7 +1270,10 @@ class PnlService:
                     ]
                 }
                 engine.add_buyouts(record["day"], p_obj)
-        return sum((r["buyer_revenue"] for r in engine.rows.values()), Decimal(0))
+        return sum(
+            (r["buyer_revenue"] + r.get("buyer_cis", Decimal(0)) for r in engine.rows.values()),
+            Decimal(0),
+        )
 
     def _write(self, expense: AdditionalExpense) -> None:
         self._ch.command(

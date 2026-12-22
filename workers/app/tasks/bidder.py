@@ -807,6 +807,12 @@ def _load_rnp_pace_gap(client: Client, rule: BidRule, today: date) -> float | No
         month_plan = float(plan_rows[0].get("plan_revenue_rub") or 0.0)
         if month_plan <= 0.0:
             return None
+        # FIN-13: evaluate pacing against the last closed day (yesterday) inside current month
+        as_of = (
+            today - timedelta(days=1)
+            if today.day > 1 and today.month == plan_month.month
+            else today
+        )
         fact_rows = list(
             client.query(
                 "SELECT sum(revenue) AS rev_mtd FROM mrt_sales_daily FINAL"
@@ -817,7 +823,7 @@ def _load_rnp_pace_gap(client: Client, rule: BidRule, today: date) -> float | No
                     "aid": rule.account_id,
                     "pid": mart_pid,
                     "d1": plan_month,
-                    "d2": today,
+                    "d2": as_of,
                 },
             ).named_results()
         )
@@ -825,7 +831,7 @@ def _load_rnp_pace_gap(client: Client, rule: BidRule, today: date) -> float | No
         pacing = compute_pacing(
             month_plan=month_plan,
             fact_mtd=fact_mtd,
-            as_of_date=today,
+            as_of_date=as_of,
             plan_month=plan_month,
         )
         return pacing["pace_gap"]
@@ -1082,10 +1088,16 @@ def bidder_evaluate_rules() -> dict[str, object]:
             ) as ozon,
         ):
             budget = max_actions_per_run()
+            circuit_open: set[tuple[str, str]] = set()
+            consecutive_failures: Counter[tuple[str, str]] = Counter()
             now = datetime.now(UTC).replace(microsecond=0)
             for rule in fetch_active_rules(client):
                 if not credentials.permits(rule.marketplace, rule.account_id, rule.organization_id):
                     stats[f"{rule.marketplace}_account_mismatch"] += 1
+                    continue
+                acct_key = (rule.marketplace, rule.account_id)
+                if acct_key in circuit_open:
+                    stats["deferred_circuit_open"] += 1
                     continue
                 stats["checked"] += 1
                 try:
@@ -1136,6 +1148,16 @@ def bidder_evaluate_rules() -> dict[str, object]:
                             action_status=status,
                             now=now,
                         )
+                        if status == STATUS_APPLIED:
+                            consecutive_failures[acct_key] = 0
+                        elif status == STATUS_FAILED:
+                            err_text = str(getattr(decision, "reason_code", "") or "")
+                            consecutive_failures[acct_key] += 1
+                            if (
+                                any(code in err_text for code in ("401", "403"))
+                                or consecutive_failures[acct_key] >= 3
+                            ):
+                                circuit_open.add(acct_key)
                         if status in (STATUS_APPLIED, STATUS_FAILED):
                             budget -= 1
                             emit_event(

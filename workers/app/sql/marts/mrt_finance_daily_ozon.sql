@@ -95,7 +95,10 @@ WITH
             0
           ),
           JSONExtractArrayRaw(op.payload, 'posting', 'products')
-        ) + JSONExtractFloat(op.payload, 'return_delivery_charge') AS op_reverse_logistics,
+        ) + coalesce(
+          nullIf(toFloat64OrZero(JSONExtractString(op.payload, 'return_delivery_charge')), 0),
+          JSONExtractFloat(op.payload, 'return_delivery_charge')
+        ) AS op_reverse_logistics,
         arraySum(
           f -> if(
             NOT (
@@ -129,7 +132,10 @@ WITH
             0
           ),
           JSONExtractArrayRaw(op.payload, 'posting', 'products')
-        ) + JSONExtractFloat(op.payload, 'delivery_charge') AS op_logistics,
+        ) + coalesce(
+          nullIf(toFloat64OrZero(JSONExtractString(op.payload, 'delivery_charge')), 0),
+          JSONExtractFloat(op.payload, 'delivery_charge')
+        ) AS op_logistics,
         arraySum(
           f -> if(
             positionCaseInsensitiveUTF8(JSONExtractString(f, 'type_name'), 'штраф') > 0
@@ -177,29 +183,32 @@ WITH
   bal_remainder AS
   (
     SELECT
-      b.day AS day,
-      b.account_id AS account_id,
+      coalesce(b.day, s.day) AS day,
+      coalesce(b.account_id, s.account_id) AS account_id,
       '' AS fulfillment_model,
-      b.sales - ifNull(s.sales, 0) AS sales,
-      b.returns - ifNull(s.returns, 0) AS returns,
-      b.commission - ifNull(s.commission, 0) AS commission,
-      b.acquiring - ifNull(s.acquiring, 0) AS acquiring,
-      b.logistics - ifNull(s.logistics, 0) AS logistics,
-      b.reverse_logistics - ifNull(s.reverse_logistics, 0) AS reverse_logistics,
-      b.storage AS storage,
-      b.acceptance AS acceptance,
-      b.penalties - ifNull(s.penalties, 0) AS penalties,
-      b.other - ifNull(s.other, 0) AS other,
-      b.net_accrued - ifNull(s.net_accrued, 0) AS net_accrued,
+      ifNull(b.sales, 0) - ifNull(s.sales, 0) AS sales,
+      ifNull(b.returns, 0) - ifNull(s.returns, 0) AS returns,
+      ifNull(b.commission, 0) - ifNull(s.commission, 0) AS commission,
+      ifNull(b.acquiring, 0) - ifNull(s.acquiring, 0) AS acquiring,
+      ifNull(b.logistics, 0) - ifNull(s.logistics, 0) AS logistics,
+      ifNull(b.reverse_logistics, 0) - ifNull(s.reverse_logistics, 0) AS reverse_logistics,
+      ifNull(b.storage, 0) AS storage,
+      ifNull(b.acceptance, 0) AS acceptance,
+      ifNull(b.penalties, 0) - ifNull(s.penalties, 0) AS penalties,
+      ifNull(b.other, 0) - ifNull(s.other, 0) AS other,
+      ifNull(b.net_accrued, 0) - ifNull(s.net_accrued, 0) AS net_accrued,
       b.payouts AS payouts,
       b.opening_balance AS opening_balance,
       b.closing_balance AS closing_balance,
       CAST(NULL, 'Nullable(Float64)') AS for_withdraw,
       b.services AS details
-    FROM raw_ozon_finance_balance AS b FINAL
-    LEFT JOIN ops_attr_sum AS s
+    FROM (
+      SELECT *
+      FROM raw_ozon_finance_balance FINAL
+      WHERE day >= today_msk - %(days)s
+    ) AS b
+    FULL OUTER JOIN ops_attr_sum AS s
       ON s.day = b.day AND s.account_id = b.account_id
-    WHERE b.day >= today_msk - %(days)s
   )
 SELECT
   day, 'ozon' AS marketplace, account_id, fulfillment_model,

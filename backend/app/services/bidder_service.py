@@ -160,14 +160,9 @@ _UNSUPPORTED_EXCLUDE_REASON = "Исключение поисковых клас�
 
 
 def _next_updated_at(existing_updated_at: datetime | None) -> datetime:
-    now = utc_now()
-    if existing_updated_at is not None:
-        base = existing_updated_at.replace(microsecond=0)
-        if base.tzinfo is None and now.tzinfo is not None:
-            base = base.replace(tzinfo=now.tzinfo)
-        if now <= base:
-            return base + timedelta(seconds=1)
-    return now
+    from common.dates_msk import next_updated_at
+
+    return next_updated_at(existing_updated_at)
 
 
 def _parse_schedule_models(raw: Any) -> dict[str, ScheduleSlotModel]:
@@ -1350,6 +1345,12 @@ class BidderService:
             month_plan = float(plan_rows[0].get("plan_revenue_rub") or 0.0)
             if month_plan <= 0.0:
                 return None
+            # FIN-13: evaluate pacing against the last closed day (yesterday) inside current month
+            as_of = (
+                today - timedelta(days=1)
+                if today.day > 1 and today.month == plan_month.month
+                else today
+            )
             fact_rows = list(
                 self._ch.query(
                     "SELECT sum(revenue) AS rev_mtd FROM mrt_sales_daily FINAL"
@@ -1361,7 +1362,7 @@ class BidderService:
                         "aid": rule.account_id,
                         "pid": mart_pid,
                         "d1": plan_month,
-                        "d2": today,
+                        "d2": as_of,
                     },
                 ).named_results()
             )
@@ -1369,7 +1370,7 @@ class BidderService:
             pacing = compute_pacing(
                 month_plan=month_plan,
                 fact_mtd=fact_mtd,
-                as_of_date=today,
+                as_of_date=as_of,
                 plan_month=plan_month,
             )
             return pacing["pace_gap"]

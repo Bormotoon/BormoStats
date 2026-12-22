@@ -76,11 +76,15 @@ def decompose_sales_plan(
     computed_orders_qty = (
         math.ceil(plan_orders_rub / avg_check) if avg_check > 0.0 and plan_orders_rub > 0.0 else 0
     )
-    final_orders_qty = (
-        int(plan_orders_qty)
-        if plan_orders_qty is not None and plan_orders_qty > 0
-        else computed_orders_qty
-    )
+    if plan_orders_qty is not None and plan_orders_qty > 0:
+        final_orders_qty = int(plan_orders_qty)
+        if avg_check > 0.0:
+            plan_orders_rub = round(final_orders_qty * avg_check, 2)
+            plan_revenue_rub = (
+                round(plan_orders_rub * buyout_ratio, 2) if buyout_ratio > 0.0 else 0.0
+            )
+    else:
+        final_orders_qty = computed_orders_qty
     plan_ad_spend_rub = (
         round(plan_revenue_rub * drr_ratio, 2)
         if drr_ratio >= 0.0 and plan_revenue_rub > 0.0
@@ -117,9 +121,9 @@ def compute_pacing(
         elapsed_ratio = 1.0
         remaining_days = 0
     else:
-        day_of_month = as_of_date.day
-        elapsed_ratio = (day_of_month - 1) / days_in_month
-        remaining_days = days_in_month - (day_of_month - 1)
+        elapsed_days = min(days_in_month, max(0, as_of_date.day))
+        elapsed_ratio = elapsed_days / days_in_month
+        remaining_days = max(0, days_in_month - elapsed_days)
 
     if safe_plan > 0.0:
         plan_attainment = safe_fact / safe_plan

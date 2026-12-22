@@ -18,16 +18,31 @@ from decimal import ROUND_HALF_UP, Decimal
 _CENT = Decimal("0.01")
 
 
-def allocate_amount(amount: Decimal, weights: list[Decimal]) -> list[Decimal]:
-    """Allocate an amount proportionally with kopeck-exact remainder distribution."""
+def allocate_amount(
+    amount: Decimal,
+    weights: list[Decimal],
+    *,
+    allow_equal_fallback: bool = False,
+) -> list[Decimal]:
+    """Allocate an amount proportionally with kopeck-exact remainder distribution.
+
+    Negative weights are clamped to zero so signed returns never invert or distort
+    the allocation. When the sum of positive weights is zero, returns all zeros
+    unless ``allow_equal_fallback=True``. Any rounding remainder goes to the last
+    index with positive weight.
+    """
     if not weights:
         return []
-    total = sum(weights, Decimal(0))
+    safe_weights = [max(Decimal(0), w) for w in weights]
+    total = sum(safe_weights, Decimal(0))
     if total <= Decimal(0):
-        weights = [Decimal(1)] * len(weights)
-        total = Decimal(len(weights))
-    parts = [(amount * w / total).quantize(_CENT, rounding=ROUND_HALF_UP) for w in weights]
-    parts[-1] += amount - sum(parts)
+        if not allow_equal_fallback:
+            return [Decimal("0.00")] * len(weights)
+        safe_weights = [Decimal(1)] * len(weights)
+        total = Decimal(len(safe_weights))
+    parts = [(amount * w / total).quantize(_CENT, rounding=ROUND_HALF_UP) for w in safe_weights]
+    last_positive = max(i for i, w in enumerate(safe_weights) if w > Decimal(0))
+    parts[last_positive] += amount - sum(parts)
     return parts
 
 

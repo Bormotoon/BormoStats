@@ -121,7 +121,7 @@ WITH mappings AS
             c -> if(
               JSONExtractString(c, 'type') = 'FEE',
               if(
-                JSONExtract(c, 'actual', 'Nullable(Float64)') > 0,
+                JSONExtract(c, 'actual', 'Nullable(Float64)') IS NOT NULL,
                 JSONExtractFloat(c, 'actual'),
                 JSONExtractFloat(c, 'predicted')
               ),
@@ -139,7 +139,7 @@ WITH mappings AS
             c -> if(
               JSONExtractString(c, 'type') IN ('AGENCY', 'PAYMENT_TRANSFER'),
               if(
-                JSONExtract(c, 'actual', 'Nullable(Float64)') > 0,
+                JSONExtract(c, 'actual', 'Nullable(Float64)') IS NOT NULL,
                 JSONExtractFloat(c, 'actual'),
                 JSONExtractFloat(c, 'predicted')
               ),
@@ -164,7 +164,7 @@ WITH mappings AS
                 'AGENCY_COMMISSION_3PL'
               ),
               if(
-                JSONExtract(c, 'actual', 'Nullable(Float64)') > 0,
+                JSONExtract(c, 'actual', 'Nullable(Float64)') IS NOT NULL,
                 JSONExtractFloat(c, 'actual'),
                 JSONExtractFloat(c, 'predicted')
               ),
@@ -223,7 +223,7 @@ SELECT d.delivered_at, 'ym', d.account_id, toString(d.order_id), NULL, NULL,
   NULL, d.offer_id, toInt32(d.qty), d.seller_price,
   coalesce(d.buyer_price, nullIf(os.buyer_price, 0)),
   if(
-    os.fee IS NOT NULL AND os.fee > 0,
+    os.fee IS NOT NULL,
     d.seller_price * d.qty
       - (os.fee + coalesce(os.acquiring, 0) + coalesce(os.logistics, 0))
         * (d.qty / if(os.os_qty > 0, os.os_qty, d.qty)),

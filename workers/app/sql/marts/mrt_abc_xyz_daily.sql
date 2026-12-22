@@ -15,7 +15,7 @@ revenue_60d AS (
     marketplace,
     account_id,
     product_id,
-    sum(revenue) AS revenue_60d
+    sum(revenue - returns_rub) AS revenue_60d
   FROM mrt_sales_daily FINAL
   WHERE day >= today_msk - 60 AND day < today_msk
   GROUP BY marketplace, account_id, product_id
@@ -49,8 +49,9 @@ with_cumulative AS (
 with_abc AS (
   SELECT *,
     CASE
-      WHEN cumulative_share_pct <= 0.80 THEN 'A'
-      WHEN cumulative_share_pct <= 0.95 THEN 'B'
+      WHEN revenue_60d <= 0 THEN 'C'
+      WHEN (cumulative_share_pct - share_pct) < 0.80 THEN 'A'
+      WHEN (cumulative_share_pct - share_pct) < 0.95 THEN 'B'
       ELSE 'C'
     END AS abc_class
   FROM with_cumulative
@@ -61,7 +62,7 @@ weekly AS (
     account_id,
     product_id,
     intDiv(toUInt32(today_msk - 1 - day), 7) AS week_no,
-    sum(qty) AS week_qty
+    greatest(sum(qty) - sum(returns_qty), 0) AS week_qty
   FROM mrt_sales_daily FINAL
   WHERE day >= today_msk - 56 AND day < today_msk
   GROUP BY marketplace, account_id, product_id, week_no

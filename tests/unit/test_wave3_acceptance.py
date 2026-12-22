@@ -487,11 +487,12 @@ class _Wave3AcceptanceCH(FakeClickHouse):
                     for r in rows
                     if r["op_date"] <= as_of and float(r["amount_rub"]) < 0
                 ]
-            if "SELECT category_group, marketplace, account_id, amount_rub" in sql:
+            if "SELECT category_group, category, marketplace, account_id, amount_rub" in sql:
                 dfrom, dto = params["dfrom"], params["dto"]
                 return [
                     {
                         "category_group": r["category_group"],
+                        "category": r.get("category", ""),
                         "marketplace": r["marketplace"],
                         "account_id": r["account_id"],
                         "amount_rub": r["amount_rub"],

@@ -542,7 +542,7 @@ class OzonTZReconciliationTests(unittest.TestCase):
         self.assertNotIn("unallocated", eng.rows)
         self.assertEqual(eng.rows["11101"]["recalculation_in_f"], Decimal("500.00"))
         self.assertEqual(eng.rows["11102"]["recalculation_in_f"], Decimal("-200.00"))
-        self.assertEqual(eng.rows["11102"]["ad_direct_in_f"], Decimal("-200.00"))
+        self.assertEqual(eng.rows["11102"]["ad_direct_in_f"], Decimal("200.00"))
         m1 = metric_row(
             {**eng.rows["11101"], "cogs": Decimal("1000"), "tax": ZERO, "external": ZERO}
         )

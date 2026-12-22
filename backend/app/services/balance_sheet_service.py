@@ -5,12 +5,10 @@ from __future__ import annotations
 import calendar
 import io
 import re
-import zipfile
 from collections import defaultdict
 from datetime import date, datetime, timedelta
 from decimal import ROUND_HALF_UP, Decimal
 from typing import Any
-from xml.sax.saxutils import escape as xml_escape
 from zoneinfo import ZoneInfo
 
 import clickhouse_connect
@@ -38,6 +36,7 @@ from app.services.tenancy import filter_active_accounts
 
 from common.decimal_utils import CENT, ZERO, safe_decimal
 from common.financing_math import build_repayment_schedule, remaining_principal_as_of
+from common.xlsx_writer import build_xlsx_stdlib as _build_xlsx_stdlib
 
 LOGGER = structlog.get_logger(__name__)
 
@@ -157,115 +156,6 @@ def _mp_label(mp: str) -> str:
     if mp == "ym":
         return "Яндекс Маркет"
     return mp.upper() if mp else "Организация"
-
-
-def _col_letter(col_idx: int) -> str:
-    result = ""
-    n = col_idx
-    while n > 0:
-        n, rem = divmod(n - 1, 26)
-        result = chr(65 + rem) + result
-    return result
-
-
-def _sanitize_xml_text(text: str) -> str:
-    return "".join(
-        ch
-        for ch in text
-        if ch in ("\t", "\n", "\r") or 0x20 <= ord(ch) <= 0xD7FF or 0xE000 <= ord(ch) <= 0xFFFD
-    )
-
-
-def _build_xlsx_stdlib(sheets: list[tuple[str, list[list[Any]]]]) -> bytes:
-    """Build a valid multi-sheet OOXML .xlsx archive using only Python stdlib."""
-    buf = io.BytesIO()
-    with zipfile.ZipFile(buf, mode="w", compression=zipfile.ZIP_DEFLATED) as zf:
-        sheet_overrides = "".join(
-            f'<Override PartName="/xl/worksheets/sheet{i}.xml" '
-            'ContentType="application/vnd.openxmlformats-officedocument.'
-            'spreadsheetml.worksheet+xml"/>'
-            for i in range(1, len(sheets) + 1)
-        )
-        content_types = (
-            '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
-            '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">'
-            '<Default Extension="rels" '
-            'ContentType="application/vnd.openxmlformats-officedocument.relationships+xml"/>'
-            '<Default Extension="xml" ContentType="application/xml"/>'
-            '<Override PartName="/xl/workbook.xml" '
-            'ContentType="application/vnd.openxmlformats-officedocument.'
-            'spreadsheetml.sheet.main+xml"/>'
-            f"{sheet_overrides}"
-            "</Types>"
-        )
-        zf.writestr("[Content_Types].xml", content_types.encode("utf-8"))
-
-        root_rels = (
-            '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
-            '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
-            '<Relationship Id="rId1" '
-            'Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/'
-            'officeDocument" Target="xl/workbook.xml"/>'
-            "</Relationships>"
-        )
-        zf.writestr("_rels/.rels", root_rels.encode("utf-8"))
-
-        wb_sheets = "".join(
-            f'<sheet name="{xml_escape(_sanitize_xml_text(title[:31]))}" '
-            f'sheetId="{i}" r:id="rId{i}"/>'
-            for i, (title, _rows) in enumerate(sheets, start=1)
-        )
-        workbook_xml = (
-            '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
-            '<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" '
-            'xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">'
-            f"<sheets>{wb_sheets}</sheets>"
-            "</workbook>"
-        )
-        zf.writestr("xl/workbook.xml", workbook_xml.encode("utf-8"))
-
-        wb_rels_items = "".join(
-            f'<Relationship Id="rId{i}" '
-            'Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" '
-            f'Target="worksheets/sheet{i}.xml"/>'
-            for i in range(1, len(sheets) + 1)
-        )
-        wb_rels = (
-            '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
-            '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
-            f"{wb_rels_items}"
-            "</Relationships>"
-        )
-        zf.writestr("xl/_rels/workbook.xml.rels", wb_rels.encode("utf-8"))
-
-        for i, (_title, rows) in enumerate(sheets, start=1):
-            row_parts: list[str] = []
-            for r_idx, row in enumerate(rows, start=1):
-                cell_parts: list[str] = []
-                for c_idx, val in enumerate(row, start=1):
-                    ref = f"{_col_letter(c_idx)}{r_idx}"
-                    if val is None:
-                        continue
-                    if isinstance(val, bool):
-                        cell_parts.append(f'<c r="{ref}" t="b"><v>{1 if val else 0}</v></c>')
-                    elif isinstance(val, (int, float, Decimal)):
-                        cell_parts.append(f'<c r="{ref}" t="n"><v>{val}</v></c>')
-                    else:
-                        txt = xml_escape(_sanitize_xml_text(str(val)))
-                        cell_parts.append(
-                            f'<c r="{ref}" t="inlineStr"><is><t xml:space="preserve">'
-                            f"{txt}</t></is></c>"
-                        )
-                row_parts.append(f'<row r="{r_idx}">{"".join(cell_parts)}</row>')
-            ws_xml = (
-                '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
-                '<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">'
-                f"<sheetData>{''.join(row_parts)}</sheetData>"
-                "</worksheet>"
-            )
-            zf.writestr(f"xl/worksheets/sheet{i}.xml", ws_xml.encode("utf-8"))
-
-    return buf.getvalue()
 
 
 class BalanceSheetService:
@@ -1495,10 +1385,11 @@ class BalanceSheetService:
                 new_accts_opening += _d(acct.get("opening_balance_rub"))
 
         dds_operating_net = ZERO
+        dds_interest_net = ZERO
         dds_total_net = ZERO
         if active_cids:
             dds_rows = self._safe_query_named(
-                "SELECT category_group, marketplace, account_id, amount_rub"
+                "SELECT category_group, category, marketplace, account_id, amount_rub"
                 " FROM fct_cashflow_operation FINAL"
                 " WHERE organization_id = {oid:String} AND is_deleted = 0"
                 " AND op_date >= {dfrom:Date} AND op_date <= {dto:Date}"
@@ -1520,10 +1411,19 @@ class BalanceSheetService:
                     continue
                 if aid_filter and op_aid and op_aid != aid_filter:
                     continue
-                if str(op.get("category_group") or "operating").strip().lower() == "operating":
+                grp = str(op.get("category_group") or "operating").strip().lower()
+                cat = str(op.get("category") or "").strip().lower()
+                if grp == "operating":
                     dds_operating_net += amt
+                elif grp == "financing" and (
+                    cat in {"loan_interest", "interest_paid", "interest", "debt_interest"}
+                    or "interest" in cat
+                    or "процент" in cat
+                ):
+                    dds_interest_net += amt
 
         dds_operating_net = _q2(dds_operating_net)
+        dds_interest_net = _q2(dds_interest_net)
         dds_total_net = _q2(dds_total_net)
 
         ar_delta = _q2(ar_end - ar_start)
@@ -1535,7 +1435,7 @@ class BalanceSheetService:
         expected_cash_end = _q2(cash_start + new_accts_opening + dds_total_net)
         cash_dds_diff = _q2(cash_end - expected_cash_end)
         bridge_expected = pnl_net_period
-        bridge_actual = _q2(dds_operating_net + wc_delta)
+        bridge_actual = _q2(dds_operating_net + dds_interest_net + wc_delta)
         bridge_diff = _q2(bridge_expected - bridge_actual)
 
         checks = [

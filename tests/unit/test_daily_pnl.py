@@ -85,9 +85,18 @@ class Database:
 class DailyTests(unittest.TestCase):
     def test_rounding_and_signed_returns(self):
         self.assertEqual(sum(allocate(Decimal("100"), [Decimal(1)] * 31)), Decimal("100"))
+        # FIN-11: negative weights are clamped to zero; remainder goes to last positive index
         self.assertEqual(
             allocate(Decimal("8"), [Decimal(120), Decimal(-20)]),
-            [Decimal("9.60"), Decimal("-1.60")],
+            [Decimal("8.00"), Decimal("0.00")],
+        )
+        self.assertEqual(
+            allocate(Decimal("100"), [Decimal(-100), Decimal(50)]),
+            [Decimal("0.00"), Decimal("100.00")],
+        )
+        self.assertEqual(
+            allocate(Decimal("0.01"), [Decimal(1), Decimal(1), Decimal(0)]),
+            [Decimal("0.01"), Decimal("0.00"), Decimal("0.00")],
         )
 
     @patch.dict(
