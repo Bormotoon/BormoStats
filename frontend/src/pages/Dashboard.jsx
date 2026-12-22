@@ -64,31 +64,58 @@ export default function Dashboard() {
         return fallback;
       });
 
+    const unpackItems = (r) => (Array.isArray(r) ? r : r?.items || []);
+
+    const loadSummaryOrFallback = () =>
+      request("/api/v1/dashboard/summary", { query: params })
+        .then((summary) => ({
+          sales: unpackItems(summary?.sales),
+          ads: unpackItems(summary?.ads),
+          stocks: unpackItems(summary?.stocks),
+          kpis: unpackItems(summary?.kpis),
+          finance: unpackItems(summary?.finance),
+          balance: unpackItems(summary?.balance),
+          pnl: summary?.pnl ?? null,
+        }))
+        .catch(() =>
+          Promise.all([
+            track("sales", requestAll("/api/v1/sales/daily", { query: params }).then(unpackItems), []),
+            track("ads", requestAll("/api/v1/ads/daily", { query: params }).then(unpackItems), []),
+            track("stocks", requestAll("/api/v1/stocks/current", { query: { ...paramsNd, as_of: dateTo } }).then(unpackItems), []),
+            track("kpis", request("/api/v1/kpis", { query: paramsNd }).then(unpackItems), []),
+            track("finance", requestAll("/api/v1/finance/daily", { query: params }).then(unpackItems), []),
+            track("balance", requestAll("/api/v1/finance/balance", { query: { ...paramsNd, as_of: dateTo } }).then(unpackItems), []),
+            safeCall(() => request("/api/v1/pnl/daily", { query: params, admin: true })),
+          ]).then(([sales, ads, stocks, kpis, finance, balance, pnlRes]) => ({
+            sales,
+            ads,
+            stocks,
+            kpis,
+            finance,
+            balance,
+            pnl: pnlRes.ok ? pnlRes.data : null,
+          }))
+        );
+
     Promise.all([
-      track("sales", requestAll("/api/v1/sales/daily", { query: params }).then((r) => r.items || []), []),
-      track("ads", requestAll("/api/v1/ads/daily", { query: params }).then((r) => r.items || []), []),
-      track("stocks", requestAll("/api/v1/stocks/current", { query: { ...paramsNd, as_of: dateTo } }).then((r) => r.items || []), []),
-      track("kpis", request("/api/v1/kpis", { query: paramsNd }).then((r) => (Array.isArray(r) ? r : r?.items || [])), []),
-      track("tasks", request("/api/v1/insights/tasks", { query: { status: "open" }, admin: true }).then((r) => (Array.isArray(r) ? r : r?.items || [])), []),
-      track("finance", requestAll("/api/v1/finance/daily", { query: params }).then((r) => r.items || []), []),
-      track("balance", requestAll("/api/v1/finance/balance", { query: { ...paramsNd, as_of: dateTo } }).then((r) => r.items || []), []),
+      loadSummaryOrFallback(),
+      track("tasks", request("/api/v1/insights/tasks", { query: { status: "open" }, admin: true }).then(unpackItems), []),
       request("/health/live").catch(() => null),
       request("/health/ready").catch(() => null),
-      safeCall(() => request("/api/v1/pnl/daily", { query: params, admin: true })),
-    ]).then(([sales, ads, stocks, kpis, tasks, finance, balance, health, ready, pnlRes]) => {
+    ]).then(([summary, tasks, health, ready]) => {
       if (!cancelled) {
         setState({
           loading: false,
-          sales,
-          ads,
-          stocks,
-          kpis,
+          sales: summary.sales,
+          ads: summary.ads,
+          stocks: summary.stocks,
+          kpis: summary.kpis,
           tasks,
-          finance,
-          balance,
+          finance: summary.finance,
+          balance: summary.balance,
           health,
           ready,
-          pnl: pnlRes.ok ? pnlRes.data : null,
+          pnl: summary.pnl,
           failedWidgets: failed,
           error: "",
         });

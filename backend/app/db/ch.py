@@ -100,3 +100,26 @@ PARTITION_LOCAL_FINAL: dict[str, int] = {"do_not_merge_across_partitions_select_
 def utc_now() -> datetime:
     """Timezone-aware UTC timestamp truncated to ClickHouse ``DateTime`` precision."""
     return datetime.now(UTC).replace(microsecond=0)
+
+
+_CH_SCHEMA_MISSING_MARKERS = (
+    "unknown_table",
+    "unknown_identifier",
+    "code: 60",
+    "code: 47",
+    "doesn't exist",
+    "does not exist",
+    "unknown column",
+)
+
+
+def is_ch_schema_missing_error(exc: BaseException) -> bool:
+    """Return True if ``exc`` indicates an optional missing table/column in ClickHouse (CODE-03).
+
+    Connection/timeout/network failures return False so callers propagate errors instead
+    of silently rendering 0 RUB.
+    """
+    if isinstance(exc, (ConnectionError, TimeoutError, OSError)):
+        return False
+    msg = str(exc).lower()
+    return any(marker in msg for marker in _CH_SCHEMA_MISSING_MARKERS)

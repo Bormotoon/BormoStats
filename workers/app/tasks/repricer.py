@@ -61,6 +61,7 @@ from app.utils.marketplace_actions import (
     STATUS_CONFIRMED,
     STATUS_FAILED,
     STATUS_PENDING,
+    AccountCircuitBreaker,
     PlannedAction,
     execute_action,
     max_actions_per_run,
@@ -575,14 +576,13 @@ def repricer_evaluate_rules() -> dict[str, object]:
                 return ym_clients[target_cid]
 
             budget = max_actions_per_run()
-            circuit_open: set[tuple[str, str]] = set()
-            consecutive_failures: Counter[tuple[str, str]] = Counter()
+            breaker = AccountCircuitBreaker(failure_threshold=3)
             for rule in fetch_active_rules(client):
                 if not credentials.permits(rule.marketplace, rule.account_id, rule.organization_id):
                     stats[f"{rule.marketplace}_account_mismatch"] += 1
                     continue
                 acct_key = (rule.marketplace, rule.account_id)
-                if acct_key in circuit_open:
+                if breaker.is_open(acct_key):
                     stats["deferred_circuit_open"] += 1
                     continue
                 stats["checked"] += 1
@@ -615,15 +615,12 @@ def repricer_evaluate_rules() -> dict[str, object]:
                     ym_client = (
                         _ym_for_account(rule.account_id) if rule.marketplace == "ym" else None
                     )
-                    executor = price_executor(wb, ozon, ym_client, rule, snap, action)
+                    executor, exec_holder = breaker.wrap(
+                        price_executor(wb, ozon, ym_client, rule, snap, action)
+                    )
                     status = execute_action(client, action, executor)
                     stats[status] += 1
-                    if status == STATUS_APPLIED:
-                        consecutive_failures[acct_key] = 0
-                    elif status == STATUS_FAILED:
-                        consecutive_failures[acct_key] += 1
-                        if consecutive_failures[acct_key] >= 3:
-                            circuit_open.add(acct_key)
+                    breaker.record(acct_key, status, exec_holder)
                     if status in (STATUS_APPLIED, STATUS_FAILED):
                         budget -= 1
                         emit_event(

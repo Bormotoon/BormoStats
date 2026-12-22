@@ -103,6 +103,8 @@ tests:
         values: "0+10x30"
       - series: 'backend_http_request_duration_seconds_count{method="GET",route="/api/v1/sales/daily",status="200"}'
         values: "0+10x30"
+      - series: 'data_quality_check_failures{check="zero_finance_with_sales"}'
+        values: "1x40"
     alert_rule_test:
       - eval_time: 20m
         alertname: MartsStale
@@ -155,3 +157,12 @@ tests:
             exp_annotations:
               summary: Backend 5xx rate above 5%
               description: "More than 5% of API requests failed with 5xx over 10 minutes."
+      - eval_time: 35m
+        alertname: ZeroFinanceWithSales
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              check: zero_finance_with_sales
+            exp_annotations:
+              summary: Sales present yesterday with zero finance accruals
+              description: "At least one active WB/Ozon/YM account has sales_qty > 0 and net_accrued == 0 for yesterday."

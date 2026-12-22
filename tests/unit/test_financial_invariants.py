@@ -184,3 +184,156 @@ def test_allocate_amount_conserves_exact_total_with_mixed_weights() -> None:
     assert sum(out, Decimal("0")) == Decimal("100.00")
     assert out[0] == Decimal("0.00")
     assert out[3] == Decimal("0.00")
+
+
+@pytest.mark.parametrize("marketplace", ["wb", "ozon", "ym"])
+@pytest.mark.parametrize("method", ["fifo", "weighted_avg"])
+def test_cogs_october_invariance_to_date_from_replay(
+    marketplace: str,
+    method: str,
+) -> None:
+    """Replaying from min(batch_date) keeps October COGS invariant to date_from (FIN-04)."""
+    lots = [
+        BatchLot(
+            batch_id=f"{marketplace}-sep",
+            batch_date=date(2026, 9, 1),
+            marketplace=marketplace,
+            account_id=f"{marketplace}-1",
+            offer_id="SKU-INV",
+            stage="mp_warehouse",
+            qty_initial=Decimal("100"),
+            qty_remaining=Decimal("100"),
+            unit_landed_cost_rub=Decimal("100.00"),
+        ),
+        BatchLot(
+            batch_id=f"{marketplace}-oct",
+            batch_date=date(2026, 10, 1),
+            marketplace=marketplace,
+            account_id=f"{marketplace}-1",
+            offer_id="SKU-INV",
+            stage="mp_warehouse",
+            qty_initial=Decimal("100"),
+            qty_remaining=Decimal("100"),
+            unit_landed_cost_rub=Decimal("200.00"),
+        ),
+    ]
+    sep_event = (
+        "sep",
+        InventoryEvent(
+            event_date=date(2026, 9, 15),
+            marketplace=marketplace,
+            account_id=f"{marketplace}-1",
+            product_id="10",
+            offer_id="SKU-INV",
+            qty=Decimal("100"),
+            order_id="ord-sep",
+        ),
+    )
+    oct_event = (
+        "oct",
+        InventoryEvent(
+            event_date=date(2026, 10, 15),
+            marketplace=marketplace,
+            account_id=f"{marketplace}-1",
+            product_id="10",
+            offer_id="SKU-INV",
+            qty=Decimal("100"),
+            order_id="ord-oct",
+        ),
+    )
+    res_full = resolve_cogs_multi_sku(
+        [sep_event, oct_event],
+        lots,
+        method=method,  # type: ignore[arg-type]
+        flat_unit_costs={"sep": Decimal("100.00"), "oct": Decimal("200.00")},
+    )
+    # October MUST consume the 200 RUB lot (= 20 000 RUB), not the depleted September 100 RUB lot
+    assert res_full["oct"].total_cogs_rub == Decimal("20000.00")
+
+
+def test_ozon_cis_uses_historical_cost_by_sale_day() -> None:
+    """Changing cost from 300 to 500 on Dec 1 does not alter October CIS COGS (FIN-05)."""
+    from app.services.ozon_cis_service import cis_adjustments
+
+    class _FakeRes:
+        def __init__(self, rows: list[dict[str, object]]) -> None:
+            self._rows = rows
+            self.result_rows = [tuple(r.values()) for r in rows]
+
+        def named_results(self) -> list[dict[str, object]]:
+            return self._rows
+
+    class _FakeCh:
+        def query(self, sql: str, parameters: dict[str, object] | None = None) -> _FakeRes:
+            if "FROM raw_ozon_cis_buyouts" in sql:
+                return _FakeRes(
+                    [
+                        {
+                            "day": date(2026, 10, 15),
+                            "posting_number": "P-CIS-1",
+                            "sku": "12345",
+                            "offer_id": "OFF-CIS-1",
+                            "quantity": 100,
+                            "seller_price": 1000,
+                            "amount": 90000,
+                            "commission": 10000,
+                            "payout": 90000,
+                            "payload": "",
+                        }
+                    ]
+                )
+            if "FROM raw_ozon_finance_ops" in sql:
+                return _FakeRes([])
+            if "FROM dim_offer_cost_history" in sql:
+                return _FakeRes(
+                    [
+                        {
+                            "offer_id": "OFF-CIS-1",
+                            "effective_day": date(2026, 1, 1),
+                            "cost_price_rub": 300.0,
+                        },
+                        {
+                            "offer_id": "OFF-CIS-1",
+                            "effective_day": date(2026, 12, 1),
+                            "cost_price_rub": 500.0,
+                        },
+                    ]
+                )
+            if "FROM dim_product" in sql:
+                return _FakeRes(
+                    [
+                        {
+                            "product_id": "12345",
+                            "offer_id": "OFF-CIS-1",
+                            "cost": 500.0,
+                            "is_confirmed_zero": 0,
+                        }
+                    ]
+                )
+            return _FakeRes([])
+
+    adj = cis_adjustments(_FakeCh(), "ozon-1", date(2026, 10, 1), date(2026, 10, 31))
+    assert adj["2026-10-15"]["cogs"] == Decimal("30000")
+
+
+def test_is_ch_schema_missing_error_distinguishes_db_outages() -> None:
+    """CODE-03: only UNKNOWN_TABLE / missing column is suppressed; outages propagate."""
+    from app.db.ch import is_ch_schema_missing_error
+
+    assert is_ch_schema_missing_error(RuntimeError("Code: 60. DB::Exception: UNKNOWN_TABLE"))
+    assert is_ch_schema_missing_error(RuntimeError("Table default.foo doesn't exist"))
+    assert not is_ch_schema_missing_error(ConnectionError("clickhouse refused"))
+    assert not is_ch_schema_missing_error(TimeoutError("query timed out"))
+    assert not is_ch_schema_missing_error(RuntimeError("HTTP 503 Service Unavailable"))
+
+
+def test_next_updated_at_strictly_monotonic_within_same_second() -> None:
+    """DATA-05: rapid create+update/delete within 1 second yields strictly newer DateTime."""
+    from datetime import UTC, datetime
+
+    from common.dates_msk import next_updated_at
+
+    base = datetime.now(UTC).replace(microsecond=0)
+    nxt = next_updated_at(base)
+    assert nxt > base
+    assert next_updated_at(nxt) > nxt

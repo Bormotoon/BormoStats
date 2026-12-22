@@ -89,7 +89,9 @@ class OrganizationService:
         existing = self.get_organization(organization_id)
         if existing is None:
             return None
-        now = utc_now()
+        from common.dates_msk import next_updated_at
+
+        now = next_updated_at(existing.updated_at)
         name = data.name if data.name is not None else existing.name
         self._ch.command(
             _ORG_INSERT,
@@ -155,10 +157,12 @@ class OrganizationService:
     def update_member(
         self, organization_id: str, user_id: str, data: OrganizationMemberUpdate
     ) -> OrganizationMember | None:
-        now = utc_now()
         existing = self.get_member(organization_id, user_id)
         if existing is None:
             return None
+        from common.dates_msk import next_updated_at
+
+        now = next_updated_at(existing.updated_at)
         self._ch.command(
             _MEMBER_INSERT,
             parameters={

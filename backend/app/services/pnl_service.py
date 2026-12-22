@@ -99,7 +99,9 @@ class PnlService:
         existing = self.get_expense(expense_id)
         if existing is None:
             return None
-        now = utc_now()
+        from common.dates_msk import next_updated_at
+
+        now = next_updated_at(existing.updated_at)
         changes = data.model_dump(exclude_none=True)
         if data.expense_date is not None:
             changes["month"] = data.expense_date.strftime("%Y-%m")

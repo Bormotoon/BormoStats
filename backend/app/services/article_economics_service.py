@@ -3335,6 +3335,69 @@ class ArticleEconomicsService:
             if has_supply_lots:
                 events_with_keys: list[tuple[Any, InventoryEvent]] = []
                 flat_costs_map: dict[Any, Decimal | None] = {}
+                # FIN-04: replay FIFO/WA chronologically from min(batch_date) to date_from - 1
+                # so lot consumption before date_from is invariant to the requested window.
+                replay_start = min(lot.batch_date for lot in supply_lots)
+                if replay_start < date_from and accounts:
+                    try:
+                        prior_rows = self.ch.query(
+                            "SELECT s.day AS day, s.marketplace AS marketplace,"
+                            " s.account_id AS account_id, s.product_id AS product_id,"
+                            " coalesce(nullIf(s.offer_id, ''), p.offer_id, '') AS offer_id,"
+                            " s.qty AS qty, s.is_return AS is_return, s.order_id AS order_id"
+                            " FROM stg_sales AS s FINAL"
+                            " LEFT JOIN ("
+                            "   SELECT marketplace, account_id, product_id,"
+                            "          anyLast(offer_id) AS offer_id"
+                            "   FROM dim_product FINAL"
+                            "   GROUP BY marketplace, account_id, product_id"
+                            " ) AS p ON s.marketplace = p.marketplace"
+                            "   AND s.account_id = p.account_id"
+                            "   AND s.product_id = p.product_id"
+                            " WHERE (s.marketplace, s.account_id)"
+                            "   IN {accts:Array(Tuple(String, String))}"
+                            "   AND s.day >= {rstart:Date} AND s.day < {dfrom:Date}"
+                            " ORDER BY s.day ASC",
+                            parameters={
+                                "accts": list(accounts),
+                                "rstart": replay_start,
+                                "dfrom": date_from,
+                            },
+                        ).named_results()
+                        for pr in prior_rows:
+                            p_qty = number(pr.get("qty") or 0)
+                            if p_qty == ZERO:
+                                continue
+                            p_day_raw = pr.get("day")
+                            p_day = (
+                                p_day_raw
+                                if isinstance(p_day_raw, date)
+                                else date.fromisoformat(str(p_day_raw)[:10])
+                            )
+                            p_mp = str(pr.get("marketplace") or "")
+                            p_aid = str(pr.get("account_id") or "")
+                            p_sku = str(pr.get("product_id") or "")
+                            p_off = str(pr.get("offer_id") or f"SKU {p_sku}")
+                            p_is_ret = bool(int(pr.get("is_return") or 0)) or p_qty < ZERO
+                            prior_key = ("__prior__", p_mp, p_aid, p_sku)
+                            flat_costs_map.setdefault(prior_key, None)
+                            events_with_keys.append(
+                                (
+                                    prior_key,
+                                    InventoryEvent(
+                                        event_date=p_day,
+                                        marketplace=p_mp,
+                                        account_id=p_aid,
+                                        product_id=p_sku,
+                                        offer_id=p_off,
+                                        qty=abs(p_qty),
+                                        is_return=p_is_ret,
+                                        order_id=str(pr.get("order_id") or ""),
+                                    ),
+                                )
+                            )
+                    except Exception:
+                        LOGGER.debug("article_economics_prior_fifo_replay_skipped")
                 for mp_k, aid_k in accounts:
                     eng_k = engines[(mp_k, aid_k)]
                     for sku_k, src_k in eng_k.rows.items():
@@ -3550,7 +3613,7 @@ class ArticleEconomicsService:
                     c_val = resolve_cost(_mp, _aid, off_str, _sku, on_day=ev_day)
                     return c_val, (off_str in confirmed_zero_offers)
 
-                cost = resolve_cost(mp, aid, offer, sku)
+                cost = resolve_cost(mp, aid, offer, sku, on_day=date_to)
                 units = r["sales_qty"] + r["returns_qty"] + r["cis_qty"]
                 is_zero_confirmed = offer in confirmed_zero_offers
                 sku_sales = [e for e in mp_engine.sale_events if e[2] == sku]

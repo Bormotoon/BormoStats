@@ -194,3 +194,54 @@ def execute_action(
         response_status=result.status_code if result else None,
     )
     return status
+
+
+class AccountCircuitBreaker:
+    """Per-account write circuit-breaker for bidder and repricer runs (API-03).
+
+    Opens immediately on HTTP 401/403 (auth/token error) or after ``failure_threshold``
+    consecutive failed write calls (e.g. 429/5xx) for the same ``(marketplace, account_id)``.
+    """
+
+    def __init__(self, *, failure_threshold: int = 3) -> None:
+        self._threshold = max(1, failure_threshold)
+        self._open: set[tuple[str, str]] = set()
+        self._consecutive_failures: dict[tuple[str, str], int] = {}
+
+    def is_open(self, acct_key: tuple[str, str]) -> bool:
+        return acct_key in self._open
+
+    def wrap(
+        self,
+        executor: Callable[[], ActionResult] | None,
+    ) -> tuple[Callable[[], ActionResult] | None, list[ActionResult]]:
+        holder: list[ActionResult] = []
+        if executor is None:
+            return None, holder
+
+        def _wrapped() -> ActionResult:
+            res = executor()
+            holder.append(res)
+            return res
+
+        return _wrapped, holder
+
+    def record(
+        self,
+        acct_key: tuple[str, str],
+        status: str,
+        holder: list[ActionResult],
+    ) -> None:
+        if status == STATUS_APPLIED:
+            self._consecutive_failures[acct_key] = 0
+            return
+        if status != STATUS_FAILED:
+            return
+        last_code = holder[-1].status_code if holder else None
+        if last_code in (401, 403):
+            self._open.add(acct_key)
+            return
+        failures = self._consecutive_failures.get(acct_key, 0) + 1
+        self._consecutive_failures[acct_key] = failures
+        if failures >= self._threshold:
+            self._open.add(acct_key)

@@ -93,13 +93,15 @@ def cis_adjustments(ch: Any, account_id: str, start: date, stop: date) -> dict[s
         except Exception:
             pass
 
-    # 2. Fetch product costs + confirmed zero flags for SKU
+    # 2. Fetch product costs + historical cost series + confirmed zero flags for SKU
     costs: dict[str, Decimal] = {}
     confirmed_zero_skus: set[str] = set()
+    sku_to_offer: dict[str, str] = {}
+    cost_history: dict[str, list[tuple[date, Decimal]]] = defaultdict(list)
     try:
         try:
             cost_sql = (
-                "SELECT p.product_id AS product_id,"
+                "SELECT p.product_id AS product_id, p.offer_id AS offer_id,"
                 " if(ifNull(oc.cost_price_rub,0)>0,oc.cost_price_rub,"
                 "ifNull(c.cost_price_rub,0)) AS cost,"
                 " ifNull(doc.is_confirmed_zero, 0) AS is_confirmed_zero"
@@ -118,7 +120,7 @@ def cis_adjustments(ch: Any, account_id: str, start: date, stop: date) -> dict[s
             cost_rows = ch.query(cost_sql, parameters={"aid": account_id}).named_results()
         except Exception:
             fallback_sql = (
-                "SELECT p.product_id AS product_id,"
+                "SELECT p.product_id AS product_id, p.offer_id AS offer_id,"
                 " if(ifNull(oc.cost_price_rub,0)>0,oc.cost_price_rub,"
                 "ifNull(c.cost_price_rub,0)) AS cost,"
                 " 0 AS is_confirmed_zero"
@@ -134,10 +136,42 @@ def cis_adjustments(ch: Any, account_id: str, start: date, stop: date) -> dict[s
         for r in cost_rows:
             pid_s = str(r["product_id"])
             costs[pid_s] = number(r["cost"])
+            if r.get("offer_id"):
+                sku_to_offer[pid_s] = str(r["offer_id"])
             if int(r.get("is_confirmed_zero") or 0) == 1:
                 confirmed_zero_skus.add(pid_s)
     except Exception:
         pass
+
+    # FIN-05: historical offer cost series (effective_day <= sale_day)
+    with contextlib.suppress(Exception):
+        hist_rows = ch.query(
+            "SELECT h.offer_id AS offer_id, h.effective_day AS effective_day,"
+            " h.cost_price_rub AS cost_price_rub"
+            " FROM dim_offer_cost_history AS h FINAL"
+            " INNER JOIN dim_account AS da FINAL"
+            "   ON da.organization_id = h.organization_id"
+            " WHERE da.marketplace = 'ozon' AND da.account_id = {aid:String}"
+            " ORDER BY h.offer_id, h.effective_day ASC",
+            parameters={"aid": account_id},
+        ).named_results()
+        for hr in hist_rows:
+            off = str(hr.get("offer_id") or "")
+            eff_raw = hr.get("effective_day")
+            if not off or eff_raw is None:
+                continue
+            eff_d = (
+                date.fromisoformat(str(eff_raw)[:10]) if not isinstance(eff_raw, date) else eff_raw
+            )
+            cost_history[off].append((eff_d, number(hr.get("cost_price_rub") or 0)))
+
+    def _resolve_cis_unit_cost(sku_key: str, offer_key: str, on_day: date) -> Decimal:
+        eff_offer = offer_key or sku_to_offer.get(sku_key, "")
+        if eff_offer and eff_offer in cost_history:
+            eligible = [val for d, val in cost_history[eff_offer] if d <= on_day]
+            if eligible:
+                return eligible[-1]
+        return costs.get(sku_key, Decimal(0))
 
     # 3. Aggregate adjustments by day (deduped by posting_number + sku)
     seen_cis: set[tuple[str, str]] = set()
@@ -173,7 +207,8 @@ def cis_adjustments(ch: Any, account_id: str, start: date, stop: date) -> dict[s
         target["receipts"] += receipt
         target["commission"] += deduction
 
-        unit_cost = costs.get(sku_str, Decimal(0))
+        row_day = r["day"] if isinstance(r["day"], date) else date.fromisoformat(str(r["day"])[:10])
+        unit_cost = _resolve_cis_unit_cost(sku_str, str(r.get("offer_id") or ""), row_day)
         if unit_cost <= 0 and sku_str not in confirmed_zero_skus:
             target["missing_costs"] += 1
             target["missing_cost_offers"].add(r.get("offer_id") or sku_str)

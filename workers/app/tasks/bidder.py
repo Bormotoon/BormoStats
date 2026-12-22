@@ -23,6 +23,7 @@ from app.utils.marketplace_actions import (
     STATUS_FAILED,
     STATUS_SIMULATED,
     STATUS_UNSUPPORTED,
+    AccountCircuitBreaker,
     PlannedAction,
     actions_enabled,
     execute_action,
@@ -618,7 +619,8 @@ def _load_turnover_days(client: Client, rule: BidRule) -> float | None:
     try:
         stock_rows = list(
             client.query(
-                "SELECT sum(stock_end) AS total_stock FROM mrt_stock_daily FINAL"
+                "SELECT sum(stock_end) AS total_stock, count() AS row_cnt"
+                " FROM mrt_stock_daily FINAL"
                 " WHERE marketplace = {mp:String} AND account_id = {aid:String}"
                 " AND product_id = {pid:String}"
                 " AND day = (SELECT max(day) FROM mrt_stock_daily"
@@ -643,6 +645,8 @@ def _load_turnover_days(client: Client, rule: BidRule) -> float | None:
             ).named_results()
         )
         if not stock_rows or not sales_rows:
+            return None
+        if "row_cnt" in stock_rows[0] and int(stock_rows[0].get("row_cnt") or 0) == 0:
             return None
         stock = float(stock_rows[0].get("total_stock") or 0.0)
         sold_30d = float(sales_rows[0].get("sold_30d") or 0.0)
@@ -1088,15 +1092,17 @@ def bidder_evaluate_rules() -> dict[str, object]:
             ) as ozon,
         ):
             budget = max_actions_per_run()
-            circuit_open: set[tuple[str, str]] = set()
-            consecutive_failures: Counter[tuple[str, str]] = Counter()
+            breaker = AccountCircuitBreaker(failure_threshold=3)
+            # API-01: group minus-phrases per (marketplace, account_id, campaign_id)
+            # so multi-SKU rules inside the same campaign merge rather than overwrite.
+            campaign_minus_batches: dict[tuple[str, str, str], dict[str, Any]] = {}
             now = datetime.now(UTC).replace(microsecond=0)
             for rule in fetch_active_rules(client):
                 if not credentials.permits(rule.marketplace, rule.account_id, rule.organization_id):
                     stats[f"{rule.marketplace}_account_mismatch"] += 1
                     continue
                 acct_key = (rule.marketplace, rule.account_id)
-                if acct_key in circuit_open:
+                if breaker.is_open(acct_key):
                     stats["deferred_circuit_open"] += 1
                     continue
                 stats["checked"] += 1
@@ -1137,7 +1143,9 @@ def bidder_evaluate_rules() -> dict[str, object]:
                         )
                         stats["deferred"] += 1
                     else:
-                        exec_fn = action_executor(wb, ym, ozon, rule, action)
+                        exec_fn, exec_holder = breaker.wrap(
+                            action_executor(wb, ym, ozon, rule, action)
+                        )
                         status = execute_action(client, action, exec_fn)
                         stats[status] += 1
                         _record_decision(
@@ -1148,16 +1156,7 @@ def bidder_evaluate_rules() -> dict[str, object]:
                             action_status=status,
                             now=now,
                         )
-                        if status == STATUS_APPLIED:
-                            consecutive_failures[acct_key] = 0
-                        elif status == STATUS_FAILED:
-                            err_text = str(getattr(decision, "reason_code", "") or "")
-                            consecutive_failures[acct_key] += 1
-                            if (
-                                any(code in err_text for code in ("401", "403"))
-                                or consecutive_failures[acct_key] >= 3
-                            ):
-                                circuit_open.add(acct_key)
+                        breaker.record(acct_key, status, exec_holder)
                         if status in (STATUS_APPLIED, STATUS_FAILED):
                             budget -= 1
                             emit_event(
@@ -1256,54 +1255,19 @@ def bidder_evaluate_rules() -> dict[str, object]:
                             newly_excluded = {
                                 cd.norm_query.strip() for cd in to_exclude if cd.norm_query.strip()
                             }
-                            full_phrases = sorted(
-                                p
-                                for p in (already_excluded | newly_excluded)
-                                if p.lower() not in whitelist_lower
+                            camp_key = (rule.marketplace, rule.account_id, rule.campaign_id)
+                            batch = campaign_minus_batches.setdefault(
+                                camp_key,
+                                {
+                                    "rule": rule,
+                                    "phrases": set(),
+                                    "whitelist": set(),
+                                    "entries": [],
+                                },
                             )
-                            built = build_minus_phrases_action(rule, full_phrases)
-                            if built is not None:
-                                minus_action, phrases = built
-                                if not minus_action.dry_run and budget <= 0:
-                                    stats["deferred"] += 1
-                                else:
-                                    minus_exec = action_executor(
-                                        wb, ym, ozon, rule, minus_action, phrases=phrases
-                                    )
-                                    minus_status = execute_action(client, minus_action, minus_exec)
-                                    stats[minus_status] += 1
-                                    if minus_status in (STATUS_APPLIED, STATUS_FAILED):
-                                        budget -= 1
-                                    if minus_status == STATUS_APPLIED:
-                                        _mark_clusters_excluded(
-                                            client,
-                                            rule,
-                                            [cd.cluster_id for cd in to_exclude],
-                                            now,
-                                        )
-                                    for cd in to_exclude:
-                                        _record_decision(
-                                            client,
-                                            run_id=run_id,
-                                            rule=rule,
-                                            decision=BidderDecision(
-                                                action_type="exclude_phrase",
-                                                before_bid=None,
-                                                after_bid=None,
-                                                resolve_cpo_rub=decision.resolve_cpo_rub,
-                                                estimated_ctr=decision.estimated_ctr,
-                                                estimated_cr=decision.estimated_cr,
-                                                window_days_used=decision.window_days_used,
-                                                maturity_tier=cd.maturity_tier,
-                                                reason_code=cd.reason_code,
-                                                reason_human=cd.reason_human,
-                                                ab_hold_applied=decision.ab_hold_applied,
-                                                metrics_snapshot={"norm_query": cd.norm_query},
-                                            ),
-                                            action_status=minus_status,
-                                            now=now,
-                                            cluster_id=cd.cluster_id,
-                                        )
+                            batch["phrases"].update(already_excluded | newly_excluded)
+                            batch["whitelist"].update(whitelist_lower)
+                            batch["entries"].append((rule, to_exclude, decision))
 
                         if auto_minus_cfg.enabled:
                             excluded_ids = {cd.cluster_id for cd in to_exclude}
@@ -1391,6 +1355,61 @@ def bidder_evaluate_rules() -> dict[str, object]:
                     alerts.append(
                         f"Сбой правила ({rule.marketplace}/{rule.campaign_id}): {rule_exc}"
                     )
+
+            # Flush grouped minus-phrases once per (marketplace, account_id, campaign_id)
+            for (mp_k, aid_k, _cid_k), batch in campaign_minus_batches.items():
+                rep_rule: BidRule = batch["rule"]
+                if breaker.is_open((mp_k, aid_k)):
+                    stats["deferred_circuit_open"] += 1
+                    continue
+                wl: set[str] = batch["whitelist"]
+                full_phrases = sorted(p for p in batch["phrases"] if p.lower() not in wl)
+                built = build_minus_phrases_action(rep_rule, full_phrases)
+                if built is None:
+                    continue
+                minus_action, phrases = built
+                if not minus_action.dry_run and budget <= 0:
+                    stats["deferred"] += 1
+                    continue
+                minus_exec, minus_holder = breaker.wrap(
+                    action_executor(wb, ym, ozon, rep_rule, minus_action, phrases=phrases)
+                )
+                minus_status = execute_action(client, minus_action, minus_exec)
+                stats[minus_status] += 1
+                breaker.record((mp_k, aid_k), minus_status, minus_holder)
+                if minus_status in (STATUS_APPLIED, STATUS_FAILED):
+                    budget -= 1
+                for entry_rule, entry_excludes, entry_decision in batch["entries"]:
+                    if minus_status == STATUS_APPLIED:
+                        _mark_clusters_excluded(
+                            client,
+                            entry_rule,
+                            [cd.cluster_id for cd in entry_excludes],
+                            now,
+                        )
+                    for cd in entry_excludes:
+                        _record_decision(
+                            client,
+                            run_id=run_id,
+                            rule=entry_rule,
+                            decision=BidderDecision(
+                                action_type="exclude_phrase",
+                                before_bid=None,
+                                after_bid=None,
+                                resolve_cpo_rub=entry_decision.resolve_cpo_rub,
+                                estimated_ctr=entry_decision.estimated_ctr,
+                                estimated_cr=entry_decision.estimated_cr,
+                                window_days_used=entry_decision.window_days_used,
+                                maturity_tier=cd.maturity_tier,
+                                reason_code=cd.reason_code,
+                                reason_human=cd.reason_human,
+                                ab_hold_applied=entry_decision.ab_hold_applied,
+                                metrics_snapshot={"norm_query": cd.norm_query},
+                            ),
+                            action_status=minus_status,
+                            now=now,
+                            cluster_id=cd.cluster_id,
+                        )
     except LockNotAcquiredError:
         LOGGER.warning("bidder_skipped_lock_held")
         return {"run_id": run_id, "status": "skipped"}

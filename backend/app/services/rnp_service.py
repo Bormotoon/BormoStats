@@ -144,10 +144,15 @@ class RnpService:
         *,
         settings: dict[str, Any] | None = None,
     ) -> list[dict[str, Any]]:
+        from app.db.ch import is_ch_schema_missing_error
+
         try:
             return self._query_named(sql, parameters, settings=settings)
         except Exception as exc:
-            LOGGER.debug("rnp_optional_query_failed", error=str(exc))
+            if not is_ch_schema_missing_error(exc):
+                LOGGER.warning("rnp_query_failed", sql=sql[:80], error=str(exc))
+                raise
+            LOGGER.debug("rnp_optional_query_skipped", error=str(exc))
             return []
 
     def _table_columns(self, table: str) -> set[str]:
@@ -367,7 +372,9 @@ class RnpService:
             return False
         existing = self._row_to_plan_item(rows[0])
         self._ensure_write_access(existing.marketplace, existing.account_id)
-        now = utc_now()
+        from common.dates_msk import next_updated_at
+
+        now = next_updated_at(existing.updated_at)
         self._ch.insert(
             "dim_sales_plan",
             [

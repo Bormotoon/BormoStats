@@ -9,7 +9,7 @@ from app.sql.loader import load_sql
 from app.utils.celery_helpers import shared_task
 from app.utils.locking import LockNotAcquiredError
 from app.utils.rebuilds import LOGGER as REBUILD_LOGGER
-from app.utils.rebuilds import rebuild_task_scope
+from app.utils.rebuilds import atomic_replace_partitions, rebuild_task_scope
 from app.utils.runtime import get_ch_client, get_redis_client, log_task_run, new_run_context
 
 _TRANSFORMS_DIR = Path(__file__).resolve().parents[1] / "sql" / "transforms"
@@ -51,46 +51,65 @@ def _run_transform(days: int, task_name: str) -> dict[str, int | str]:
             task_lock_source=task_name.rsplit(".", maxsplit=1)[-1],
         ):
             ads_days = max(days, 60)
-            # a separate SET is lost between HTTP requests (no session), so every delete
-            # carries the setting itself and finishes before the rows are re-inserted
-            for table_name, day_column in STG_REBUILD_TABLES:
-                client.command(
-                    _window_delete(table_name, day_column),
-                    parameters={"days": days},
-                    settings=SYNC_MUTATION,
-                )
-            for table_name, day_column in STG_LONG_REBUILD_TABLES:
-                client.command(
-                    _window_delete(table_name, day_column),
-                    parameters={"days": ads_days},
-                    settings=SYNC_MUTATION,
-                )
-            client.command(_load("wb_sales_to_stg.sql"), parameters={"days": days})
-            client.command(_load("wb_orders_to_stg.sql"), parameters={"days": days})
-            client.command(_load("wb_stocks_to_stg.sql"), parameters={"days": days})
-            client.command(_load("wb_funnel_to_stg.sql"), parameters={"days": days})
-            client.command(_load("wb_ads_to_stg.sql"), parameters={"days": ads_days})
-            client.command(_load("ozon_sales_to_stg.sql"), parameters={"days": days})
-            client.command(_load("ozon_orders_to_stg.sql"), parameters={"days": days})
-            client.command(_load("ozon_stocks_to_stg.sql"), parameters={"days": days})
-            client.command(_load("ozon_ads_to_stg.sql"), parameters={"days": ads_days})
-            client.command(_load("ozon_finance_to_stg.sql"), parameters={"days": ads_days})
-            for ym_transform in (
-                "ym_orders_to_stg.sql",
-                "ym_sales_to_stg.sql",
-                "ym_stocks_to_stg.sql",
-                "ym_funnel_to_stg.sql",
-                "ym_ads_to_stg.sql",
-                "ym_finance_to_stg.sql",
-            ):
-                client.command(
-                    _load(ym_transform),
-                    parameters={
-                        "days": ads_days
-                        if ym_transform in {"ym_ads_to_stg.sql", "ym_finance_to_stg.sql"}
-                        else days
-                    },
-                )
+            # DATA-02: atomic partition replacement via staging tables (no pre-delete torn reads)
+            atomic_replace_partitions(
+                client,
+                "stg_sales",
+                [
+                    _load("wb_sales_to_stg.sql"),
+                    _load("ozon_sales_to_stg.sql"),
+                    _load("ym_sales_to_stg.sql"),
+                ],
+                days=days,
+            )
+            atomic_replace_partitions(
+                client,
+                "stg_orders",
+                [
+                    _load("wb_orders_to_stg.sql"),
+                    _load("ozon_orders_to_stg.sql"),
+                    _load("ym_orders_to_stg.sql"),
+                ],
+                days=days,
+            )
+            atomic_replace_partitions(
+                client,
+                "stg_stocks",
+                [
+                    _load("wb_stocks_to_stg.sql"),
+                    _load("ozon_stocks_to_stg.sql"),
+                    _load("ym_stocks_to_stg.sql"),
+                ],
+                days=days,
+            )
+            atomic_replace_partitions(
+                client,
+                "stg_funnel_daily",
+                [
+                    _load("wb_funnel_to_stg.sql"),
+                    _load("ym_funnel_to_stg.sql"),
+                ],
+                days=days,
+            )
+            atomic_replace_partitions(
+                client,
+                "stg_ads_daily",
+                [
+                    _load("wb_ads_to_stg.sql"),
+                    _load("ozon_ads_to_stg.sql"),
+                    _load("ym_ads_to_stg.sql"),
+                ],
+                days=ads_days,
+            )
+            atomic_replace_partitions(
+                client,
+                "stg_finance_ops",
+                [
+                    _load("ozon_finance_to_stg.sql"),
+                    _load("ym_finance_to_stg.sql"),
+                ],
+                days=ads_days,
+            )
             client.command(_load("sync_dim_product_wb.sql"), parameters={"days": max(days, 30)})
             client.command(_load("sync_dim_product_ozon.sql"), parameters={"days": max(days, 30)})
             client.command(_load("sync_dim_product_ym.sql"))

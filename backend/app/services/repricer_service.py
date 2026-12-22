@@ -117,7 +117,9 @@ class RepricerService:
         if existing is None:
             return None
         check_fallback(existing.marketplace, data.no_discount_fallback)
-        now = utc_now()
+        from common.dates_msk import next_updated_at
+
+        now = next_updated_at(existing.updated_at)
         rule = existing.model_copy(
             update={
                 **data.model_dump(exclude_none=True),

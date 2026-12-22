@@ -102,7 +102,9 @@ class PimService:
         existing = self.get_brand(brand_id)
         if existing is None:
             return None
-        now = utc_now()
+        from common.dates_msk import next_updated_at
+
+        now = next_updated_at(existing.updated_at)
         brand = existing.model_copy(
             update={
                 **data.model_dump(exclude_none=True),
@@ -168,7 +170,9 @@ class PimService:
         existing = self.get_category(category_id)
         if existing is None:
             return None
-        now = utc_now()
+        from common.dates_msk import next_updated_at
+
+        now = next_updated_at(existing.updated_at)
         name = data.name or existing.name
         parent_id = data.parent_id if data.parent_id is not None else existing.parent_id
         category = existing.model_copy(

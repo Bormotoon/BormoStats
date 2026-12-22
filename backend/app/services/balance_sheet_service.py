@@ -190,10 +190,15 @@ class BalanceSheetService:
         *,
         settings: dict[str, Any] | None = None,
     ) -> list[dict[str, Any]]:
+        from app.db.ch import is_ch_schema_missing_error
+
         try:
             return self._query_named(sql, parameters=parameters, settings=settings)
-        except Exception:
-            LOGGER.debug("balance_optional_query_failed", sql=sql[:80], exc_info=True)
+        except Exception as exc:
+            if not is_ch_schema_missing_error(exc):
+                LOGGER.warning("balance_query_failed", sql=sql[:80], error=str(exc))
+                raise
+            LOGGER.debug("balance_optional_query_skipped", sql=sql[:80], error=str(exc))
             return []
 
     def _table_exists(self, table_name: str) -> bool:

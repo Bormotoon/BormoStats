@@ -65,7 +65,7 @@ FROM
     operation_id,
     payload,
     ingested_at,
-    toDate(JSONExtractString(payload, 'date')) AS accrual_day,
+    toDate(JSONExtractString(payload, 'date'), 'Europe/Moscow') AS accrual_day,
     arrayJoin(JSONExtractArrayRaw(JSONExtractRaw(payload, 'posting'), 'products')) AS product,
     JSONExtractUInt(product, 'sku') AS sku,
     toInt64(greatest(JSONExtractUInt(product, 'quantity'), 1)) AS quantity,
