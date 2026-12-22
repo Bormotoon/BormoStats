@@ -150,3 +150,12 @@ groups:
         annotations:
           summary: Marketplace bid/price change failed
           description: "{{ $labels.source }} failed to apply changes on the marketplace (see sys_marketplace_actions)."
+
+      - alert: ZeroFinanceWithSales
+        expr: data_quality_check_failures{check="zero_finance_with_sales"} > 0
+        for: 30m
+        labels:
+          severity: warning
+        annotations:
+          summary: Sales present yesterday with zero finance accruals
+          description: "At least one active WB/Ozon/YM account has sales_qty > 0 and net_accrued == 0 for yesterday."

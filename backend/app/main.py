@@ -23,6 +23,7 @@ from app.api.v1 import (
     bridge,
     cashflow,
     costs,
+    dashboard,
     economics,
     exports,
     extension,
@@ -120,6 +121,7 @@ API_ROUTERS = (
     supplies,
     cashflow,
     balance,
+    dashboard,
 )
 
 

@@ -61,6 +61,7 @@ def evaluate_data_quality(
         _check_duplicate_grains,
         _check_impossible_timestamps,
         _check_invalid_values,
+        _check_zero_finance_with_sales,
     ):
         issue = check(client)
         if issue is not None:
@@ -333,6 +334,60 @@ def _check_invalid_values(client: clickhouse_connect.driver.Client) -> DataQuali
         summary="negative or impossible aggregate values were detected",
         failures=len(samples),
         samples=samples[:MAX_SAMPLE_ROWS],
+    )
+
+
+def _check_zero_finance_with_sales(
+    client: clickhouse_connect.driver.Client,
+) -> DataQualityIssue | None:
+    """IMP-02: flag closed yesterday with positive sales but zero net_accrued across wb/ozon/ym."""
+    try:
+        rows = _query_dicts(
+            client,
+            """
+            SELECT
+              s.marketplace AS marketplace,
+              s.account_id AS account_id,
+              sum(s.qty) AS sales_qty,
+              ifNull(any(f.net_accrued), 0) AS net_accrued,
+              ifNull(any(f.commission), 0) AS commission
+            FROM mrt_sales_daily AS s FINAL
+            LEFT JOIN (
+              SELECT
+                marketplace, account_id,
+                sum(net_accrued) AS net_accrued,
+                sum(commission) AS commission
+              FROM mrt_finance_daily FINAL
+              WHERE day = toDate(now(), 'Europe/Moscow') - 1
+              GROUP BY marketplace, account_id
+            ) AS f
+              ON s.marketplace = f.marketplace AND s.account_id = f.account_id
+            WHERE s.day = toDate(now(), 'Europe/Moscow') - 1
+              AND s.marketplace IN ('wb', 'ozon', 'ym')
+            GROUP BY s.marketplace, s.account_id
+            HAVING sales_qty > 0 AND net_accrued = 0
+            LIMIT 20
+            """,
+        )
+    except Exception:
+        return None
+    if not rows:
+        return None
+    samples = [
+        {
+            "marketplace": r["marketplace"],
+            "account_id": r["account_id"],
+            "sales_qty": int(r["sales_qty"] or 0),
+            "net_accrued": float(r["net_accrued"] or 0),
+            "commission": float(r["commission"] or 0),
+        }
+        for r in rows[:MAX_SAMPLE_ROWS]
+    ]
+    return DataQualityIssue(
+        check="zero_finance_with_sales",
+        summary=f"{len(rows)} active account(s) have sales yesterday with zero net_accrued",
+        failures=len(rows),
+        samples=samples,
     )
 
 
