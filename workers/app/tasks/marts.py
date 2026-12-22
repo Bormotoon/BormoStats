@@ -100,13 +100,16 @@ def _run_marts(days: int, task_name: str) -> dict[str, str | int]:
             )
             client.command(_load("mrt_pnl_monthly.sql"), parameters={"days": days})
             client.command(_load("mrt_pnl_monthly_expenses.sql"), parameters={"days": days})
-            # a snapshot of today's classes, read by the ABC/XYZ page and the insights; earlier
-            # days are the class history and cannot be rebuilt, so only today is replaced
+            # DATA-02: insert new snapshot before removing older same-day rows so readers
+            # never observe an empty ABC/XYZ table during rebuild.
+            abc_built_at = datetime.now(UTC).replace(microsecond=0)
+            client.command(_load("mrt_abc_xyz_daily.sql"))
             client.command(
-                f"ALTER TABLE mrt_abc_xyz_analysis DELETE WHERE day = {MOSCOW_TODAY}",
+                f"ALTER TABLE mrt_abc_xyz_analysis DELETE WHERE day = {MOSCOW_TODAY}"
+                " AND updated_at < {built_at:DateTime}",
+                parameters={"built_at": abc_built_at},
                 settings=SYNC_MUTATION,
             )
-            client.command(_load("mrt_abc_xyz_daily.sql"))
             _build_price_current(client)
         # The API caches mart reads; drop them now that fresh rows are in place.
         bump_generation(redis_client)

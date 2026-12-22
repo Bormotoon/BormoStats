@@ -5,7 +5,7 @@
 --   returns_qty  units returned, positive
 -- stg_sales holds returns with a negative qty.
 INSERT INTO mrt_sales_daily
-(day, marketplace, account_id, product_id, fulfillment_model, qty, revenue, buyer_revenue, payout, has_unconfirmed_payout, returns_qty, updated_at)
+(day, marketplace, account_id, product_id, fulfillment_model, qty, revenue, buyer_revenue, payout, has_unconfirmed_payout, returns_qty, returns_rub, updated_at)
 SELECT
   s.day,
   s.marketplace,
@@ -26,6 +26,7 @@ SELECT
   ) AS payout,
   toUInt8(countIf(s.payout IS NULL OR position(s.meta_json, '"payout_estimated":true') > 0) > 0) AS has_unconfirmed_payout,
   -sumIf(s.qty, s.is_return = 1) AS returns_qty,
+  -sumIf(s.price_gross * s.qty, s.is_return = 1) AS returns_rub,
   now() AS updated_at
 FROM stg_sales s FINAL
 WHERE s.day >= toDate(now(), 'Europe/Moscow') - %(days)s

@@ -8,7 +8,7 @@ import re
 import uuid
 import xml.etree.ElementTree as ET
 import zipfile
-from datetime import date, datetime, timedelta
+from datetime import date, datetime
 from typing import Any
 
 from app.db.ch import insert_values_sql, utc_now
@@ -156,14 +156,9 @@ def _to_date(value: Any) -> date:
 
 
 def _next_updated_at(existing_updated_at: datetime | None) -> datetime:
-    now = utc_now()
-    if existing_updated_at is not None:
-        base = existing_updated_at.replace(microsecond=0)
-        if base.tzinfo is None and now.tzinfo is not None:
-            base = base.replace(tzinfo=now.tzinfo)
-        if now <= base:
-            return base + timedelta(seconds=1)
-    return now
+    from common.dates_msk import next_updated_at
+
+    return next_updated_at(existing_updated_at)
 
 
 def _row_to_adjustment(r: dict[str, Any]) -> SkuAdjustmentItem:

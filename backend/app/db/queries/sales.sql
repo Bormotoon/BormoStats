@@ -18,6 +18,7 @@ SELECT
   sum(s.qty) AS qty,
   sum(s.revenue) AS revenue,
   sum(s.returns_qty) AS returns_qty,
+  sum(s.returns_rub) AS returns_rub,
   if(
     countIf(s.payout IS NOT NULL) > 0,
     sumIf(s.payout, s.payout IS NOT NULL),

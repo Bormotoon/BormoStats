@@ -51,8 +51,9 @@ export default function Sales() {
     <div className="space-y-4">
       {filterBar}
       {rows.some((row) => row.marketplace === "ym") && <p className="text-sm text-[var(--color-on-surface-variant)]">{t("sales.ymPayoutNotice")}</p>}
-      <div data-tour="summary" className="grid grid-cols-2 md:grid-cols-4 gap-3">
+      <div data-tour="summary" className="grid grid-cols-2 md:grid-cols-5 gap-3">
         <MetricCard label={t("sales.revenue")} value={moneyFmt(sum(rows, "revenue"))} subvalue={`${t("sales.revenueHint")}, ${period}`} accent="success" />
+        <MetricCard label={t("sales.netRevenue")} value={moneyFmt(sum(rows, "revenue") - sum(rows, "returns_rub"))} subvalue={`${t("sales.netRevenueHint")}, ${period}`} accent="success" />
         <MetricCard label={t("sales.qty")} value={`${numberFmt(sum(rows, "qty"))} шт`} subvalue={`${t("sales.qtyHint")} ${period}`} />
         <MetricCard label={t("sales.returns")} value={`${numberFmt(sum(rows, "returns_qty"))} шт`} subvalue={`${t("sales.returnsHint")} ${period}`} accent="warning" />
         <MetricCard label={t("sales.payout")} value={payoutDisplay} subvalue={payoutAnyNull ? `Неполные данные об удержаниях; ${period}` : `${t("sales.payoutHint")}; ${period}`} />

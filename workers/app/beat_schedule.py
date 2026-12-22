@@ -116,6 +116,27 @@ beat_schedule = {
         "task": "tasks.wb_collect.wb_finance_report",
         "schedule": crontab(minute="17"),
     },
+    # API-02: nightly deep finance resync (45 days) for all 3 marketplaces (wb, ozon, ym)
+    "wb_finance_deep_resync": {
+        "task": "tasks.wb_collect.wb_finance_report_backfill_days",
+        "schedule": crontab(minute="15", hour="3"),
+        "kwargs": {"days": 45},
+    },
+    "ozon_finance_deep_resync": {
+        "task": "tasks.ozon_collect.ozon_finance_backfill_days",
+        "schedule": crontab(minute="35", hour="3"),
+        "kwargs": {"days": 45},
+    },
+    "ozon_finance_balance_deep_resync": {
+        "task": "tasks.ozon_collect.ozon_finance_balance_backfill_days",
+        "schedule": crontab(minute="45", hour="3"),
+        "kwargs": {"days": 45},
+    },
+    "ym_finance_deep_resync": {
+        "task": "tasks.ym_collect.ym_finance_backfill_days",
+        "schedule": crontab(minute="55", hour="3"),
+        "kwargs": {"days": 45},
+    },
     "wb_balance_snapshot": {
         "task": "tasks.wb_collect.wb_balance_snapshot",
         "schedule": crontab(minute="19"),

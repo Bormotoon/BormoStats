@@ -34,12 +34,13 @@ export default function Dashboard() {
     health: null,
     ready: null,
     pnl: null,
+    failedWidgets: [],
     error: "",
   });
 
   useEffect(() => {
     let cancelled = false;
-    setState((s) => ({ ...s, loading: true, error: "" }));
+    setState((s) => ({ ...s, loading: true, failedWidgets: [], error: "" }));
 
     const get = (key, def) => searchParams.get(key) || def;
     const dateFrom = get("dateFrom", isoDay(DEFAULT_DATE_FROM_OFFSET));
@@ -56,15 +57,21 @@ export default function Dashboard() {
       limit: Number(limit),
     };
     const paramsNd = { marketplace, account_id: accountId, limit: Number(limit) };
+    const failed = [];
+    const track = (name, promise, fallback) =>
+      promise.catch(() => {
+        failed.push(name);
+        return fallback;
+      });
 
     Promise.all([
-      requestAll("/api/v1/sales/daily", { query: params }).then((r) => r.items || []).catch(() => []),
-      requestAll("/api/v1/ads/daily", { query: params }).then((r) => r.items || []).catch(() => []),
-      requestAll("/api/v1/stocks/current", { query: { ...paramsNd, as_of: dateTo } }).then((r) => r.items || []).catch(() => []),
-      request("/api/v1/kpis", { query: paramsNd }).then((r) => r || []).catch(() => []),
-      request("/api/v1/insights/tasks", { query: { status: "open" }, admin: true }).then((r) => r || []).catch(() => []),
-      requestAll("/api/v1/finance/daily", { query: params }).then((r) => r.items || []).catch(() => []),
-      requestAll("/api/v1/finance/balance", { query: { ...paramsNd, as_of: dateTo } }).then((r) => r.items || []).catch(() => []),
+      track("sales", requestAll("/api/v1/sales/daily", { query: params }).then((r) => r.items || []), []),
+      track("ads", requestAll("/api/v1/ads/daily", { query: params }).then((r) => r.items || []), []),
+      track("stocks", requestAll("/api/v1/stocks/current", { query: { ...paramsNd, as_of: dateTo } }).then((r) => r.items || []), []),
+      track("kpis", request("/api/v1/kpis", { query: paramsNd }).then((r) => (Array.isArray(r) ? r : r?.items || [])), []),
+      track("tasks", request("/api/v1/insights/tasks", { query: { status: "open" }, admin: true }).then((r) => (Array.isArray(r) ? r : r?.items || [])), []),
+      track("finance", requestAll("/api/v1/finance/daily", { query: params }).then((r) => r.items || []), []),
+      track("balance", requestAll("/api/v1/finance/balance", { query: { ...paramsNd, as_of: dateTo } }).then((r) => r.items || []), []),
       request("/health/live").catch(() => null),
       request("/health/ready").catch(() => null),
       safeCall(() => request("/api/v1/pnl/daily", { query: params, admin: true })),
@@ -82,6 +89,7 @@ export default function Dashboard() {
           health,
           ready,
           pnl: pnlRes.ok ? pnlRes.data : null,
+          failedWidgets: failed,
           error: "",
         });
       }
@@ -168,6 +176,14 @@ export default function Dashboard() {
 
   return (
     <div className="space-y-4">
+      {state.failedWidgets?.length > 0 && (
+        <div
+          role="alert"
+          className="rounded-xl border border-amber-300 bg-amber-50 px-3 py-2 text-xs text-amber-900"
+        >
+          Не удалось загрузить виджеты: {state.failedWidgets.join(", ")}. Показаны только доступные данные.
+        </div>
+      )}
       {tasks.length > 0 && (
         <section className="md3-card-elevated p-4">
           <h3 data-tour="tasks" className="text-sm font-semibold text-[var(--color-on-surface)] mb-3 flex items-center gap-2">

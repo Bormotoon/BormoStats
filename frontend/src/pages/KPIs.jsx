@@ -48,11 +48,13 @@ export default function KPIs() {
       <div data-tour="csv" className="flex justify-end">
         <ExportButton dataset="kpis" filters={filters} includeDates={false} />
       </div>
-      <div data-tour="summary" className="grid grid-cols-2 md:grid-cols-5 gap-3">
-        <MetricCard label={t("kpis.revenue30d")} value={moneyFmt(sum(rows, "revenue_30d"))} accent="success" className="col-span-2" />
+      <div data-tour="summary" className="grid grid-cols-2 md:grid-cols-6 gap-3">
+        <MetricCard label={t("kpis.revenue30d")} value={moneyFmt(sum(rows, "revenue_30d"))} accent="success" />
+        <MetricCard label={t("kpis.netRevenue30d")} value={moneyFmt(sum(rows, "net_revenue_30d") || (sum(rows, "revenue_30d") - sum(rows, "returns_rub_30d")))} accent="success" />
         <MetricCard label={t("kpis.qty30d")} value={numberFmt(sum(rows, "qty_30d"))} />
         <MetricCard label={t("kpis.returns30d")} value={numberFmt(sum(rows, "returns_30d"))} accent="warning" />
         <MetricCard label={t("kpis.adsCost30d")} value={moneyFmt(sum(rows, "cost_30d"))} accent="error" />
+        <MetricCard label={t("kpis.acos30d")} value={percentFmt((sum(rows, "net_revenue_30d") || (sum(rows, "revenue_30d") - sum(rows, "returns_rub_30d"))) > 0 ? sum(rows, "cost_30d") / (sum(rows, "net_revenue_30d") || (sum(rows, "revenue_30d") - sum(rows, "returns_rub_30d"))) : 0)} />
       </div>
 
       <div className="grid grid-cols-1 lg:grid-cols-4 gap-3">
@@ -64,7 +66,7 @@ export default function KPIs() {
 
       <section className="md3-card-elevated p-4">
         <h3 data-tour="kpis" className="text-sm font-semibold text-[var(--color-on-surface)] mb-3">{t("kpis.kpi30d")}</h3>
-        <DataTable rows={rows} preferredColumns={["marketplace", "account_id", "revenue_30d", "qty_30d", "returns_30d", "cost_30d", "acos_30d"]} />
+        <DataTable rows={rows} preferredColumns={["marketplace", "account_id", "revenue_30d", "returns_rub_30d", "net_revenue_30d", "qty_30d", "returns_30d", "cost_30d", "acos_30d"]} />
       </section>
     </div>
   );

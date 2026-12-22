@@ -29,7 +29,7 @@ def get_watermark(
         SELECT watermark_ts
         FROM sys_watermarks
         WHERE source = %(source)s AND account_id = %(account_id)s
-        ORDER BY updated_at DESC
+        ORDER BY updated_at DESC, watermark_ts DESC
         LIMIT 1
         """,
         parameters={"source": source, "account_id": account_id},
