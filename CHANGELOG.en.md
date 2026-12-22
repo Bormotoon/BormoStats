@@ -20,11 +20,11 @@ All notable changes to this project are documented here. The project follows
 - **`CODE-01`:** added thread-safe `ThreadLocalChClient` sharing one `urllib3.PoolManager` in `backend/app/db/ch.py` and `backend/app/core/deps.py`.
 - **`CODE-02`:** fixed TDZ `ReferenceError: taxDisabled` in `frontend/src/pages/Economics.jsx`.
 - **`DATA-01` / `IMP-03`:** added `common/dates_msk.py` (`MOSCOW_TZ`, `moscow_today`, `to_moscow_date`, `parse_wb_moscow_ts`, `next_updated_at`); eliminated WB `-1` day shifts and `+3h` watermark jumps.
-- **`DATA-03`:** added explicit `'Europe/Moscow'` to all SQL `toDate(...)` calls (`ozon_finance_to_stg.sql`, `mrt_competitor_*.sql`, `serp_to_mrt.sql`).
+- **`DATA-03`:** added explicit `'Europe/Moscow'` to all SQL `toDate(...)` calls (`ozon_finance_to_stg.sql`, `ozon_sales_to_stg.sql`, `mrt_competitor_*.sql`, `serp_to_mrt.sql`).
 - **`FIN-01`:** unified ad accounting invariant across `wb`, `ozon`, `ym` in `mrt_pnl_monthly.sql`, `DailyPnlService`, and `PnL.jsx` (`ads_in_accrued_rub`, `ads_unaccounted_rub`, `gross_profit_rub`, `operating_profit_rub`).
 - **`FIN-02`:** fixed `ad_direct_in_f` sign convention in `common/article_economics.py`.
-- **`FIN-03` / `FIN-04`:** added `ev.account_id` to `sku_token`, restored value conservation in `weighted_avg` (including returns), excluded `in_transit` batches, and added chronological FIFO/WA replay from `min(batch_date)` in `PnlService` and `DailyPnlService`.
-- **`FIN-05`:** added `ASOF LEFT JOIN dim_offer_cost_history FINAL` by `(organization_id, offer_id)` and `day >= effective_day` in `mrt_profit_daily.sql` and `mrt_pnl_monthly.sql`.
+- **`FIN-03` / `FIN-04`:** added `ev.account_id` to `sku_token`, restored value conservation in `weighted_avg` (including returns), excluded `in_transit` batches, and added chronological FIFO/WA replay from `min(batch_date)` in `PnlService`, `DailyPnlService`, and `ArticleEconomicsService`.
+- **`FIN-05`:** added `ASOF LEFT JOIN dim_offer_cost_history FINAL` by `(organization_id, offer_id)` and `day >= effective_day` in `mrt_profit_daily.sql` and `mrt_pnl_monthly.sql`; wired historical `on_day` cost lookup into `ozon_cis_service.py` and `ArticleEconomicsService`.
 - **`FIN-06`:** included EAEU/CIS buyouts (`buyer_cis`) in Ozon tax base in `PnlService` and `DailyPnlService`.
 - **`FIN-07`:** supported WB sales/return storno rows, `qty=0`, and `snake_case` payloads in `collectors/wb/parsers.py`, `common/article_economics.py`, `PnlService`, and `DailyPnlService`.
 - **`FIN-08`:** added `frontend/src/utils/taxCalc.js` (1% contribution deduction over 300k RUB with Art. 430 NK RF caps and employee toggle), switched `Taxes.jsx` to `/api/v1/pnl/daily` for sub-month ranges, and added RU/EN i18n keys.
@@ -35,15 +35,15 @@ All notable changes to this project are documented here. The project follows
 - **`FIN-13`:** fixed closed-day pacing in `common/rnp_math.py`; `bidder.py` and `bidder_service.py` now evaluate pacing against closed `yesterday`.
 - **`FIN-14`:** guarded `UInt32` quantities in `mrt_profit_daily.sql` and switched `bal_remainder` to `FULL OUTER JOIN` in `mrt_finance_daily_ozon.sql`.
 - **`FIN-15`:** included financing interest payouts in `pnl_dds_bridge` (`balance_sheet_service.py`), exposed `excluded_loan_interest_rub` in `DailyPnlService`, and rendered a notice banner in `PnL.jsx`.
-- **`DATA-02` / `DATA-04` / `DATA-05` / `DATA-06`:** atomic insert-then-delete snapshot rebuild for `mrt_abc_xyz_analysis`, added `FINAL` to `mrt_competitor_*.sql`/`serp_to_mrt.sql`, added `watermark_ts DESC` tie-breaker in `watermarks.py`, deduplicated `_next_updated_at` via `common.dates_msk.next_updated_at`.
-- **`API-02` / `API-03`:** scheduled nightly 45-day deep finance resync for `wb`, `ozon`, and `ym` in `beat_schedule.py`; added per-account circuit-breaker in `bidder.py` and `repricer.py`.
-- **`CODE-03` / `CODE-04`:** fixed `/api/v1/kpis` (`r.items`) unpacking and `failedWidgets` alert in `Dashboard.jsx`; exposed `returns_rub`, `net_revenue_30d`, and net-revenue `acos_30d` in `mrt_sales_daily.sql`, `v_kpi_sales_30d`, `kpis.sql`, `sales.sql`, `KPIs.jsx`, and `Sales.jsx`.
+- **`DATA-02` / `DATA-04` / `DATA-05` / `DATA-06`:** removed pre-delete from all `transforms.py` and `marts.py` rebuilds in favor of atomic partition swaps via staging tables (`atomic_replace_partitions` extending to `toStartOfMonth(...)`) and insert-then-delete for snapshots (`mrt_abc_xyz_analysis`, `mrt_supply_planning_daily`); added `FINAL` to `mrt_competitor_*.sql`/`serp_to_mrt.sql`; added `watermark_ts DESC` tie-breaker in `watermarks.py`; wired `common.dates_msk.next_updated_at` across all 10 mutable backend services (`rnp`, `pnl`, `pim`, `repricer`, `organization`, `bidder`, `notes`, `adjustments`, `cashflow`, `supply_batch`).
+- **`API-01` / `API-02` / `API-03`:** grouped WB minus-phrases per `(marketplace, account_id, campaign_id)` and guarded `_load_turnover_days` against empty stock snapshots (`row_cnt == 0`) in `bidder.py`; scheduled nightly 45-day deep finance resync for `wb`, `ozon`, and `ym` in `beat_schedule.py`; extracted shared `AccountCircuitBreaker` in `marketplace_actions.py` (immediate trip on HTTP `401`/`403` and 3 consecutive `429`/`5xx` failures) for `bidder.py` and `repricer.py`.
+- **`CODE-03` / `CODE-04`:** added `is_ch_schema_missing_error()` in `backend/app/db/ch.py` so `BalanceSheetService` and `RnpService` only suppress missing optional tables/columns (`UNKNOWN_TABLE`) while propagating DB/network outages instead of silent `0 RUB`; fixed `/api/v1/kpis` (`r.items`) unpacking and `failedWidgets` alert in `Dashboard.jsx`; exposed `returns_rub`, `net_revenue_30d`, and net-revenue `acos_30d` in `mrt_sales_daily.sql`, `v_kpi_sales_30d`, `kpis.sql`, `sales.sql`, `KPIs.jsx`, and `Sales.jsx`.
 
 ### Added
 
-- **`IMP-01`:** added Golden Ledger invariant suite `tests/unit/test_financial_invariants.py` (`fifo`/`weighted_avg` value conservation, `in_transit` exclusion, multi-account isolation, `allocate_amount`).
-- **`IMP-02`:** added `zero_finance_with_sales` check in `workers/app/utils/data_quality.py` and `ZeroFinanceWithSales` alert in `infra/monitoring/prometheus/alerts.yml`.
-- **`IMP-05`:** added composite `GET /api/v1/dashboard/summary` endpoint (`backend/app/api/v1/dashboard.py`).
+- **`IMP-01`:** added Golden Ledger invariant suite `tests/unit/test_financial_invariants.py` (`fifo`/`weighted_avg` value conservation, `date_from` invariance, historical CIS cost, `in_transit` exclusion, multi-account isolation, `allocate_amount`, `is_ch_schema_missing_error`, `next_updated_at`) plus worker tests for `atomic_replace_partitions`, `AccountCircuitBreaker`, and `_load_turnover_days` in `tests/worker_suite/test_marts_cache.py`.
+- **`IMP-02`:** added `zero_finance_with_sales` check in `workers/app/utils/data_quality.py`, `ZeroFinanceWithSales` alert in `infra/monitoring/prometheus/alerts.yml`, and rule unit test in `alerts.test.yml`.
+- **`IMP-05`:** added composite `GET /api/v1/dashboard/summary` endpoint (`backend/app/api/v1/dashboard.py`) and wired it into `frontend/src/pages/Dashboard.jsx` with automatic fallback.
 - **`TECH-XLSX`:** extracted shared stdlib XLSX writer into `common/xlsx_writer.py` (removing ~28 KB of duplication across 6 services).
 
 ### Migrations

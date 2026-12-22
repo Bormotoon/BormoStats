@@ -21,11 +21,11 @@
 - **`CODE-01`:** добавлен потокобезопасный `ThreadLocalChClient` поверх общего `urllib3.PoolManager` в `backend/app/db/ch.py` и `backend/app/core/deps.py`.
 - **`CODE-02`:** исправлена TDZ-ошибка `ReferenceError: taxDisabled` в `frontend/src/pages/Economics.jsx`.
 - **`DATA-01` / `IMP-03`:** добавлен модуль `common/dates_msk.py` (`MOSCOW_TZ`, `moscow_today`, `to_moscow_date`, `parse_wb_moscow_ts`, `next_updated_at`); устранены сдвиги дат WB на `-1` день и `+3 ч` скачки watermark.
-- **`DATA-03`:** добавлен явный `'Europe/Moscow'` во всех SQL `toDate(...)` (`ozon_finance_to_stg.sql`, `mrt_competitor_*.sql`, `serp_to_mrt.sql`).
+- **`DATA-03`:** добавлен явный `'Europe/Moscow'` во всех SQL `toDate(...)` (`ozon_finance_to_stg.sql`, `ozon_sales_to_stg.sql`, `mrt_competitor_*.sql`, `serp_to_mrt.sql`).
 - **`FIN-01`:** внедрён единый инвариант учёта рекламы для `wb`, `ozon`, `ym` в `mrt_pnl_monthly.sql`, `DailyPnlService` и `PnL.jsx` (`ads_in_accrued_rub`, `ads_unaccounted_rub`, `gross_profit_rub`, `operating_profit_rub`).
 - **`FIN-02`:** исправлен знак `ad_direct_in_f` в `common/article_economics.py`.
-- **`FIN-03` / `FIN-04`:** в `common/cogs_resolver.py` добавлен `ev.account_id` в `sku_token`, восстановлен закон сохранения стоимости для `weighted_avg` (в т.ч. при возвратах), исключены партии `in_transit`, добавлен хронологический replay FIFO/WA от `min(batch_date)` в `PnlService` и `DailyPnlService`.
-- **`FIN-05`:** добавлен `ASOF LEFT JOIN dim_offer_cost_history FINAL` по `(organization_id, offer_id)` и `day >= effective_day` в `mrt_profit_daily.sql` и `mrt_pnl_monthly.sql`.
+- **`FIN-03` / `FIN-04`:** в `common/cogs_resolver.py` добавлен `ev.account_id` в `sku_token`, восстановлен закон сохранения стоимости для `weighted_avg` (в т.ч. при возвратах), исключены партии `in_transit`, добавлен хронологический replay FIFO/WA от `min(batch_date)` в `PnlService`, `DailyPnlService` и `ArticleEconomicsService`.
+- **`FIN-05`:** добавлен `ASOF LEFT JOIN dim_offer_cost_history FINAL` по `(organization_id, offer_id)` и `day >= effective_day` в `mrt_profit_daily.sql` и `mrt_pnl_monthly.sql`; подключена историческая себестоимость по `on_day` в `ozon_cis_service.py` и `ArticleEconomicsService`.
 - **`FIN-06`:** выкупы ЕАЭС/СНГ (`buyer_cis`) включены в налоговую базу Ozon в `PnlService` и `DailyPnlService`.
 - **`FIN-07`:** поддержаны `Сторно продаж`, `Сторно возвратов`, `qty=0` и `snake_case` payload в `collectors/wb/parsers.py`, `common/article_economics.py`, `PnlService` и `DailyPnlService`.
 - **`FIN-08`:** добавлен `frontend/src/utils/taxCalc.js` (вычет взносов 1% свыше 300 000 ₽ с лимитом ст. 430 НК РФ, переключатель «ИП с сотрудниками»), в `Taxes.jsx` подключён `/api/v1/pnl/daily` для подмесячных диапазонов и RU/EN переводы.
@@ -36,15 +36,15 @@
 - **`FIN-13`:** исправлен расчёт закрытых дней в `common/rnp_math.py`; `bidder.py` и `bidder_service.py` передают закрытый день `yesterday` в `compute_pacing`.
 - **`FIN-14`:** защита от `UInt32`-переполнения в `mrt_profit_daily.sql` и `FULL OUTER JOIN` в `mrt_finance_daily_ozon.sql`.
 - **`FIN-15`:** учтены процентные выплаты в `pnl_dds_bridge` (`balance_sheet_service.py`), добавлен `excluded_loan_interest_rub` в `DailyPnlService` и баннер в `PnL.jsx`.
-- **`DATA-02` / `DATA-04` / `DATA-05` / `DATA-06`:** атомарная замена снимка `mrt_abc_xyz_analysis` (insert-then-delete), добавлен `FINAL` в `mrt_competitor_*.sql`/`serp_to_mrt.sql`, `ORDER BY updated_at DESC, watermark_ts DESC` в `watermarks.py`, дедупликация `_next_updated_at` через `common.dates_msk.next_updated_at`.
-- **`API-02` / `API-03`:** ночной глубокий ресинк финансов (45 дн.) для `wb`, `ozon`, `ym` в `beat_schedule.py`; per-account circuit-breaker в `bidder.py` и `repricer.py`.
-- **`CODE-03` / `CODE-04`:** исправлена распаковка `/api/v1/kpis` (`r.items`) и баннер `failedWidgets` в `Dashboard.jsx`; добавлены `returns_rub`, `net_revenue_30d`, `acos_30d` (от чистой выручки) в `mrt_sales_daily.sql`, `v_kpi_sales_30d`, `kpis.sql`, `sales.sql`, `KPIs.jsx` и `Sales.jsx`.
+- **`DATA-02` / `DATA-04` / `DATA-05` / `DATA-06`:** убран pre-delete во всех пересборках `transforms.py` и `marts.py` — внедрена атомарная публикация партиций через staging-таблицы (`atomic_replace_partitions` с расширением окна до начала месяца `toStartOfMonth(...)`) и insert-then-delete для снимков (`mrt_abc_xyz_analysis`, `mrt_supply_planning_daily`); добавлен `FINAL` в `mrt_competitor_*.sql`/`serp_to_mrt.sql`; `ORDER BY updated_at DESC, watermark_ts DESC` в `watermarks.py`; единый `common.dates_msk.next_updated_at` внедрён во все 10 мутабельных сервисов (`rnp`, `pnl`, `pim`, `repricer`, `organization`, `bidder`, `notes`, `adjustments`, `cashflow`, `supply_batch`).
+- **`API-01` / `API-02` / `API-03`:** в `bidder.py` добавлена группировка минус-фраз по `(marketplace, account_id, campaign_id)` и защита `_load_turnover_days` от ложной автопаузы при пустом снимке остатков (`row_cnt == 0`); ночной глубокий ресинк финансов (45 дн.) для `wb`, `ozon`, `ym` в `beat_schedule.py`; вынесен единый `AccountCircuitBreaker` в `marketplace_actions.py` (мгновенное открытие на HTTP `401`/`403` и после 3 подряд сбоев `429`/`5xx`) для `bidder.py` и `repricer.py`.
+- **`CODE-03` / `CODE-04`:** добавлен `is_ch_schema_missing_error()` в `backend/app/db/ch.py` — в `BalanceSheetService` и `RnpService` подавляются только ошибки отсутствующих опциональных таблиц/колонок (`UNKNOWN_TABLE`), а сбои сети/таймауты пробрасываются без тихих `0 ₽`; исправлена распаковка `/api/v1/kpis` (`r.items`) и баннер `failedWidgets` в `Dashboard.jsx`; добавлены `returns_rub`, `net_revenue_30d`, `acos_30d` (от чистой выручки) в `mrt_sales_daily.sql`, `v_kpi_sales_30d`, `kpis.sql`, `sales.sql`, `KPIs.jsx` и `Sales.jsx`.
 
 ### Добавлено
 
-- **`IMP-01`:** добавлен сьют финансовых инвариантов `tests/unit/test_financial_invariants.py` (закон сохранения стоимости `fifo`/`weighted_avg`, исключение `in_transit`, мульти-аккаунтная изоляция, `allocate_amount`).
-- **`IMP-02`:** добавлена проверка `zero_finance_with_sales` в `workers/app/utils/data_quality.py` и алерт `ZeroFinanceWithSales` в `infra/monitoring/prometheus/alerts.yml`.
-- **`IMP-05`:** добавлен композитный эндпоинт `GET /api/v1/dashboard/summary` (`backend/app/api/v1/dashboard.py`).
+- **`IMP-01`:** добавлен сьют финансовых инвариантов `tests/unit/test_financial_invariants.py` (закон сохранения стоимости `fifo`/`weighted_avg`, инвариантность `date_from`, историческая себестоимость СНГ, исключение `in_transit`, мульти-аккаунтная изоляция, `allocate_amount`, `is_ch_schema_missing_error`, `next_updated_at`) и worker-тесты `atomic_replace_partitions` / `AccountCircuitBreaker` / `_load_turnover_days` в `tests/worker_suite/test_marts_cache.py`.
+- **`IMP-02`:** добавлена проверка `zero_finance_with_sales` в `workers/app/utils/data_quality.py`, алерт `ZeroFinanceWithSales` в `infra/monitoring/prometheus/alerts.yml` и юнит-тест правила в `alerts.test.yml`.
+- **`IMP-05`:** добавлен композитный эндпоинт `GET /api/v1/dashboard/summary` (`backend/app/api/v1/dashboard.py`) и подключён в `frontend/src/pages/Dashboard.jsx` с автоматическим fallback.
 - **`TECH-XLSX`:** вынесен общий stdlib XLSX-билдер `common/xlsx_writer.py` (удалено ~28 КБ дублирования в 6 сервисах).
 
 ### Миграции
