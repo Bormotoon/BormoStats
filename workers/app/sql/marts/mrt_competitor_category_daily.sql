@@ -19,7 +19,7 @@ INNER JOIN (
         product_id,
         argMax(price_rub, snapshot_ts) AS price_rub,
         argMax(in_stock, snapshot_ts) AS in_stock
-    FROM raw_competitor_prices
+    FROM raw_competitor_prices FINAL
     WHERE snapshot_ts >= toDate(now(), 'Europe/Moscow') - 1
     GROUP BY marketplace, product_id
 ) AS pr

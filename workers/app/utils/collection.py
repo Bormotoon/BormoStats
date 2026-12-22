@@ -13,6 +13,8 @@ from app.utils.runtime import get_ch_client, get_redis_client, log_task_run, new
 from app.utils.sync_control import trigger_post_backfill_rebuild
 from app.utils.watermarks import get_watermark, set_watermark
 
+from common.dates_msk import moscow_today
+
 
 def _extract_columns(columns: list[str], rows: list[dict[str, Any]]) -> list[list[Any]]:
     return [[row.get(col) for col in columns] for row in rows]
@@ -113,7 +115,7 @@ def collect_backfill(
 ) -> dict[str, Any]:
     safe_days = max(1, min(days, max_days))
     run_id, started_at = new_run_context()
-    now_day = datetime.now(UTC).date()
+    now_day = moscow_today()
     start_day = now_day - timedelta(days=safe_days)
     total_rows = 0
 

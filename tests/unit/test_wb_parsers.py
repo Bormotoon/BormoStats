@@ -260,3 +260,92 @@ def test_parse_wb_campaigns_v3_settings_and_kopecks_cpm() -> None:
     assert rows[0]["title"] == "Кампания v3"
     assert rows[0]["status"] == "archived"
     assert rows[0]["current_cpm"] == 60.0
+
+
+def test_wb_parsers_preserve_moscow_calendar_dates_and_watermark() -> None:
+    from datetime import date, datetime
+
+    from collectors.wb.client import WbApiClient
+    from collectors.wb.parsers import (
+        parse_funnel,
+        parse_orders,
+        parse_sales,
+        parse_sales_report_lines,
+        parse_wb_ads_daily,
+    )
+    from common.dates_msk import moscow_today, parse_wb_moscow_ts, to_moscow_date
+
+    # Calendar date helper
+    assert to_moscow_date("2026-12-01T00:00:00+03:00") == date(2026, 12, 1)
+    assert to_moscow_date("2026-11-30T21:00:00Z") == date(2026, 12, 1)
+    assert to_moscow_date("2026-12-01") == date(2026, 12, 1)
+    assert isinstance(moscow_today(), date)
+
+    # Ads daily: midnight +03:00 must stay 2026-12-01, NOT 2026-11-30
+    ads = parse_wb_ads_daily(
+        [{"advertId": 42, "days": [{"date": "2026-12-01T00:00:00+03:00", "sum": 500}]}],
+        run_id="r1",
+        account_id="wb-1",
+    )
+    assert ads[0]["day"] == date(2026, 12, 1)
+
+    # Funnel: midnight +03:00 must stay 2026-12-01
+    funnel = parse_funnel(
+        [{"date": "2026-12-01T00:00:00+03:00", "nmId": 100, "openCardCount": 10}],
+        "r1",
+        "wb-1",
+    )
+    assert funnel[0]["day"] == date(2026, 12, 1)
+
+    # Sales report lines: midnight +03:00 must stay 2026-12-01
+    rep = parse_sales_report_lines(
+        [
+            {
+                "rrdId": 1,
+                "rrDate": "2026-12-01T00:00:00+03:00",
+                "docTypeName": "Продажа",
+                "quantity": 1,
+                "retailPriceWithDisc": 1000,
+                "forPay": 800,
+            }
+        ],
+        "r1",
+        "wb-1",
+    )
+    assert rep[0]["day"] == date(2026, 12, 1)
+
+    # Naive WB Moscow lastChangeDate round-trips through _format_date_from without +3h jump
+    sales = parse_sales(
+        [
+            {
+                "saleID": "S1",
+                "srid": "s1",
+                "date": "2026-12-01T10:00:00",
+                "lastChangeDate": "2026-12-01T12:00:00",
+                "nmId": 100,
+                "priceWithDisc": 500,
+                "forPay": 400,
+            }
+        ],
+        "r1",
+        "wb-1",
+    )
+    assert sales[0]["last_change_ts"] == datetime(2026, 12, 1, 9, 0, 0)
+    orders = parse_orders(
+        [
+            {
+                "srid": "o1",
+                "date": "2026-12-01T10:00:00",
+                "lastChangeDate": "2026-12-01T12:00:00",
+                "nmId": 100,
+                "priceWithDisc": 500,
+            }
+        ],
+        "r1",
+        "wb-1",
+    )
+    assert orders[0]["last_change_ts"] == datetime(2026, 12, 1, 9, 0, 0)
+    parsed_ts = parse_wb_moscow_ts("2026-12-01T12:00:00")
+    assert parsed_ts is not None
+    wb = WbApiClient.__new__(WbApiClient)
+    assert wb._format_date_from(sales[0]["last_change_ts"], flag=0) == "2026-12-01T12:00:00"

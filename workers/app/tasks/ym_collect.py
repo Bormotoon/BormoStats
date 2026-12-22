@@ -42,6 +42,7 @@ from collectors.ym.parsers import (
     parse_united_netting_bonuses,
     parse_united_netting_with_stats,
 )
+from common.dates_msk import moscow_today
 from common.marketplace_credentials import ensure_ym_account_registered
 
 LOGGER = structlog.get_logger(__name__)
@@ -909,7 +910,7 @@ def _campaign_business_id(campaign: dict[str, Any]) -> int | None:
 
 
 def _dates(from_value: Any, to_value: Any) -> tuple[date, date]:
-    end = datetime.now(UTC).date()
+    end = moscow_today()
     start = (
         from_value.astimezone(UTC).date()
         if isinstance(from_value, datetime)
@@ -2758,7 +2759,7 @@ def ym_finance_recent(account_id: str | None = None) -> dict[str, Any]:
             res["services_sync"] = ym_marketplace_services_collect(days=7, account_id=account_id)
         except Exception:
             LOGGER.warning("ym_marketplace_services_recent_sync_failed", exc_info=True)
-        today = datetime.now(UTC).date()
+        today = moscow_today()
         min_ev = _parse_optional_date(res.get("min_event_date"))
         req_from = _parse_optional_date(res.get("requested_from")) or (today - timedelta(days=3))
         req_to = _parse_optional_date(res.get("requested_to")) or today
@@ -2801,7 +2802,7 @@ def ym_finance_backfill_days(
         min_ev = _parse_optional_date(res.get("min_event_date"))
         if min_ev is not None and min_ev < start_day:
             start_day = min_ev
-        end_day = _parse_optional_date(date_to) or datetime.now(UTC).date()
+        end_day = _parse_optional_date(date_to) or moscow_today()
         res["bonuses_months_sync"] = _sync_bonuses_for_window(
             start_day, end_day, account_id=account_id
         )

@@ -46,6 +46,7 @@ from collectors.wb.parsers import (
     parse_wb_campaigns,
 )
 from common.bidder_clusters import classify_maturity_tier
+from common.dates_msk import moscow_today
 from common.finance import FINANCE_CATEGORIES
 
 LOGGER = logging.getLogger(__name__)
@@ -204,7 +205,7 @@ def _run_wb_daily_backfill(
     redis_client = get_redis_client()
     ensure_marketplace_account_registered(ch_client, "wb", account_id)
 
-    today = datetime.now(UTC).date()
+    today = moscow_today()
     parsed_from = parse_optional_date(date_from)
     parsed_to = parse_optional_date(date_to)
     end_day = parsed_to or today
@@ -572,7 +573,7 @@ def wb_funnel_roll(account_id: str = WB_ACCOUNT_ID) -> dict[str, Any]:
     if wb is None:
         return {"status": "skipped", "reason": "missing WB tokens"}
 
-    to_day = datetime.now(UTC).date()
+    to_day = moscow_today()
     from_day = to_day - timedelta(days=max(7, cfg["overlap_days"]))
 
     redis_client = get_redis_client()
@@ -659,7 +660,7 @@ def wb_funnel_backfill_days(
     redis_client = get_redis_client()
     ensure_marketplace_account_registered(ch_client, "wb", account_id)
 
-    now_day = datetime.now(UTC).date()
+    now_day = moscow_today()
     parsed_from = parse_optional_date(date_from)
     parsed_to = parse_optional_date(date_to)
     end_day = parsed_to or now_day

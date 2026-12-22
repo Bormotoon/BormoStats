@@ -26,9 +26,9 @@ WHERE operation_ts >= now() - toIntervalDay(%(days)s)
   -- /v3/finance/transaction/list rows of that day, so nothing is counted twice
   AND (
     source = 'accrual_by_day'
-    OR (account_id, toDate(operation_ts)) NOT IN (
-      SELECT DISTINCT account_id, toDate(operation_ts)
-      FROM raw_ozon_finance_ops
+    OR (account_id, toDate(operation_ts, 'Europe/Moscow')) NOT IN (
+      SELECT DISTINCT account_id, toDate(operation_ts, 'Europe/Moscow')
+      FROM raw_ozon_finance_ops FINAL
       WHERE source = 'accrual_by_day'
         AND operation_ts >= now() - toIntervalDay(%(days)s)
     )

@@ -1,6 +1,6 @@
 INSERT INTO mrt_competitor_daily
 SELECT
-    toDate(snapshot_ts) AS day,
+    toDate(snapshot_ts, 'Europe/Moscow') AS day,
     marketplace,
     product_id,
     anyLast(name) AS name,
@@ -13,7 +13,7 @@ SELECT
     argMax(price_old_rub, snapshot_ts) AS price_old_rub,
     argMax(sale_percent, snapshot_ts) AS sale_percent,
     argMax(in_stock, snapshot_ts) AS in_stock
-FROM raw_competitor_prices AS pr
+FROM raw_competitor_prices AS pr FINAL
 INNER JOIN raw_competitor_products AS p FINAL
     ON pr.marketplace = p.marketplace
     AND pr.product_id = p.product_id

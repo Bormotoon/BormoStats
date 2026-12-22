@@ -8,6 +8,7 @@ from datetime import UTC, date, datetime
 from typing import Any
 
 from collectors.common.time import as_ch_datetime, parse_dt
+from common.dates_msk import moscow_today, parse_wb_moscow_ts, to_moscow_date
 
 
 def _safe_int(value: Any, default: int = 0) -> int:
@@ -34,6 +35,18 @@ def _to_datetime(value: Any, default: datetime | None = None) -> datetime:
     return default or datetime.now(UTC)
 
 
+def _to_wb_moscow_datetime(value: Any, default: datetime | None = None) -> datetime:
+    if isinstance(value, datetime):
+        parsed = parse_wb_moscow_ts(value)
+        if parsed:
+            return parsed
+    if isinstance(value, str):
+        parsed = parse_wb_moscow_ts(value)
+        if parsed:
+            return parsed
+    return default or datetime.now(UTC)
+
+
 def parse_sales(
     records: list[dict[str, Any]], run_id: str, account_id: str
 ) -> list[dict[str, Any]]:
@@ -45,8 +58,8 @@ def parse_sales(
     """
     rows: list[dict[str, Any]] = []
     for item in records:
-        last_change = _to_datetime(item.get("lastChangeDate") or item.get("lastChangeDt"))
-        event_ts = _to_datetime(item.get("date"), default=last_change)
+        last_change = _to_wb_moscow_datetime(item.get("lastChangeDate") or item.get("lastChangeDt"))
+        event_ts = _to_wb_moscow_datetime(item.get("date"), default=last_change)
         # the method has no quantity field: every row is one unit
         quantity = _safe_int(item.get("quantity") or item.get("saleQty") or 1, 1)
         sale_id = str(item.get("saleID") or "")
@@ -87,8 +100,8 @@ def parse_orders(
 ) -> list[dict[str, Any]]:
     rows: list[dict[str, Any]] = []
     for item in records:
-        last_change = _to_datetime(item.get("lastChangeDate") or item.get("lastChangeDt"))
-        event_ts = _to_datetime(item.get("date"), default=last_change)
+        last_change = _to_wb_moscow_datetime(item.get("lastChangeDate") or item.get("lastChangeDt"))
+        event_ts = _to_wb_moscow_datetime(item.get("date"), default=last_change)
         rows.append(
             {
                 "run_id": run_id,
@@ -236,7 +249,7 @@ def parse_funnel(
     for record in records:
         item = _flatten_funnel_v3(record) if "statistic" in record else record
         day_raw = item.get("date") or item.get("day")
-        day_val = _to_datetime(day_raw).date()
+        day_val = to_moscow_date(day_raw) or moscow_today()
         rows.append(
             {
                 "run_id": run_id,
@@ -398,7 +411,9 @@ def parse_wb_ads_daily(
             day_raw = day_item.get("date") or day_item.get("day")
             if not day_raw:
                 continue
-            day_val = _to_datetime(day_raw).date()
+            day_val = to_moscow_date(day_raw)
+            if day_val is None:
+                continue
             rows.append(
                 {
                     "run_id": run_id,
@@ -422,21 +437,8 @@ def _finite_float(value: Any, default: float = 0.0) -> float:
 
 
 def _parse_cluster_day(raw: Any, fallback: date) -> date:
-    if isinstance(raw, datetime):
-        return raw.astimezone(UTC).date() if raw.tzinfo else raw.date()
-    if isinstance(raw, date):
-        return raw
-    if isinstance(raw, str):
-        cleaned = raw.strip()
-        if cleaned:
-            try:
-                return _to_datetime(cleaned).date()
-            except ValueError:
-                try:
-                    return date.fromisoformat(cleaned[:10])
-                except ValueError:
-                    pass
-    return fallback
+    parsed = to_moscow_date(raw)
+    return parsed if parsed is not None else fallback
 
 
 def parse_wb_ad_clusters(
@@ -454,7 +456,7 @@ def parse_wb_ad_clusters(
     if not isinstance(records, list):
         return []
 
-    fallback_day = default_day or datetime.now(UTC).date()
+    fallback_day = default_day or moscow_today()
     rows: list[dict[str, Any]] = []
 
     for item in records:
@@ -665,52 +667,74 @@ def parse_sales_report_lines(
 ) -> list[dict[str, Any]]:
     """Realization report lines, each split into the finance categories (common.finance).
 
-    Per line, with ``sign`` = -1 for a return document:
-      sales/returns  sign x retailPriceWithDisc x quantity (the seller's price)
-      acquiring      -sign x acquiringFee
-      commission     sign x forPay - sales/returns - acquiring (what WB kept of the price)
-      logistics      -deliveryService; storage -paidStorage; acceptance -paidAcceptance
-      penalties      -penalty; other -deduction + additionalPayment
-    so the categories add up to ``net_accrued`` = sign x forPay - deliveryService -
-    paidStorage - paidAcceptance - deduction - penalty + additionalPayment, WB's
-    "Итого к оплате" (bankPaymentSum of the reports).
+    Accepts both camelCase and snake_case WB API keys. Sign rules:
+      Продажа -> +1, Сторно продаж -> -1,
+      Возврат -> -1, Сторно возвратов -> +1,
+      service/adjustment lines -> 0.
     """
+
+    def _pick(item: dict[str, Any], *keys: str) -> Any:
+        for key in keys:
+            val = item.get(key)
+            if val is not None:
+                return val
+        return None
+
     rows: list[dict[str, Any]] = []
     for item in records:
-        rrd_id = _safe_int(item.get("rrdId"))
-        day = _to_datetime(item.get("rrDate")).date() if item.get("rrDate") else None
+        rrd_id = _safe_int(_pick(item, "rrdId", "rrd_id"))
+        rr_date_raw = _pick(item, "rrDate", "rr_dt", "sale_dt")
+        day = to_moscow_date(rr_date_raw) if rr_date_raw else None
         if not rrd_id or day is None:
             continue
-        doc_type = str(item.get("docTypeName") or "")
-        sign = -1.0 if doc_type == "Возврат" else 1.0
-        quantity = _safe_int(item.get("quantity"))
-        goods = _safe_float(item.get("retailPriceWithDisc")) * quantity if doc_type else 0.0
-        for_pay = sign * _safe_float(item.get("forPay"))
-        acquiring = -sign * _safe_float(item.get("acquiringFee"))
+        doc_type = str(_pick(item, "docTypeName", "doc_type_name", "doc_type") or "").strip()
+        oper_name = str(
+            _pick(item, "supplierOperName", "supplier_oper_name", "sellerOperName", "oper_name")
+            or ""
+        ).strip()
+        doc_l = doc_type.lower()
+        oper_l = oper_name.lower()
+        is_storno = "сторно" in doc_l or "сторно" in oper_l
+        has_return = "возврат" in doc_l or "возврат" in oper_l
+        has_sale = ("продаж" in doc_l or "продаж" in oper_l) and not has_return
+        if has_return:
+            sign = 1.0 if is_storno else -1.0
+        elif has_sale:
+            sign = -1.0 if is_storno else 1.0
+        else:
+            sign = 0.0
+
+        quantity = _safe_int(_pick(item, "quantity"))
+        unit_price = _safe_float(_pick(item, "retailPriceWithDisc", "retail_price_withdisc_rub"))
+        goods = abs(unit_price) * abs(quantity) if sign != 0.0 else 0.0
+        for_pay_raw = _safe_float(_pick(item, "forPay", "ppvz_for_pay"))
+        for_pay = sign * abs(for_pay_raw) if sign != 0.0 else 0.0
+        acquiring_raw = _safe_float(_pick(item, "acquiringFee", "acquiring_fee"))
+        acquiring = -sign * abs(acquiring_raw) if sign != 0.0 else 0.0
         amounts = {
             "sales": goods if sign > 0 else 0.0,
             "returns": -goods if sign < 0 else 0.0,
             "acquiring": acquiring,
-            "commission": for_pay - sign * goods - acquiring,
-            "logistics": -_safe_float(item.get("deliveryService")),
+            "commission": (for_pay - sign * goods - acquiring) if sign != 0.0 else 0.0,
+            "logistics": -_safe_float(_pick(item, "deliveryService", "delivery_rub")),
             "reverse_logistics": 0.0,
-            "storage": -_safe_float(item.get("paidStorage")),
-            "acceptance": -_safe_float(item.get("paidAcceptance")),
-            "penalties": -_safe_float(item.get("penalty")),
-            "other": -_safe_float(item.get("deduction"))
-            + _safe_float(item.get("additionalPayment")),
+            "storage": -_safe_float(_pick(item, "paidStorage", "storage_fee")),
+            "acceptance": -_safe_float(_pick(item, "paidAcceptance", "acceptance")),
+            "penalties": -_safe_float(_pick(item, "penalty")),
+            "other": -_safe_float(_pick(item, "deduction"))
+            + _safe_float(_pick(item, "additionalPayment", "additional_payment")),
         }
         rows.append(
             {
                 "run_id": run_id,
                 "account_id": account_id,
                 "rrd_id": rrd_id,
-                "report_id": _safe_int(item.get("reportId")),
-                "report_type": _safe_int(item.get("reportType")),
+                "report_id": _safe_int(_pick(item, "reportId", "realizationreport_id")),
+                "report_type": _safe_int(_pick(item, "reportType", "report_type")),
                 "day": day,
-                "nm_id": _safe_int(item.get("nmId")),
+                "nm_id": _safe_int(_pick(item, "nmId", "nm_id")),
                 "doc_type": doc_type,
-                "oper_name": str(item.get("sellerOperName") or ""),
+                "oper_name": oper_name,
                 "quantity": quantity,
                 **{name: round(value, 2) for name, value in amounts.items()},
                 "net_accrued": round(sum(amounts.values()), 2),
