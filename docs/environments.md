@@ -96,3 +96,13 @@ interfaces; ClickHouse, Metabase and the metrics ports stay bound to `127.0.0.1`
   images, run `migrator`, restart services with `--remove-orphans`, and wait for `/ready`.
 - **Prebuilt images:** Set `BACKEND_IMAGE` and `WORKER_IMAGE` in `.env` (or environment) to pull
   prebuilt registry images instead of building locally on low-RAM VPS hosts.
+
+## Security & Backup Variables (Audit Hardening 2026-12)
+
+- `BORMO_BRIDGE_ALLOW_PRIVATE_TARGETS`: default is `false` (forbidden in `prod`/`stage`). Always
+  blocks link-local/cloud metadata (`169.254.0.0/16`) and `0.0.0.0/8` even when enabled in dev.
+- `UVICORN_FORWARDED_ALLOW_IPS`: trusted proxy CIDRs for Uvicorn (default:
+  `127.0.0.1,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16`, replacing wildcard `*`).
+- `PROXY_BIND_HOST`: bind address for Nginx published ports (default `0.0.0.0`).
+- `BACKUP_GPG_RECIPIENT`: required in `prod` backups unless `ALLOW_UNENCRYPTED_BACKUP=1` is set.
+- `REDIS_BGSAVE_TIMEOUT_SECONDS`: polling timeout for non-blocking Redis `BGSAVE` (default `120`).

@@ -8,6 +8,49 @@
 
 ## [Не выпущено]
 
+### Безопасность
+
+- **`SEC-01`:** добавлена межтенантная проверка прав доступа в `/api/v1/plugin/product/{marketplace}/{product_id}` (`wb`, `ozon`, `ym`) и `FINAL` при чтении `raw_competitor_prices` / `raw_competitor_search`.
+- **`SEC-02`:** дефолт `BORMO_BRIDGE_ALLOW_PRIVATE_TARGETS` изменён на `false`, запрещён в `prod`/`stage`, внедрена обязательная DNS-проверка и IP-pinning с блокировкой link-local / cloud metadata (`169.254.0.0/16`) и `0.0.0.0/8` во всех исходящих запросах BormoBridge (`follow_redirects=False`).
+- **`SEC-03`:** строгий rate-limit `zone=sensitive` в Nginx расширен на `/api/v1/(auth|admin|organizations|users|integrations|marketplace-credentials|bridge)(/|$)`; `--forwarded-allow-ips "*"` заменён на `${UVICORN_FORWARDED_ALLOW_IPS}`.
+- **`SEC-04` / `IMP-04`:** расширен `.gitignore` (ключи/дампы/XLSX), в `scripts/backup.sh` блокирующий `SAVE` заменён на `BGSAVE` с ожиданием `LASTSAVE` и обязательным `BACKUP_GPG_RECIPIENT` в `prod` (если не задан `ALLOW_UNENCRYPTED_BACKUP=1`).
+- **`CODE-05`:** вынесена `sanitize_error_message()` в `collectors/common/redaction.py`, подключена в `workers/app/utils/runtime.py:log_task_run()` и `SyncService`.
+
+### Исправлено
+
+- **`CODE-01`:** добавлен потокобезопасный `ThreadLocalChClient` поверх общего `urllib3.PoolManager` в `backend/app/db/ch.py` и `backend/app/core/deps.py`.
+- **`CODE-02`:** исправлена TDZ-ошибка `ReferenceError: taxDisabled` в `frontend/src/pages/Economics.jsx`.
+- **`DATA-01` / `IMP-03`:** добавлен модуль `common/dates_msk.py` (`MOSCOW_TZ`, `moscow_today`, `to_moscow_date`, `parse_wb_moscow_ts`, `next_updated_at`); устранены сдвиги дат WB на `-1` день и `+3 ч` скачки watermark.
+- **`DATA-03`:** добавлен явный `'Europe/Moscow'` во всех SQL `toDate(...)` (`ozon_finance_to_stg.sql`, `mrt_competitor_*.sql`, `serp_to_mrt.sql`).
+- **`FIN-01`:** внедрён единый инвариант учёта рекламы для `wb`, `ozon`, `ym` в `mrt_pnl_monthly.sql`, `DailyPnlService` и `PnL.jsx` (`ads_in_accrued_rub`, `ads_unaccounted_rub`, `gross_profit_rub`, `operating_profit_rub`).
+- **`FIN-02`:** исправлен знак `ad_direct_in_f` в `common/article_economics.py`.
+- **`FIN-03` / `FIN-04`:** в `common/cogs_resolver.py` добавлен `ev.account_id` в `sku_token`, восстановлен закон сохранения стоимости для `weighted_avg` (в т.ч. при возвратах), исключены партии `in_transit`, добавлен хронологический replay FIFO/WA от `min(batch_date)` в `PnlService` и `DailyPnlService`.
+- **`FIN-05`:** добавлен `ASOF LEFT JOIN dim_offer_cost_history FINAL` по `(organization_id, offer_id)` и `day >= effective_day` в `mrt_profit_daily.sql` и `mrt_pnl_monthly.sql`.
+- **`FIN-06`:** выкупы ЕАЭС/СНГ (`buyer_cis`) включены в налоговую базу Ozon в `PnlService` и `DailyPnlService`.
+- **`FIN-07`:** поддержаны `Сторно продаж`, `Сторно возвратов`, `qty=0` и `snake_case` payload в `collectors/wb/parsers.py`, `common/article_economics.py`, `PnlService` и `DailyPnlService`.
+- **`FIN-08`:** добавлен `frontend/src/utils/taxCalc.js` (вычет взносов 1% свыше 300 000 ₽ с лимитом ст. 430 НК РФ, переключатель «ИП с сотрудниками»), в `Taxes.jsx` подключён `/api/v1/pnl/daily` для подмесячных диапазонов и RU/EN переводы.
+- **`FIN-09`:** исправлена формула `MODE_MARGIN` в `workers/app/tasks/repricer.py` (`breakeven * (1 - c) / (1 - c - m)`).
+- **`FIN-10`:** проверки `actual > 0` и `os.fee > 0` в `ym_sales_to_stg.sql` и `mrt_price_current.sql` заменены на `IS NOT NULL`.
+- **`FIN-11`:** исправлена `allocate_amount` в `common/finance.py` (обрезка отрицательных весов, безопасный возврат нулей при `total <= 0`, остаток на последний положительный вес).
+- **`FIN-12`:** переведены пороги ABC на накопленную долю до текущего товара и нетто-выручку (`revenue - returns_rub`) в `mrt_abc_xyz_daily.sql` и `common/article_economics.py`.
+- **`FIN-13`:** исправлен расчёт закрытых дней в `common/rnp_math.py`; `bidder.py` и `bidder_service.py` передают закрытый день `yesterday` в `compute_pacing`.
+- **`FIN-14`:** защита от `UInt32`-переполнения в `mrt_profit_daily.sql` и `FULL OUTER JOIN` в `mrt_finance_daily_ozon.sql`.
+- **`FIN-15`:** учтены процентные выплаты в `pnl_dds_bridge` (`balance_sheet_service.py`), добавлен `excluded_loan_interest_rub` в `DailyPnlService` и баннер в `PnL.jsx`.
+- **`DATA-02` / `DATA-04` / `DATA-05` / `DATA-06`:** атомарная замена снимка `mrt_abc_xyz_analysis` (insert-then-delete), добавлен `FINAL` в `mrt_competitor_*.sql`/`serp_to_mrt.sql`, `ORDER BY updated_at DESC, watermark_ts DESC` в `watermarks.py`, дедупликация `_next_updated_at` через `common.dates_msk.next_updated_at`.
+- **`API-02` / `API-03`:** ночной глубокий ресинк финансов (45 дн.) для `wb`, `ozon`, `ym` в `beat_schedule.py`; per-account circuit-breaker в `bidder.py` и `repricer.py`.
+- **`CODE-03` / `CODE-04`:** исправлена распаковка `/api/v1/kpis` (`r.items`) и баннер `failedWidgets` в `Dashboard.jsx`; добавлены `returns_rub`, `net_revenue_30d`, `acos_30d` (от чистой выручки) в `mrt_sales_daily.sql`, `v_kpi_sales_30d`, `kpis.sql`, `sales.sql`, `KPIs.jsx` и `Sales.jsx`.
+
+### Добавлено
+
+- **`IMP-01`:** добавлен сьют финансовых инвариантов `tests/unit/test_financial_invariants.py` (закон сохранения стоимости `fifo`/`weighted_avg`, исключение `in_transit`, мульти-аккаунтная изоляция, `allocate_amount`).
+- **`IMP-02`:** добавлена проверка `zero_finance_with_sales` в `workers/app/utils/data_quality.py` и алерт `ZeroFinanceWithSales` в `infra/monitoring/prometheus/alerts.yml`.
+- **`IMP-05`:** добавлен композитный эндпоинт `GET /api/v1/dashboard/summary` (`backend/app/api/v1/dashboard.py`).
+- **`TECH-XLSX`:** вынесен общий stdlib XLSX-билдер `common/xlsx_writer.py` (удалено ~28 КБ дублирования в 6 сервисах).
+
+### Миграции
+
+- `0079_schema_hardening_and_ttl.sql` (+ rollback `rollbacks/0079_schema_hardening_and_ttl.sql`): добавлена колонка `mrt_sales_daily.returns_rub`, обновлён `v_kpi_sales_30d` (`returns_rub_30d`, `net_revenue_30d`), `mrt_profit_daily` переведён на `ReplacingMergeTree(updated_at)` через `EXCHANGE TABLES`, добавлены TTL на `raw_serp_positions` (90d), `raw_competitor_prices` (180d), `raw_competitor_search` (90d), `raw_competitor_price_tracker` (180d).
+
 ## [1.8.1] — 2026-12-20
 
 **Расширение встроенного онбординга по новым разделам v1.7.5–v1.8.0, полное обновление README (RU/EN) со всеми 36 свежими скриншотами, запуск GitHub Wiki с простыми гайдами по всем 27 разделам и фикс `.dockerignore` (без новых миграций БД).**

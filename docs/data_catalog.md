@@ -134,3 +134,11 @@ The hourly `run_data_quality_checks` task exports:
 | `schema_drift_missing_columns{table}` | expected columns missing | `SchemaDrift` |
 | `data_quality_failures{check}` | stale marts, duplicate grains, impossible timestamps, invalid values, watermark regressions | `DataQualityChecksFailing` |
 | `watermark_lag_seconds{source,account_id}` | marketplace API lag per collector | `MarketplaceWatermarkStale` |
+| `data_quality_check_failures{check="zero_finance_with_sales"}` | active WB/Ozon/YM accounts with `sales_qty > 0` and `net_accrued == 0` yesterday | `ZeroFinanceWithSales` |
+
+## Audit Hardening Invariants (Migration `0079`)
+
+- **Unified Ad Accounting (`FIN-01`):** `gross_profit_rub = net_accrued - cogs + ads_in_accrued_rub`; `operating_profit_rub = net_accrued - cogs - ads_unaccounted_rub - external - external_ad - buyout_extra`, where `ads_unaccounted_rub = max(0, ads_total - ads_in_accrued_rub)`. Consistent across `wb`, `ozon`, `ym`, and consolidated `all`.
+- **Net Revenue (`CODE-04` / `FIN-12`):** `mrt_sales_daily.returns_rub` stores positive return amounts (`-sumIf(price_gross * qty, is_return = 1)`). `v_kpi_sales_30d` exposes `returns_rub_30d` and `net_revenue_30d = greatest(revenue_30d - returns_rub_30d, 0)`. `kpis.sql` computes `acos_30d` over `net_revenue_30d`.
+- **ReplacingMergeTree & TTL (`DATA-04` / `DATA-06`):** `mrt_profit_daily` uses `ReplacingMergeTree(updated_at)`. Retention TTLs: `raw_serp_positions` (90d), `raw_competitor_prices` (180d), `raw_competitor_search` (90d), `raw_competitor_price_tracker` (180d).
+- **Timezone Safety (`DATA-03`):** All SQL `toDate(...)` conversions explicitly pass `'Europe/Moscow'`. Do not flip ClickHouse container `TZ` blindly without verifying historical `raw_*` conversions via `make restore-check`.
