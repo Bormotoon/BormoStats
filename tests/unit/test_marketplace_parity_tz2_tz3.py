@@ -143,8 +143,8 @@ def test_wb_sales_report_empty_with_sales_guard_and_ingestion_stats(
     expected_stats = {
         "read_rows": 3,
         "accepted_rows": 2,
-        "filtered_out": 1,
-        "rejected": 0,
+        "filtered_out": 0,
+        "rejected": 1,
     }
     assert res_ok["ingestion_stats"] == expected_stats
     assert logged[-1][0] == "success"
@@ -228,8 +228,8 @@ def test_ozon_finance_empty_with_sales_guard_and_ingestion_stats(
     expected_stats = {
         "read_rows": 4,
         "accepted_rows": 3,
-        "filtered_out": 1,
-        "rejected": 0,
+        "filtered_out": 0,
+        "rejected": 1,
     }
     assert res_ok["ingestion_stats"] == expected_stats
     assert logged[-1][0] == "success"

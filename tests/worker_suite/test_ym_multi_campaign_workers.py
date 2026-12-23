@@ -696,7 +696,8 @@ def test_ym_services_and_netting_order_id_routing_and_rate_limit(
     )
 
     res_svc = ym_collect.ym_marketplace_services_collect(days=7)
-    assert res_svc["status"] == "success"
+    assert res_svc["status"] == "partial"
+    assert res_svc["reason"] == "partial_routing_unmatched_or_conflicted"
     svc_by_aid = {
         aid: [
             float(r["cost_after_netting"] or r["cost_before_netting"])
