@@ -135,7 +135,12 @@ class YmClient:
             status = getattr(response, "status_code", None)
             if status == 420:
                 parsed_retry = parse_retry_after_seconds(response) if response is not None else None
-                default_wait = 75 if "/reports/" in path else 60
+                if "shows-sales" in path:
+                    default_wait = 600
+                elif "/reports/" in path:
+                    default_wait = 75
+                else:
+                    default_wait = 60
                 retry_sec = (
                     max(1, round(parsed_retry)) if parsed_retry is not None else default_wait
                 )
@@ -365,18 +370,17 @@ class YmClient:
             seen_tokens.add(next_token)
             token = next_token
 
-    def generate_and_fetch_report(
+    def start_report(
         self,
         report_type: str,
         body: dict[str, Any],
         *,
-        timeout_seconds: float = 900,
         output_format: str = "CSV",
-        sheet_name: str | None = None,
-    ) -> list[dict[str, Any]]:
+    ) -> str:
+        """Start an asynchronous YM report generation without internal 420 retries."""
         orig_max_attempts = getattr(self.http, "max_attempts", 5)
         if hasattr(self.http, "max_attempts"):
-            self.http.max_attempts = min(orig_max_attempts, 2)
+            self.http.max_attempts = 1
         try:
             payload = self._post(
                 endpoints.REPORT_GENERATE_PATH.format(report_type=report_type),
@@ -394,6 +398,18 @@ class YmClient:
         report_id = str(result.get("reportId") or result.get("id") or "")
         if not report_id:
             raise RuntimeError(f"Yandex Market {report_type} report response has no report id")
+        return report_id
+
+    def poll_and_fetch_report(
+        self,
+        report_id: str,
+        *,
+        report_type: str = "",
+        timeout_seconds: float = 900,
+        output_format: str = "CSV",
+        sheet_name: str | None = None,
+    ) -> list[dict[str, Any]]:
+        """Poll GET /v2/reports/info/{report_id} until DONE and download parsed rows."""
         deadline = time.monotonic() + timeout_seconds
         while time.monotonic() < deadline:
             info = self.http.get(
@@ -422,6 +438,24 @@ class YmClient:
                 )
             time.sleep(self.report_poll_seconds)
         raise TimeoutError(f"Yandex Market report {report_id} did not finish before timeout")
+
+    def generate_and_fetch_report(
+        self,
+        report_type: str,
+        body: dict[str, Any],
+        *,
+        timeout_seconds: float = 900,
+        output_format: str = "CSV",
+        sheet_name: str | None = None,
+    ) -> list[dict[str, Any]]:
+        report_id = self.start_report(report_type, body, output_format=output_format)
+        return self.poll_and_fetch_report(
+            report_id,
+            report_type=report_type,
+            timeout_seconds=timeout_seconds,
+            output_format=output_format,
+            sheet_name=sheet_name,
+        )
 
     def generate_and_fetch_multisheet_report(
         self,

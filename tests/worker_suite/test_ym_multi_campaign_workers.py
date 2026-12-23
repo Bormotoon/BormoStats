@@ -37,6 +37,9 @@ class _FakeRedis:
     def __init__(self) -> None:
         self.keys: dict[str, Any] = {}
 
+    def get(self, k: str) -> Any:
+        return self.keys.get(k)
+
     def set(self, k: str, v: Any, nx: bool = False, ex: int | None = None) -> bool:
         if nx and k in self.keys:
             return False
@@ -249,14 +252,21 @@ def test_ym_business_reports_anti_duplication_and_foreign_drop(
 
     # 1. Finance + united-marketplace-services
     fin_res = ym_collect.ym_finance_recent()
-    assert fin_res["status"] == "success"
+    # t4 has no partnerId, no campaignId, and no orderId -> never auto-assigned; run is partial
+    assert fin_res["status"] == "partial"
+    assert fin_res["reason"] == "partial_routing_unmatched_or_conflicted"
     fin_rows = [r for tbl, rows in inserted if tbl == "raw_ym_finance" for r in rows]
     tx_to_acc = {r["transaction_id"]: r["account_id"] for r in fin_rows}
     assert tx_to_acc == {
         "t1": "11111",
         "t2": "22222",
-        "t4": "11111",
-    }  # t3 dropped, t4 NOT duplicated!
+    }  # t3 other-shop dropped, t4 unmatched excluded (never auto-assigned to primary)
+    stats = fin_res["ingestion_stats"]
+    assert stats["file_rows"] == 4
+    assert stats["routed_rows"] == 2
+    assert stats["other_shop_rows"] == 1
+    assert stats["unmatched_rows"] == 1
+    assert stats["conflict_rows"] == 0
 
     svc_rows = [r for tbl, rows in inserted if tbl == "raw_ym_marketplace_services" for r in rows]
     # Номер кампании is ad_campaign_id (NOT shop_id): all business-level rows route to 11111.
@@ -537,9 +547,10 @@ def test_ym_finance_rate_limit_second_window_preserves_all_accounts_and_watermar
                 raise YmRateLimitError("420")
             return []
 
+    shared_redis = _FakeRedis()
     monkeypatch.setattr(mc, "snapshot", _ym_two_campaigns_conn)
     monkeypatch.setattr(ym_collect, "get_ch_client", lambda: FakeCH())
-    monkeypatch.setattr(ym_collect, "get_redis_client", lambda: _FakeRedis())
+    monkeypatch.setattr(ym_collect, "get_redis_client", lambda: shared_redis)
     monkeypatch.setattr(ym_collect, "lock_scope", lambda *a, **k: _FakeLockScope())
     monkeypatch.setattr(ym_collect, "_client", lambda: FakeYm("k"))
     monkeypatch.setattr(ym_collect, "parse_united_netting", lambda data, *a, **k: [])
@@ -665,9 +676,10 @@ def test_ym_services_and_netting_order_id_routing_and_rate_limit(
                 },
             ]
 
+    shared_redis = _FakeRedis()
     monkeypatch.setattr(mc, "snapshot", _ym_two_campaigns_conn)
     monkeypatch.setattr(ym_collect, "get_ch_client", lambda: FakeCH())
-    monkeypatch.setattr(ym_collect, "get_redis_client", lambda: _FakeRedis())
+    monkeypatch.setattr(ym_collect, "get_redis_client", lambda: shared_redis)
     monkeypatch.setattr(ym_collect, "lock_scope", lambda *a, **k: _FakeLockScope())
     monkeypatch.setattr(ym_collect, "_client", lambda: FakeYm("k"))
     monkeypatch.setattr(
@@ -895,9 +907,10 @@ def test_remaining_ym_workers_and_bidder_secondary_account(
         def command(self, *a: Any, **k: Any) -> None:
             pass
 
+    shared_redis = _FakeRedis()
     monkeypatch.setattr(mc, "snapshot", _ym_two_campaigns_conn)
     monkeypatch.setattr(ym_collect, "get_ch_client", lambda: FakeCH())
-    monkeypatch.setattr(ym_collect, "get_redis_client", lambda: _FakeRedis())
+    monkeypatch.setattr(ym_collect, "get_redis_client", lambda: shared_redis)
     monkeypatch.setattr(ym_collect, "lock_scope", lambda *a, **k: _FakeLockScope())
     monkeypatch.setattr(ym_collect, "_client", lambda: FakeYm("k"))
     monkeypatch.setattr(
@@ -923,8 +936,15 @@ def test_remaining_ym_workers_and_bidder_secondary_account(
     assert ym_collect.ym_tariff_quotes_snapshot()["status"] == "success"
 
     sleeps.clear()
-    assert ym_collect.ym_funnel_recent()["status"] == "success"
-    assert any(s >= 2.0 for s in sleeps), "Expected pause between campaigns in ym_funnel_recent"
+    funnel_res = ym_collect.ym_funnel_recent()
+    # 40-day window splits into 30+12: campaign 1 completes window 1 & defers window 2 via quota;
+    # campaign 2 is deferred immediately via shared quota (zero blocking sleeps!)
+    assert funnel_res["status"] == "partial"
+    assert funnel_res["accounts"]["11111"]["status"] == "partial"
+    assert funnel_res["accounts"]["11111"]["reason"] == "quota_wait"
+    assert funnel_res["accounts"]["22222"]["status"] == "rate_limited"
+    assert funnel_res["accounts"]["22222"]["reason"] == "quota_wait"
+    assert not sleeps, "ym_funnel_recent must not block worker with sleep between campaigns"
 
     inserted.clear()
     assert ym_collect.ym_bids_snapshot()["status"] == "success"

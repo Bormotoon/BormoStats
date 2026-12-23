@@ -318,15 +318,33 @@ def _collect_postings(
 
 @shared_task(name="tasks.ozon_collect.ozon_postings_incremental")
 @credentials.marketplace_task("ozon")
-def ozon_postings_incremental(account_id: str = OZON_ACCOUNT_ID) -> dict[str, Any]:
+def ozon_postings_incremental(
+    account_id: str = OZON_ACCOUNT_ID,
+    date_from: str | None = None,
+    date_to: str | None = None,
+) -> dict[str, Any]:
     ch_client = get_ch_client()
     cfg = get_dataset_sync_settings(ch_client, "ozon", "orders")
     if not cfg["enabled"]:
         return {"status": "skipped", "reason": "disabled_in_sync_settings"}
+    parsed_from = parse_optional_date(date_from)
+    parsed_to = parse_optional_date(date_to)
+    from_ts = (
+        datetime.combine(parsed_from, datetime.min.time(), tzinfo=OZON_TZ).astimezone(UTC)
+        if parsed_from is not None
+        else None
+    )
+    to_ts = (
+        datetime.combine(parsed_to, datetime.max.time(), tzinfo=OZON_TZ).astimezone(UTC)
+        if parsed_to is not None
+        else None
+    )
     try:
         return _collect_postings(
             account_id=account_id,
             task_name="tasks.ozon_collect.ozon_postings_incremental",
+            from_ts=from_ts,
+            to_ts=to_ts,
             overlap_days=cfg["overlap_days"],
         )
     except LockNotAcquiredError:
@@ -686,7 +704,11 @@ def ozon_finance_balance_backfill_days(
 
 @shared_task(name="tasks.ozon_collect.ozon_finance_incremental")
 @credentials.marketplace_task("ozon")
-def ozon_finance_incremental(account_id: str = OZON_ACCOUNT_ID) -> dict[str, Any]:
+def ozon_finance_incremental(
+    account_id: str = OZON_ACCOUNT_ID,
+    date_from: str | None = None,
+    date_to: str | None = None,
+) -> dict[str, Any]:
     ch_client = get_ch_client()
     cfg = get_dataset_sync_settings(
         ch_client,
@@ -697,10 +719,14 @@ def ozon_finance_incremental(account_id: str = OZON_ACCOUNT_ID) -> dict[str, Any
     )
     if not cfg["enabled"]:
         return {"status": "skipped", "reason": "disabled_in_sync_settings"}
+    parsed_from = parse_optional_date(date_from)
+    parsed_to = parse_optional_date(date_to)
     try:
         return _collect_finance(
             account_id=account_id,
             task_name="tasks.ozon_collect.ozon_finance_incremental",
+            from_day=parsed_from,
+            to_day=parsed_to,
             overlap_days=cfg["overlap_days"],
         )
     except LockNotAcquiredError:

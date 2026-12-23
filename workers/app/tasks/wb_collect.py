@@ -560,7 +560,11 @@ def wb_stocks_snapshot(account_id: str = WB_ACCOUNT_ID) -> dict[str, Any]:
 
 @shared_task(name="tasks.wb_collect.wb_funnel_roll")
 @credentials.marketplace_task("wb")
-def wb_funnel_roll(account_id: str = WB_ACCOUNT_ID) -> dict[str, Any]:
+def wb_funnel_roll(
+    account_id: str = WB_ACCOUNT_ID,
+    date_from: str | None = None,
+    date_to: str | None = None,
+) -> dict[str, Any]:
     task_name = "tasks.wb_collect.wb_funnel_roll"
     run_id, started_at = new_run_context()
     ch_client = get_ch_client()
@@ -573,8 +577,14 @@ def wb_funnel_roll(account_id: str = WB_ACCOUNT_ID) -> dict[str, Any]:
     if wb is None:
         return {"status": "skipped", "reason": "missing WB tokens"}
 
-    to_day = moscow_today()
-    from_day = to_day - timedelta(days=max(7, cfg["overlap_days"]))
+    parsed_from = parse_optional_date(date_from)
+    parsed_to = parse_optional_date(date_to)
+    to_day = parsed_to or moscow_today()
+    from_day = (
+        min(parsed_from, to_day)
+        if parsed_from is not None
+        else to_day - timedelta(days=max(7, cfg["overlap_days"]))
+    )
 
     redis_client = get_redis_client()
     inserted = 0
@@ -918,7 +928,11 @@ def _collect_sales_report(
 
 @shared_task(name="tasks.wb_collect.wb_finance_report")
 @credentials.marketplace_task("wb")
-def wb_finance_report(account_id: str = WB_ACCOUNT_ID) -> dict[str, Any]:
+def wb_finance_report(
+    account_id: str = WB_ACCOUNT_ID,
+    date_from: str | None = None,
+    date_to: str | None = None,
+) -> dict[str, Any]:
     ch_client = get_ch_client()
     cfg = get_dataset_sync_settings(
         ch_client,
@@ -930,9 +944,17 @@ def wb_finance_report(account_id: str = WB_ACCOUNT_ID) -> dict[str, Any]:
     if not cfg["enabled"]:
         return {"status": "skipped", "reason": "disabled_in_sync_settings"}
     lookback = max(SALES_REPORT_LOOKBACK_DAYS, cfg["overlap_days"])
+    today = _moscow_today()
+    parsed_from = parse_optional_date(date_from)
+    parsed_to = parse_optional_date(date_to)
+    end_day = parsed_to or today
+    start_day = (
+        min(parsed_from, end_day) if parsed_from is not None else end_day - timedelta(days=lookback)
+    )
     return _collect_sales_report(
         account_id,
-        _moscow_today() - timedelta(days=lookback),
+        start_day,
+        end_day,
         task_name="tasks.wb_collect.wb_finance_report",
     )
 

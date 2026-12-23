@@ -12,6 +12,10 @@ from app.celery_app import celery_app
 from app.utils.runtime import log_task_run
 from app.utils.watermarks import set_watermark
 
+from collectors.common.retry import parse_retry_after_seconds
+
+DEFAULT_MAX_RATE_LIMIT_RETRIES = 6
+
 
 def parse_optional_date(raw: str | date | None) -> date | None:
     if raw is None or raw == "":
@@ -95,20 +99,33 @@ def ensure_marketplace_account_registered(
 
 
 def extract_retry_after_seconds(exc: Exception, *, min_seconds: int = 60) -> int:
-    """Extract Retry-After / X-Ratelimit-Retry seconds from HTTP 420/429 exceptions."""
+    """Extract Retry-After / X-Ratelimit-Retry seconds (numeric or HTTP-date) from 420/429."""
     raw_val: int | None = None
     if hasattr(exc, "retry_after_seconds"):
         with contextlib.suppress(Exception):
             raw_val = int(exc.retry_after_seconds)
     if raw_val is None and isinstance(exc, httpx.HTTPStatusError) and exc.response is not None:
-        headers = exc.response.headers
-        for hdr in ("Retry-After", "retry-after", "X-Ratelimit-Retry", "x-ratelimit-retry"):
-            val = headers.get(hdr)
-            if val:
-                with contextlib.suppress(ValueError):
-                    raw_val = int(float(val))
-                    break
+        parsed = parse_retry_after_seconds(exc.response)
+        if parsed is not None:
+            raw_val = max(1, round(parsed))
+        else:
+            headers = exc.response.headers
+            for hdr in ("X-Ratelimit-Retry", "x-ratelimit-retry"):
+                val = headers.get(hdr)
+                if val:
+                    with contextlib.suppress(ValueError):
+                        raw_val = int(float(val))
+                        break
     return max(min_seconds, raw_val or min_seconds)
+
+
+def reset_rate_limit_budget(
+    redis_client: Any, *, marketplace: str, source: str, account_id: str
+) -> None:
+    if redis_client is None or not hasattr(redis_client, "delete"):
+        return
+    with contextlib.suppress(Exception):
+        redis_client.delete(f"ratelimit:attempts:{marketplace}:{source}:{account_id}")
 
 
 def schedule_rate_limit_retry(
@@ -160,8 +177,9 @@ def handle_collector_rate_limit(
     retry_kwargs: dict[str, Any] | None = None,
     backfill_days: int | None = None,
     min_retry_seconds: int = 60,
+    max_retry_attempts: int = DEFAULT_MAX_RATE_LIMIT_RETRIES,
 ) -> dict[str, Any]:
-    """Record partial/rate_limited state and schedule a single resume task."""
+    """Record partial/rate_limited state and schedule a single resume task within a retry budget."""
     status = "partial" if completed_to is not None else "rate_limited"
     if watermark and completed_to is not None:
         wm_ts = datetime.combine(completed_to, datetime.max.time(), tzinfo=UTC)
@@ -169,8 +187,12 @@ def handle_collector_rate_limit(
 
     retry_after = extract_retry_after_seconds(exc, min_seconds=min_retry_seconds)
     effective_kwargs = dict(retry_kwargs or {})
+    remaining_from: str | None = None
+    remaining_to: str | None = None
     if completed_to is not None and requested_to is not None and completed_to < requested_to:
         next_from = (completed_to + timedelta(days=1)).isoformat()
+        remaining_from = next_from
+        remaining_to = requested_to.isoformat()
         effective_kwargs.setdefault("date_from", next_from)
         effective_kwargs.setdefault("date_to", requested_to.isoformat())
         with contextlib.suppress(Exception):
@@ -180,29 +202,52 @@ def handle_collector_rate_limit(
                 ex=3600,
             )
     elif requested_from is not None and requested_to is not None:
+        remaining_from = requested_from.isoformat()
+        remaining_to = requested_to.isoformat()
         effective_kwargs.setdefault("date_from", requested_from.isoformat())
         effective_kwargs.setdefault("date_to", requested_to.isoformat())
 
     if backfill_days is not None:
         effective_kwargs.setdefault("days", backfill_days)
 
-    schedule_rate_limit_retry(
-        redis_client,
-        marketplace=marketplace,
-        source=source,
-        account_id=account_id,
-        task_name=task_name,
-        retry_after_seconds=retry_after,
-        kwargs=effective_kwargs,
-    )
+    attempts = 1
+    attempts_key = f"ratelimit:attempts:{marketplace}:{source}:{account_id}"
+    if redis_client is not None:
+        with contextlib.suppress(Exception):
+            if hasattr(redis_client, "incr"):
+                attempts = int(redis_client.incr(attempts_key))
+                if hasattr(redis_client, "expire"):
+                    redis_client.expire(attempts_key, 24 * 3600)
+            elif hasattr(redis_client, "get") and hasattr(redis_client, "set"):
+                prev = redis_client.get(attempts_key)
+                attempts = (int(prev) if prev is not None else 0) + 1
+                redis_client.set(attempts_key, str(attempts), ex=24 * 3600)
+
+    safe_max_retries = max(1, int(max_retry_attempts))
+    budget_exhausted = attempts > safe_max_retries
+    retry_scheduled = False
+    if not budget_exhausted:
+        retry_scheduled = schedule_rate_limit_retry(
+            redis_client,
+            marketplace=marketplace,
+            source=source,
+            account_id=account_id,
+            task_name=task_name,
+            retry_after_seconds=retry_after,
+            kwargs=effective_kwargs,
+        )
 
     status_code = (
         exc.response.status_code
         if isinstance(exc, httpx.HTTPStatusError) and exc.response is not None
         else 420
     )
-    reason = f"rate_limited_{status_code}"
-    next_retry_at = (datetime.now(UTC) + timedelta(seconds=retry_after)).isoformat()
+    reason = "rate_limit_budget_exhausted" if budget_exhausted else f"rate_limited_{status_code}"
+    next_retry_at = (
+        None
+        if budget_exhausted
+        else (datetime.now(UTC) + timedelta(seconds=retry_after)).isoformat()
+    )
     endpoint = str(
         exc.request.url
         if isinstance(exc, httpx.HTTPStatusError) and exc.request is not None
@@ -217,6 +262,11 @@ def handle_collector_rate_limit(
         "completed_to": completed_to.isoformat() if completed_to else None,
         "requested_from": requested_from.isoformat() if requested_from else None,
         "requested_to": requested_to.isoformat() if requested_to else None,
+        "remaining_from": remaining_from,
+        "remaining_to": remaining_to,
+        "retry_attempts": attempts,
+        "max_retry_attempts": safe_max_retries,
+        "retry_scheduled": retry_scheduled,
         "rows": total_inserted,
     }
     log_task_run(
@@ -235,7 +285,13 @@ def handle_collector_rate_limit(
         "rows": total_inserted,
         "run_id": run_id,
         "retry_after_seconds": retry_after,
+        "next_retry_at": next_retry_at,
         "completed_to": meta["completed_to"],
+        "remaining_from": remaining_from,
+        "remaining_to": remaining_to,
+        "retry_attempts": attempts,
+        "max_retry_attempts": safe_max_retries,
+        "retry_scheduled": retry_scheduled,
     }
 
 

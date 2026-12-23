@@ -18,6 +18,14 @@ from app.utils.celery_helpers import shared_task
 from app.utils.collection import insert_rows
 from app.utils.locking import LockNotAcquiredError, lock_scope
 from app.utils.metrics import observe_empty_payload
+from app.utils.report_quota import (
+    YM_SHOWS_SALES_DEFAULT_MAX_RETRIES,
+    ReportQuotaCoordinator,
+    ShowsSalesCheckpointStore,
+    completed_bounds_for_job,
+    remaining_windows_for_job,
+    resolve_ym_shows_sales_interval_seconds,
+)
 from app.utils.runtime import get_ch_client, get_redis_client, log_task_run, new_run_context
 from app.utils.sync_control import trigger_post_backfill_rebuild
 from app.utils.watermarks import get_watermark, set_watermark
@@ -46,6 +54,11 @@ from common.dates_msk import moscow_today
 from common.marketplace_credentials import ensure_ym_account_registered
 
 LOGGER = structlog.get_logger(__name__)
+
+
+def _utc_now() -> datetime:
+    return datetime.now(UTC)
+
 
 YM_BUSINESS_ID = os.getenv("YM_BUSINESS_ID", "")
 YM_CAMPAIGN_ID = os.getenv("YM_CAMPAIGN_ID", "")
@@ -235,9 +248,11 @@ def _schedule_ym_retry(
     task_name: str,
     retry_after_seconds: int,
     kwargs: dict[str, Any] | None = None,
+    dedup_suffix: str = "",
 ) -> bool:
     """Schedule a single delayed retry using a Redis dedup lock."""
-    key = f"ratelimit:ym:{source}:{account_id}"
+    suffix = f":{dedup_suffix}" if dedup_suffix else ""
+    key = f"ratelimit:ym:{source}:{account_id}{suffix}"
     try:
         acquired = redis_client.set(key, "1", nx=True, ex=max(1, int(retry_after_seconds)))
     except Exception:
@@ -1126,8 +1141,12 @@ def _resolve_backfill_start_day(days: int, date_from: str | None, date_to: str |
 
 @shared_task(name="tasks.ym_collect.ym_orders_recent")
 @credentials.marketplace_task("ym")
-def ym_orders_recent(account_id: str | None = None) -> dict[str, Any]:
-    return _orders(30, recent=True, account_id=account_id)
+def ym_orders_recent(
+    account_id: str | None = None,
+    date_from: str | None = None,
+    date_to: str | None = None,
+) -> dict[str, Any]:
+    return _orders(30, recent=True, date_from=date_from, date_to=date_to, account_id=account_id)
 
 
 @shared_task(name="tasks.ym_collect.ym_orders_backfill_days")
@@ -1512,20 +1531,36 @@ def _normalize_campaign_id(val: Any) -> str:
     return s
 
 
-_CAMPAIGN_ROW_KEYS = (
+_BUSINESS_ROW_KEYS = (
+    "businessId",
+    "BUSINESS_ID",
+    "business_id",
+    "ID бизнес-аккаунта",
+)
+_PARTNER_ROW_KEYS = (
     "partnerId",
-    "campaignId",
-    "saleCampaignId",
-    "SALE_CAMPAIGN_ID",
+    "PARTNER_ID",
+    "partner_id",
     "ID магазинов",
     "ID магазина",
+)
+_EXPLICIT_CAMPAIGN_ROW_KEYS = (
+    "campaignId",
+    "CAMPAIGN_ID",
+    "campaign_id",
+    "saleCampaignId",
+    "SALE_CAMPAIGN_ID",
     "Номер кампании",
 )
-_ORDER_ROW_KEYS = ("orderId", "order_id", "Номер заказа", "Номер заказа или отгрузки")
+_CAMPAIGN_ROW_KEYS = (
+    *_EXPLICIT_CAMPAIGN_ROW_KEYS,
+    *_PARTNER_ROW_KEYS,
+)
+_ORDER_ROW_KEYS = ("orderId", "ORDER_ID", "order_id", "Номер заказа", "Номер заказа или отгрузки")
 
 
-def _extract_row_campaign_ids(row: dict[str, Any]) -> list[str]:
-    for key in _CAMPAIGN_ROW_KEYS:
+def _extract_id_list_from_keys(row: dict[str, Any], keys: tuple[str, ...]) -> list[str]:
+    for key in keys:
         raw = row.get(key)
         if raw is None or str(raw).strip() == "":
             continue
@@ -1535,6 +1570,23 @@ def _extract_row_campaign_ids(row: dict[str, Any]) -> list[str]:
         if parts:
             return parts
     return []
+
+
+def _extract_row_business_id(row: dict[str, Any]) -> str:
+    parts = _extract_id_list_from_keys(row, _BUSINESS_ROW_KEYS)
+    return parts[0] if parts else ""
+
+
+def _extract_row_partner_ids(row: dict[str, Any]) -> list[str]:
+    return _extract_id_list_from_keys(row, _PARTNER_ROW_KEYS)
+
+
+def _extract_row_explicit_campaign_ids(row: dict[str, Any]) -> list[str]:
+    return _extract_id_list_from_keys(row, _EXPLICIT_CAMPAIGN_ROW_KEYS)
+
+
+def _extract_row_campaign_ids(row: dict[str, Any]) -> list[str]:
+    return _extract_id_list_from_keys(row, _CAMPAIGN_ROW_KEYS)
 
 
 def _extract_row_order_id(row: dict[str, Any]) -> int | None:
@@ -1548,16 +1600,201 @@ def _extract_row_order_id(row: dict[str, Any]) -> int | None:
     return None
 
 
+def _parse_partner_map_env(raw: str) -> dict[str, set[str]]:
+    """Parse optional YM_PARTNER_MAP ('partnerId:accountId,...' or JSON dict)."""
+    text = str(raw or "").strip()
+    if not text:
+        return {}
+    out: dict[str, set[str]] = {}
+    if text.startswith("{"):
+        try:
+            import json
+
+            parsed = json.loads(text)
+            if isinstance(parsed, dict):
+                for pid, aids in parsed.items():
+                    npid = _normalize_campaign_id(pid)
+                    if not npid:
+                        continue
+                    if isinstance(aids, (list, tuple, set)):
+                        for aid in aids:
+                            if str(aid).strip():
+                                out.setdefault(npid, set()).add(str(aid).strip())
+                    elif str(aids or "").strip():
+                        out.setdefault(npid, set()).add(str(aids).strip())
+                return out
+        except Exception:
+            LOGGER.warning("ym_partner_map_json_parse_failed", exc_info=True)
+            return {}
+    for entry in text.replace(";", ",").split(","):
+        if ":" not in entry:
+            continue
+        pid_raw, aid_raw = entry.split(":", 1)
+        npid = _normalize_campaign_id(pid_raw)
+        aid = aid_raw.strip()
+        if npid and aid:
+            out.setdefault(npid, set()).add(aid)
+    return out
+
+
+def _extract_payload_partner_ids(payload_raw: Any) -> list[str]:
+    if not payload_raw:
+        return []
+    payload = payload_raw
+    if isinstance(payload_raw, str):
+        try:
+            import json
+
+            payload = json.loads(payload_raw)
+        except Exception:
+            return []
+    if not isinstance(payload, dict):
+        return []
+    out: list[str] = []
+    for key in ("partnerId", "partner_id", "shopId", "shop_id"):
+        val = _normalize_campaign_id(payload.get(key))
+        if val and val not in out:
+            out.append(val)
+    for nested_key in ("partner", "shop"):
+        nested = payload.get(nested_key)
+        if isinstance(nested, dict):
+            val = _normalize_campaign_id(nested.get("id"))
+            if val and val not in out:
+                out.append(val)
+    return out
+
+
+def _load_allowed_organization_accounts(
+    ch: Any,
+    account_ids: list[str],
+    organization_id: str,
+) -> tuple[set[str], bool]:
+    """Verify accounts belong to organization_id via dim_account.
+
+    Accounts not yet registered in dim_account remain allowed; accounts explicitly
+    assigned to a different organization are excluded.
+    """
+    allowed = {str(aid) for aid in account_ids if str(aid).strip()}
+    if not allowed or not organization_id or ch is None or not hasattr(ch, "query"):
+        return allowed, False
+    try:
+        rows = ch.query(
+            "SELECT account_id, organization_id FROM dim_account FINAL"
+            " WHERE marketplace = 'ym' AND account_id IN {aids:Array(String)}",
+            parameters={"aids": sorted(allowed)},
+        ).result_rows
+    except Exception:
+        LOGGER.warning(
+            "ym_org_account_scope_load_failed",
+            organization_id=organization_id,
+            exc_info=True,
+        )
+        return set(), True
+    for aid, oid in rows:
+        aid_s = str(aid or "")
+        oid_s = str(oid or "")
+        if aid_s in allowed and oid_s and oid_s != organization_id:
+            allowed.discard(aid_s)
+    return allowed, False
+
+
+def _load_ym_partner_directory(
+    ch: Any,
+    targets: list[tuple[str, str]],
+    *,
+    business_id: str,
+    organization_id: str = "",
+    extra_partner_map: dict[str, Any] | None = None,
+) -> tuple[dict[str, set[str]], set[str], bool]:
+    """Load verified partnerId -> set[account_id] directory scoped to organization & business.
+
+    Returns (partner_to_aids, allowed_aids, directory_failed).
+    Never silently swallows DB errors so callers can defer ambiguous rows safely.
+    """
+    all_aids = [aid for _, aid in targets]
+    allowed_aids, org_failed = _load_allowed_organization_accounts(ch, all_aids, organization_id)
+    if org_failed:
+        return {}, set(), True
+
+    norm_biz = _normalize_campaign_id(business_id)
+    partner_to_aids: dict[str, set[str]] = {}
+    accounts_with_explicit_partner: set[str] = set()
+
+    # 1. Explicit partner map passed programmatically or via YM_PARTNER_MAP env
+    env_map = _parse_partner_map_env(os.getenv("YM_PARTNER_MAP", ""))
+    for pid, aids in env_map.items():
+        valid = aids & allowed_aids
+        if valid:
+            partner_to_aids.setdefault(pid, set()).update(valid)
+            accounts_with_explicit_partner.update(valid)
+
+    if isinstance(extra_partner_map, dict):
+        for pid, aids in extra_partner_map.items():
+            npid = _normalize_campaign_id(pid)
+            if not npid:
+                continue
+            vals = (
+                {str(a) for a in aids if str(a).strip()}
+                if isinstance(aids, (list, tuple, set))
+                else ({str(aids).strip()} if str(aids or "").strip() else set())
+            )
+            valid = vals & allowed_aids
+            if valid:
+                partner_to_aids.setdefault(npid, set()).update(valid)
+                accounts_with_explicit_partner.update(valid)
+
+    # 2. ClickHouse raw_ym_campaigns directory (scoped to business_id & allowed_aids)
+    if ch is not None and allowed_aids and hasattr(ch, "query"):
+        try:
+            rows = ch.query(
+                "SELECT account_id, business_id, campaign_id, payload FROM raw_ym_campaigns FINAL"
+                " WHERE account_id IN {aids:Array(String)}",
+                parameters={"aids": sorted(allowed_aids)},
+            ).result_rows
+        except Exception:
+            LOGGER.warning(
+                "ym_partner_directory_load_failed",
+                business_id=norm_biz,
+                exc_info=True,
+            )
+            return {}, allowed_aids, True
+        for row_aid, row_biz, _row_cid, payload_raw in rows:
+            aid_s = str(row_aid or "")
+            if aid_s not in allowed_aids:
+                continue
+            row_biz_norm = _normalize_campaign_id(row_biz)
+            if norm_biz and row_biz_norm and row_biz_norm != norm_biz:
+                continue
+            for pid in _extract_payload_partner_ids(payload_raw):
+                partner_to_aids.setdefault(pid, set()).add(aid_s)
+                accounts_with_explicit_partner.add(aid_s)
+
+    # 3. Standard YM identity (campaignId == partnerId) ONLY for accounts without a different
+    #    explicit partnerId and ONLY if that ID is not claimed by an explicit partner mapping.
+    for cid, aid in targets:
+        if aid not in allowed_aids or aid in accounts_with_explicit_partner:
+            continue
+        ncid = _normalize_campaign_id(cid)
+        if ncid and ncid not in partner_to_aids:
+            partner_to_aids[ncid] = {aid}
+
+    return partner_to_aids, allowed_aids, False
+
+
 def _load_order_owners(
     ch: Any, rows: list[dict[str, Any]], account_ids: list[str]
-) -> dict[int, str]:
+) -> tuple[dict[int, set[str]], bool]:
+    """Load order_id -> set[account_id] across all allowed business accounts.
+
+    Never overwrites multiple owners with the last result; reports DB failures explicitly.
+    """
     if ch is None or not account_ids or not hasattr(ch, "query"):
-        return {}
+        return {}, False
     order_ids = sorted({oid for row in rows if (oid := _extract_row_order_id(row)) is not None})
     if not order_ids:
-        return {}
-    owners: dict[int, str] = {}
-    with contextlib.suppress(Exception):
+        return {}, False
+    owners: dict[int, set[str]] = {}
+    try:
         for offset in range(0, len(order_ids), 2000):
             batch = order_ids[offset : offset + 2000]
             for oid, aid in ch.query(
@@ -1566,8 +1803,237 @@ def _load_order_owners(
                 parameters={"aids": account_ids, "oids": batch},
             ).result_rows:
                 if oid is not None and aid:
-                    owners[int(oid)] = str(aid)
-    return owners
+                    owners.setdefault(int(oid), set()).add(str(aid))
+    except Exception:
+        LOGGER.warning("ym_order_owners_load_failed", exc_info=True)
+        return {}, True
+    return owners, False
+
+
+def _route_ym_business_rows_detailed(
+    rows: list[dict[str, Any]],
+    targets: list[tuple[str, str]],
+    *,
+    active_targets: list[tuple[str, str]] | None = None,
+    business_id: str = "",
+    organization_id: str = "",
+    ch: Any = None,
+    partner_directory: dict[str, set[str]] | None = None,
+    directory_lookup_failed: bool | None = None,
+    allowed_aids_override: set[str] | None = None,
+    order_owners_cache: dict[int, set[str]] | None = None,
+    extra_partner_map: dict[str, Any] | None = None,
+) -> tuple[dict[str, list[dict[str, Any]]], dict[str, Any]]:
+    """Route business-wide YM report rows with strict ID separation and conflict detection.
+
+    Accounting invariant:
+      file_rows == routed_rows + other_shop_rows + unmatched_rows + conflict_rows
+    """
+    effective_active = active_targets if active_targets is not None else targets
+    active_aids = {aid for _, aid in effective_active}
+    norm_expected_biz = _normalize_campaign_id(business_id)
+
+    if (
+        partner_directory is None
+        or directory_lookup_failed is None
+        or allowed_aids_override is None
+    ):
+        loaded_partners, loaded_allowed, loaded_failed = _load_ym_partner_directory(
+            ch,
+            targets,
+            business_id=norm_expected_biz,
+            organization_id=organization_id,
+            extra_partner_map=extra_partner_map,
+        )
+        partner_to_aids = partner_directory if partner_directory is not None else loaded_partners
+        allowed_aids = (
+            allowed_aids_override if allowed_aids_override is not None else loaded_allowed
+        )
+        dir_failed = (
+            directory_lookup_failed if directory_lookup_failed is not None else loaded_failed
+        )
+    else:
+        partner_to_aids = partner_directory
+        allowed_aids = allowed_aids_override
+        dir_failed = directory_lookup_failed
+
+    cid_to_aid = {
+        _normalize_campaign_id(cid): aid
+        for cid, aid in targets
+        if aid in allowed_aids and _normalize_campaign_id(cid)
+    }
+    aid_to_cid = {aid: cid for cid, aid in targets}
+    allowed_aids_list = sorted(allowed_aids)
+
+    order_owners_failed = False
+    if order_owners_cache is None:
+        owners_map, order_owners_failed = _load_order_owners(ch, rows, allowed_aids_list)
+        order_owners_cache = owners_map
+    else:
+        missing_rows = [
+            row
+            for row in rows
+            if (oid := _extract_row_order_id(row)) is not None and oid not in order_owners_cache
+        ]
+        if missing_rows:
+            loaded_owners, order_owners_failed = _load_order_owners(
+                ch, missing_rows, allowed_aids_list
+            )
+            for oid, aids in loaded_owners.items():
+                order_owners_cache.setdefault(oid, set()).update(aids)
+
+    # Pre-scan to distinguish unconfigured other-shop partnerIds from our own shop's
+    # unmapped partnerId (which appears on orders owned by allowed_aids).
+    partners_seen_on_our_orders: set[str] = set()
+    any_known_partner_matched = False
+    if not dir_failed:
+        for row in rows:
+            row_biz = _extract_row_business_id(row)
+            if norm_expected_biz and row_biz and row_biz != norm_expected_biz:
+                continue
+            pids = _extract_row_partner_ids(row)
+            if pids and any((partner_to_aids.get(pid) or set()) & allowed_aids for pid in pids):
+                any_known_partner_matched = True
+            if not order_owners_failed:
+                oid_pre = _extract_row_order_id(row)
+                if oid_pre is not None and pids:
+                    pre_owners = (order_owners_cache.get(oid_pre) or set()) & allowed_aids
+                    if len(pre_owners) == 1:
+                        partners_seen_on_our_orders.update(pids)
+
+    routed: dict[str, list[dict[str, Any]]] = {aid: [] for _, aid in targets}
+    routing_reasons: dict[str, int] = {}
+    routed_rows = 0
+    other_shop_rows = 0
+    unmatched_rows = 0
+    conflict_rows = 0
+
+    def _inc_reason(reason: str) -> None:
+        routing_reasons[reason] = routing_reasons.get(reason, 0) + 1
+
+    for row in rows:
+        # 1. Business scope check BEFORE any matching
+        row_biz = _extract_row_business_id(row)
+        if norm_expected_biz and row_biz and row_biz != norm_expected_biz:
+            other_shop_rows += 1
+            _inc_reason("foreign_business")
+            continue
+
+        # 2. Extract explicit campaignId, partnerId, and orderId separately
+        explicit_cids = _extract_row_explicit_campaign_ids(row)
+        partner_ids = _extract_row_partner_ids(row)
+        oid = _extract_row_order_id(row)
+
+        # 3. Evaluate order owner signal (multi-owner safe)
+        order_aid: str | None = None
+        order_ambiguous = False
+        if oid is not None and not order_owners_failed:
+            owners = (order_owners_cache.get(oid) or set()) & allowed_aids
+            if len(owners) > 1:
+                order_ambiguous = True
+            elif len(owners) == 1:
+                order_aid = next(iter(owners))
+
+        # 4. Evaluate explicit campaignId signal
+        campaign_aid: str | None = None
+        if explicit_cids:
+            matched_cids = [c for c in explicit_cids if c in cid_to_aid]
+            matched_camp_aids = {cid_to_aid[c] for c in matched_cids}
+            if not matched_camp_aids:
+                if order_aid is not None or order_ambiguous:
+                    conflict_rows += 1
+                    _inc_reason("campaign_order_conflict")
+                else:
+                    other_shop_rows += 1
+                    _inc_reason("foreign_campaign")
+                continue
+            if len(matched_camp_aids) > 1:
+                conflict_rows += 1
+                _inc_reason("ambiguous_campaign_link")
+                continue
+            campaign_aid = next(iter(matched_camp_aids))
+
+        # 5. Evaluate partnerId (shop) signal against verified directory
+        partner_aid: str | None = None
+        if partner_ids:
+            if dir_failed:
+                # Directory failed: defer even if order matches so we never misroute
+                unmatched_rows += 1
+                _inc_reason("directory_lookup_failed")
+                continue
+            matched_partner_aids: set[str] = set()
+            for pid in partner_ids:
+                matched_partner_aids.update((partner_to_aids.get(pid) or set()) & allowed_aids)
+            if len(matched_partner_aids) > 1:
+                conflict_rows += 1
+                _inc_reason("ambiguous_partner_link")
+                continue
+            if len(matched_partner_aids) == 1:
+                partner_aid = next(iter(matched_partner_aids))
+        elif dir_failed and campaign_aid is None:
+            unmatched_rows += 1
+            _inc_reason("directory_lookup_failed")
+            continue
+
+        # 6. Check order ambiguity and cross-signal conflicts
+        if order_ambiguous:
+            conflict_rows += 1
+            _inc_reason("ambiguous_order_owner")
+            continue
+        if campaign_aid is not None and partner_aid is not None and campaign_aid != partner_aid:
+            conflict_rows += 1
+            _inc_reason("campaign_partner_conflict")
+            continue
+        if campaign_aid is not None and order_aid is not None and campaign_aid != order_aid:
+            conflict_rows += 1
+            _inc_reason("campaign_order_conflict")
+            continue
+        if partner_aid is not None and order_aid is not None and partner_aid != order_aid:
+            conflict_rows += 1
+            _inc_reason("partner_order_conflict")
+            continue
+
+        # 7. Final resolution (never auto-assign unknown rows to primary/sole account)
+        resolved_aid = campaign_aid or partner_aid or order_aid
+        if resolved_aid is None:
+            if oid is not None and order_owners_failed:
+                unmatched_rows += 1
+                _inc_reason("order_owners_lookup_failed")
+            elif (
+                partner_ids
+                and any_known_partner_matched
+                and not any(pid in partners_seen_on_our_orders for pid in partner_ids)
+            ):
+                other_shop_rows += 1
+                _inc_reason("other_shop_unconfigured_partner")
+            elif oid is None:
+                unmatched_rows += 1
+                _inc_reason("unmatched_no_order")
+            else:
+                unmatched_rows += 1
+                _inc_reason("unmatched_unknown_order")
+            continue
+
+        if resolved_aid in active_aids:
+            routed.setdefault(resolved_aid, []).append(
+                {**row, "_campaignId": aid_to_cid.get(resolved_aid, "")}
+            )
+            routed_rows += 1
+        else:
+            other_shop_rows += 1
+            _inc_reason("other_shop")
+
+    stats = {
+        "file_rows": len(rows),
+        "routed_rows": routed_rows,
+        "other_shop_rows": other_shop_rows,
+        "unmatched_rows": unmatched_rows,
+        "conflict_rows": conflict_rows,
+        "routing_reasons": routing_reasons,
+        "directory_lookup_failed": dir_failed,
+        "order_owners_lookup_failed": order_owners_failed,
+    }
+    return routed, stats
 
 
 def _route_ym_business_rows(
@@ -1576,60 +2042,35 @@ def _route_ym_business_rows(
     *,
     primary_account_id: str,
     ch: Any = None,
-    order_owners_cache: dict[int, str] | None = None,
+    order_owners_cache: dict[int, set[str]] | None = None,
+    business_id: str = "",
+    organization_id: str = "",
+    active_targets: list[tuple[str, str]] | None = None,
 ) -> tuple[dict[str, list[dict[str, Any]]], int]:
-    """Route business-wide YM report rows to account_ids without duplicating shared rows.
-
-    Returns (rows_by_account_id, dropped_foreign_count).
-    """
-    cid_to_aid = {_normalize_campaign_id(cid): aid for cid, aid in targets}
-    aid_to_cid = {aid: cid for cid, aid in targets}
-    all_aids = [aid for _, aid in targets]
-    if order_owners_cache is None:
-        order_owners_cache = _load_order_owners(ch, rows, all_aids)
-    else:
-        missing_oids = [
-            row
-            for row in rows
-            if (oid := _extract_row_order_id(row)) is not None and oid not in order_owners_cache
-        ]
-        if missing_oids:
-            order_owners_cache.update(_load_order_owners(ch, missing_oids, all_aids))
-
-    routed: dict[str, list[dict[str, Any]]] = {aid: [] for _, aid in targets}
-    dropped_foreign = 0
-    primary_cid = aid_to_cid.get(primary_account_id, targets[0][0] if targets else "")
-
-    for row in rows:
-        explicit_cids = _extract_row_campaign_ids(row)
-        if explicit_cids:
-            matched_cid = next((c for c in explicit_cids if c in cid_to_aid), None)
-            if matched_cid is None:
-                dropped_foreign += 1
-                continue
-            target_aid = cid_to_aid[matched_cid]
-            routed[target_aid].append({**row, "_campaignId": matched_cid})
-            continue
-        oid = _extract_row_order_id(row)
-        if oid is not None and oid in order_owners_cache:
-            owner_aid = order_owners_cache[oid]
-            if owner_aid in routed:
-                routed[owner_aid].append(
-                    {**row, "_campaignId": aid_to_cid.get(owner_aid, primary_cid)}
-                )
-                continue
-        if primary_account_id in routed:
-            routed[primary_account_id].append({**row, "_campaignId": primary_cid})
-
-    return routed, dropped_foreign
+    """Backward-compatible wrapper returning (rows_by_account_id, excluded_count)."""
+    del primary_account_id  # Unknown rows are never auto-assigned to primary account
+    routed, stats = _route_ym_business_rows_detailed(
+        rows,
+        targets,
+        active_targets=active_targets,
+        business_id=business_id,
+        organization_id=organization_id,
+        ch=ch,
+        order_owners_cache=order_owners_cache,
+    )
+    excluded = stats["other_shop_rows"] + stats["unmatched_rows"] + stats["conflict_rows"]
+    return routed, excluded
 
 
 def _row_matches_campaign(
     row: dict[str, Any], target_cid: str, *, allow_unattributed: bool = False
 ) -> bool:
-    parts = _extract_row_campaign_ids(row)
-    if parts:
-        return _normalize_campaign_id(target_cid) in parts
+    explicit = _extract_row_explicit_campaign_ids(row)
+    if explicit:
+        return _normalize_campaign_id(target_cid) in explicit
+    partners = _extract_row_partner_ids(row)
+    if partners:
+        return _normalize_campaign_id(target_cid) in partners
     return allow_unattributed
 
 
@@ -1643,101 +2084,451 @@ def _collect_shows_sales_report(
     date_from: str | date | None = None,
     date_to: str | date | None = None,
     account_id: str | None = None,
+    job_id: str | None = None,
+    tariff_tier: str | None = None,
+    max_retry_attempts: int = YM_SHOWS_SALES_DEFAULT_MAX_RETRIES,
 ) -> dict[str, Any]:
     safe = max(1, min(days, 730))
     recent = name.endswith("recent")
+    source = "ym_funnel"
+    task_name = f"tasks.ym_collect.{name}"
+    mode = "recent" if recent else "backfill"
 
-    campaign_index = 0
+    def _parse_funnel_rows(
+        records: list[dict[str, Any]], *, run_id: str, resolved_account: str
+    ) -> list[dict[str, Any]]:
+        parsed = parser(records, run_id=run_id, account_id=resolved_account)
+        return [
+            {
+                "run_id": run_id,
+                "account_id": resolved_account,
+                "day": row["day"],
+                "offer_id": row.get("offer_id", ""),
+                "product_id": row.get("product_id", 0),
+                "shows": row.get("shows", 0),
+                "clicks": row.get("clicks", 0),
+                "to_cart": row.get("to_cart", 0),
+                "orders": row.get("orders", 0),
+                "revenue": row.get("revenue", 0.0),
+                "ingested_at": row["ingested_at"],
+            }
+            for row in parsed
+        ]
+
+    def _build_progress_payload(
+        job: dict[str, Any],
+        *,
+        status: str,
+        reason: str,
+        run_id: str,
+        aid: str,
+        cid: str,
+        rows_this_run: int,
+        retry_after_seconds: int | None = None,
+        retry_scheduled: bool | None = None,
+    ) -> tuple[dict[str, Any], dict[str, Any]]:
+        comp_from, comp_to = completed_bounds_for_job(job)
+        rem_windows = remaining_windows_for_job(job)
+        meta: dict[str, Any] = {
+            "account_id": aid,
+            "campaign_id": cid,
+            "source": source,
+            "job_id": job["job_id"],
+            "requested_from": job["requested_from"],
+            "requested_to": job["requested_to"],
+            "completed_from": comp_from,
+            "completed_to": comp_to,
+            "completed_windows": list(job.get("completed_windows") or []),
+            "remaining_windows": rem_windows,
+            "empty_windows": list(job.get("empty_windows") or []),
+            "retry_attempts": int(job.get("retry_attempts") or 0),
+            "max_retry_attempts": int(job.get("max_retry_attempts") or max_retry_attempts),
+            "next_retry_at": job.get("next_retry_at"),
+            "reason": reason,
+            "published": False,
+            "rows": rows_this_run,
+            "total_job_rows": int(job.get("total_inserted") or 0),
+        }
+        if retry_after_seconds is not None:
+            meta["retry_after_seconds"] = int(retry_after_seconds)
+        if retry_scheduled is not None:
+            meta["retry_scheduled"] = bool(retry_scheduled)
+        result: dict[str, Any] = {
+            "status": status,
+            "reason": reason,
+            "rows": rows_this_run,
+            "total_job_rows": int(job.get("total_inserted") or 0),
+            "run_id": run_id,
+            "account_id": aid,
+            "job_id": job["job_id"],
+            "requested_from": job["requested_from"],
+            "requested_to": job["requested_to"],
+            "completed_from": comp_from,
+            "completed_to": comp_to,
+            "completed_windows": list(job.get("completed_windows") or []),
+            "remaining_windows": rem_windows,
+            "empty_windows": list(job.get("empty_windows") or []),
+            "next_retry_at": job.get("next_retry_at"),
+            "retry_attempts": int(job.get("retry_attempts") or 0),
+            "max_retry_attempts": int(job.get("max_retry_attempts") or max_retry_attempts),
+        }
+        if retry_after_seconds is not None:
+            result["retry_after_seconds"] = int(retry_after_seconds)
+        if retry_scheduled is not None:
+            result["retry_scheduled"] = bool(retry_scheduled)
+        return result, meta
 
     def run_target(cid: str, aid: str) -> dict[str, Any]:
-        nonlocal campaign_index
-        if campaign_index > 0 and REPORT_WINDOW_PAUSE_SECONDS > 0:
-            sleep_seconds(REPORT_WINDOW_PAUSE_SECONDS)
-        campaign_index += 1
+        run_id, started = new_run_context()
+        client = _client()
+        if client is None:
+            missing = _missing_ym_keys()
+            return {
+                "status": "skipped",
+                "reason": (
+                    f"Яндекс Маркет (ym): не заданы обязательные параметры ({', '.join(missing)})"
+                ),
+            }
+        ch = get_ch_client()
+        redis_client = get_redis_client()
+        if recent:
+            sync_cfg = _get_ym_sync_settings(ch, source)
+            if not sync_cfg["enabled"]:
+                client.close()
+                return {"status": "skipped", "reason": "disabled_in_sync_settings"}
+        with contextlib.suppress(Exception):
+            ensure_ym_account_registered(ch, aid, organization_id=credentials.organization_id("ym"))
 
-        def fetch(client: YmClient, now: datetime) -> list[dict[str, Any]]:
-            source = "ym_funnel"
-            explicit_from = _parse_optional_date(date_from)
-            explicit_to = _parse_optional_date(date_to)
-            end_limit = min(explicit_to, now.date()) if explicit_to else now.date()
-            if explicit_from is not None:
-                start = explicit_from
-            elif recent:
-                ch = get_ch_client()
-                sync_cfg = _get_ym_sync_settings(ch, source)
-                wm = get_watermark(
-                    ch, source, aid, initial_days=max(safe, sync_cfg["history_days"])
+        rows_this_run = 0
+        try:
+            with lock_scope(
+                redis_client,
+                source=source,
+                account_id=aid,
+                ttl_seconds=1800,
+                auto_renew=True,
+            ) as lock:
+                now = _utc_now()
+                biz_id = _business_id()
+                quota_scope = biz_id or cid
+                interval_seconds = resolve_ym_shows_sales_interval_seconds(tariff_tier)
+                quota = ReportQuotaCoordinator(
+                    redis_client,
+                    marketplace="ym",
+                    report_type="shows-sales",
+                    scope_id=quota_scope,
+                    now_fn=_utc_now,
                 )
-                start = (wm - timedelta(days=sync_cfg["overlap_days"])).date()
-            else:
-                start = (now - timedelta(days=safe)).date()
-            start = max(date(2022, 1, 1), min(start, end_limit))
-            req_start = start
-            req_end = end_limit
-            flush = _WINDOW_FLUSH_CTX.get()
-            result: list[dict[str, Any]] = []
-            window_index = 0
-            while start <= end_limit:
-                if window_index > 0 and flush is not None and REPORT_WINDOW_PAUSE_SECONDS > 0:
-                    sleep_seconds(REPORT_WINDOW_PAUSE_SECONDS)
-                end = min(start + timedelta(days=29), end_limit)
-                body: dict[str, Any] = {
-                    "dateFrom": start.isoformat(),
-                    "dateTo": end.isoformat(),
-                    "campaignId": int(cid),
-                    "grouping": "OFFERS",
-                }
-                report_rows = [
-                    normalize_report_row(r)
-                    for r in client.generate_and_fetch_report("shows-sales", body)
-                ]
-                win_records = [
-                    {**row, "_campaignId": cid}
-                    for row in report_rows
-                    if _row_matches_campaign(row, cid, allow_unattributed=True)
-                ]
-                if flush is not None:
-                    flush(win_records, start, end, req_start, req_end)
-                else:
-                    result.extend(win_records)
-                window_index += 1
-                start = end + timedelta(days=1)
+                store = ShowsSalesCheckpointStore(
+                    redis_client,
+                    scope_id=quota_scope,
+                    account_id=aid,
+                    mode=mode,
+                )
+
+                explicit_from = _parse_optional_date(date_from)
+                explicit_to = _parse_optional_date(date_to)
+
+                job: dict[str, Any] | None = None
+                if job_id:
+                    job = store.load_job(job_id)
+                if job is None:
+                    active_job = store.load_active()
+                    if (
+                        active_job is not None
+                        and active_job.get("status") not in {"completed", "failed"}
+                        and remaining_windows_for_job(active_job)
+                    ):
+                        # Reuse active incomplete job unless a new explicit range was requested
+                        req_matches = True
+                        if (
+                            explicit_from is not None
+                            and active_job.get("requested_from") != explicit_from.isoformat()
+                        ):
+                            req_matches = False
+                        if (
+                            explicit_to is not None
+                            and active_job.get("requested_to") != explicit_to.isoformat()
+                        ):
+                            req_matches = False
+                        if req_matches:
+                            job = active_job
+
+                if job is None:
+                    end_limit = min(explicit_to, now.date()) if explicit_to else now.date()
+                    if explicit_from is not None:
+                        start = explicit_from
+                    elif recent:
+                        sync_cfg = _get_ym_sync_settings(ch, source)
+                        wm = get_watermark(
+                            ch, source, aid, initial_days=max(safe, sync_cfg["history_days"])
+                        )
+                        start = (wm - timedelta(days=sync_cfg["overlap_days"])).date()
+                    else:
+                        start = (now - timedelta(days=safe)).date()
+                    start = max(date(2022, 1, 1), min(start, end_limit))
+                    job = store.create_job(
+                        account_id=aid,
+                        campaign_id=cid,
+                        business_id=biz_id,
+                        task_name=task_name,
+                        mode=mode,
+                        requested_from=start,
+                        requested_to=end_limit,
+                        max_retry_attempts=max_retry_attempts,
+                        now_utc=now,
+                    )
+                    # Persist initial request parameters BEFORE first POST
+                    store.save(job, set_active=True)
+
+                def _schedule_job_retry(wait_sec: int) -> bool:
+                    retry_kw: dict[str, Any] = {
+                        "account_id": aid,
+                        "date_from": job["requested_from"],
+                        "date_to": job["requested_to"],
+                        "job_id": job["job_id"],
+                    }
+                    if not recent:
+                        retry_kw["days"] = safe
+                    return _schedule_ym_retry(
+                        redis_client,
+                        source=source,
+                        account_id=aid,
+                        task_name=task_name,
+                        retry_after_seconds=wait_sec,
+                        kwargs=retry_kw,
+                        dedup_suffix=job["job_id"],
+                    )
+
+                for win in remaining_windows_for_job(job):
+                    lock.ensure_held()
+                    w_from_s, w_to_s = win[0], win[1]
+                    raw_rows: list[dict[str, Any]] | None = None
+
+                    # Resume an already-created reportId after worker restart without re-POSTing
+                    pending_rid = job.get("pending_report_id")
+                    pending_win = job.get("pending_report_window")
+                    if (
+                        pending_rid
+                        and pending_win == [w_from_s, w_to_s]
+                        and hasattr(client, "poll_and_fetch_report")
+                    ):
+                        try:
+                            raw_rows = client.poll_and_fetch_report(
+                                str(pending_rid), report_type="shows-sales"
+                            )
+                        except YmRateLimitError:
+                            raise
+                        except Exception:
+                            LOGGER.warning(
+                                "ym_shows_sales_pending_report_resume_failed",
+                                account_id=aid,
+                                job_id=job["job_id"],
+                                report_id=pending_rid,
+                                window=[w_from_s, w_to_s],
+                                exc_info=True,
+                            )
+                            job["pending_report_id"] = None
+                            job["pending_report_window"] = None
+                            job["updated_at"] = _utc_now().isoformat()
+                            store.save(job, set_active=True)
+                            raw_rows = None
+
+                    if raw_rows is None:
+                        reserved, wait_sec, next_allowed = quota.try_reserve(interval_seconds)
+                        if not reserved:
+                            defer_status = "partial" if job["completed_windows"] else "rate_limited"
+                            job["status"] = defer_status
+                            job["last_reason"] = "quota_wait"
+                            job["next_retry_at"] = next_allowed.isoformat()
+                            job["updated_at"] = _utc_now().isoformat()
+                            store.save(job, set_active=True)
+                            scheduled = _schedule_job_retry(wait_sec)
+                            result, meta = _build_progress_payload(
+                                job,
+                                status=defer_status,
+                                reason="quota_wait",
+                                run_id=run_id,
+                                aid=aid,
+                                cid=cid,
+                                rows_this_run=rows_this_run,
+                                retry_after_seconds=wait_sec,
+                                retry_scheduled=scheduled,
+                            )
+                            log_task_run(
+                                ch,
+                                task_name,
+                                run_id,
+                                started,
+                                defer_status,
+                                rows_this_run,
+                                f"shows-sales quota wait ({wait_sec}s)",
+                                meta=meta,
+                            )
+                            return result
+
+                        body: dict[str, Any] = {
+                            "dateFrom": w_from_s,
+                            "dateTo": w_to_s,
+                            "campaignId": int(cid),
+                            "grouping": "OFFERS",
+                        }
+                        try:
+                            if hasattr(client, "start_report") and hasattr(
+                                client, "poll_and_fetch_report"
+                            ):
+                                report_id = client.start_report("shows-sales", body)
+                                # Persist reportId IMMEDIATELY before polling/downloading
+                                job["pending_report_id"] = report_id
+                                job["pending_report_window"] = [w_from_s, w_to_s]
+                                job["updated_at"] = _utc_now().isoformat()
+                                store.save(job, set_active=True)
+                                raw_rows = client.poll_and_fetch_report(
+                                    report_id, report_type="shows-sales"
+                                )
+                            else:
+                                raw_rows = client.generate_and_fetch_report("shows-sales", body)
+                        except YmRateLimitError as exc:
+                            wait_sec, next_allowed = quota.record_rate_limit(
+                                interval_seconds=interval_seconds,
+                                retry_after_seconds=exc.retry_after_seconds,
+                            )
+                            job["retry_attempts"] = int(job.get("retry_attempts") or 0) + 1
+                            max_retries = int(job.get("max_retry_attempts") or max_retry_attempts)
+                            job["updated_at"] = _utc_now().isoformat()
+                            defer_status = "partial" if job["completed_windows"] else "rate_limited"
+                            if job["retry_attempts"] > max_retries:
+                                job["status"] = defer_status
+                                job["last_reason"] = "rate_limit_budget_exhausted"
+                                job["next_retry_at"] = None
+                                store.save(job, set_active=False)
+                                store.clear_active(job["job_id"])
+                                result, meta = _build_progress_payload(
+                                    job,
+                                    status=defer_status,
+                                    reason="rate_limit_budget_exhausted",
+                                    run_id=run_id,
+                                    aid=aid,
+                                    cid=cid,
+                                    rows_this_run=rows_this_run,
+                                    retry_after_seconds=wait_sec,
+                                    retry_scheduled=False,
+                                )
+                                log_task_run(
+                                    ch,
+                                    task_name,
+                                    run_id,
+                                    started,
+                                    defer_status,
+                                    rows_this_run,
+                                    f"shows-sales 420 retry budget exhausted ({max_retries})",
+                                    meta=meta,
+                                )
+                                return result
+
+                            job["status"] = defer_status
+                            job["last_reason"] = "rate_limited_420"
+                            job["next_retry_at"] = next_allowed.isoformat()
+                            store.save(job, set_active=True)
+                            scheduled = _schedule_job_retry(wait_sec)
+                            result, meta = _build_progress_payload(
+                                job,
+                                status=defer_status,
+                                reason="rate_limited_420",
+                                run_id=run_id,
+                                aid=aid,
+                                cid=cid,
+                                rows_this_run=rows_this_run,
+                                retry_after_seconds=wait_sec,
+                                retry_scheduled=scheduled,
+                            )
+                            log_task_run(
+                                ch,
+                                task_name,
+                                run_id,
+                                started,
+                                defer_status,
+                                rows_this_run,
+                                str(exc),
+                                meta=meta,
+                            )
+                            return result
+
+                    report_rows = [normalize_report_row(r) for r in (raw_rows or [])]
+                    win_records = [
+                        {**row, "_campaignId": cid}
+                        for row in report_rows
+                        if not _extract_row_explicit_campaign_ids(row)
+                        or _normalize_campaign_id(cid) in _extract_row_explicit_campaign_ids(row)
+                    ]
+                    lock.ensure_held()
+                    enriched = _enrich_product_ids(
+                        client, win_records, ch_client=ch, account_id=aid
+                    )
+                    formatted = _parse_funnel_rows(enriched, run_id=run_id, resolved_account=aid)
+                    inserted_win = insert_rows(ch, table, columns, formatted) if formatted else 0
+                    lock.ensure_held()
+
+                    # Persist window completion ONLY AFTER reliable ClickHouse insert
+                    rows_this_run += inserted_win
+                    job["total_inserted"] = int(job.get("total_inserted") or 0) + inserted_win
+                    job.setdefault("completed_windows", []).append([w_from_s, w_to_s])
+                    if inserted_win == 0:
+                        job.setdefault("empty_windows", []).append([w_from_s, w_to_s])
+                        observe_empty_payload(source)
+                    job["pending_report_id"] = None
+                    job["pending_report_window"] = None
+                    job["next_retry_at"] = None
+                    job["last_reason"] = ""
+                    job["updated_at"] = _utc_now().isoformat()
+                    store.save(job, set_active=True)
+
+                # All windows completed!
+                job["status"] = "completed"
+                job["last_reason"] = ""
+                job["next_retry_at"] = None
+                job["updated_at"] = _utc_now().isoformat()
+                store.save(job, set_active=False)
+                store.clear_active(job["job_id"])
+                if recent:
+                    set_watermark(ch, source, aid, _utc_now())
+
+            result, meta = _build_progress_payload(
+                job,
+                status="success",
+                reason="",
+                run_id=run_id,
+                aid=aid,
+                cid=cid,
+                rows_this_run=rows_this_run,
+            )
+            log_task_run(
+                ch,
+                task_name,
+                run_id,
+                started,
+                "success",
+                rows_this_run,
+                f"{source} collected",
+                meta=meta,
+            )
             return result
-
-        def parse(
-            records: list[dict[str, Any]], *, run_id: str, account_id: str
-        ) -> list[dict[str, Any]]:
-            parsed = parser(records, run_id=run_id, account_id=account_id)
-            return [
-                {
-                    "run_id": run_id,
-                    "account_id": account_id,
-                    "day": row["day"],
-                    "offer_id": row.get("offer_id", ""),
-                    "product_id": row.get("product_id", 0),
-                    "shows": row.get("shows", 0),
-                    "clicks": row.get("clicks", 0),
-                    "to_cart": row.get("to_cart", 0),
-                    "orders": row.get("orders", 0),
-                    "revenue": row.get("revenue", 0.0),
-                    "ingested_at": row["ingested_at"],
-                }
-                for row in parsed
-            ]
-
-        return _collect(
-            name,
-            "ym_funnel",
-            table,
-            columns,
-            fetch,
-            parse,
-            account_id=aid,
-            campaign_id=cid,
-            watermark=recent,
-            backfill_days=None if recent else safe,
-            retry_kwargs={"account_id": aid} if recent else {"days": safe, "account_id": aid},
-        )
+        except LockNotAcquiredError:
+            return {"status": "skipped", "reason": "lock_not_acquired", "account_id": aid}
+        except Exception as exc:
+            log_task_run(
+                ch,
+                task_name,
+                run_id,
+                started,
+                "failed",
+                rows_this_run,
+                str(exc),
+                meta={"account_id": aid, "campaign_id": cid, "source": source},
+            )
+            raise
+        finally:
+            client.close()
 
     return _run_for_targets(account_id, run_target)
 
@@ -1899,6 +2690,14 @@ def _collect_business_report(
         "min_event_date": None,
         "requested_from": None,
         "requested_to": None,
+        "file_rows": 0,
+        "routed_rows": 0,
+        "other_shop_rows": 0,
+        "unmatched_rows": 0,
+        "conflict_rows": 0,
+        "routing_reasons": {},
+        "directory_lookup_failed": False,
+        "order_owners_lookup_failed": False,
         "read_rows": 0,
         "accepted_money": 0,
         "accepted_bonus": 0,
@@ -1907,7 +2706,9 @@ def _collect_business_report(
         "rejected": 0,
         "rejected_reasons": {},
     }
-    order_owners_cache: dict[int, str] = {}
+    order_owners_cache: dict[int, set[str]] = {}
+    org_id = credentials.organization_id("ym")
+    partner_directory_cache: tuple[dict[str, set[str]], set[str], bool] | None = None
 
     def _delete_ads_slice(ch_client: Any, win_start: date, win_end: date) -> None:
         if not hasattr(ch_client, "command"):
@@ -2079,15 +2880,59 @@ def _collect_business_report(
                 normalize_report_row(r) for r in client.generate_and_fetch_report(report_type, body)
             ]
 
-            routed, dropped_foreign = _route_ym_business_rows(
+            nonlocal partner_directory_cache
+            if partner_directory_cache is None:
+                partner_directory_cache = _load_ym_partner_directory(
+                    ch,
+                    all_targets,
+                    business_id=biz_id,
+                    organization_id=org_id,
+                )
+            p_dir, p_allowed, p_failed = partner_directory_cache
+
+            routed, routing_stats = _route_ym_business_rows_detailed(
                 report_rows,
                 all_targets,
-                primary_account_id=primary_aid,
+                active_targets=active_targets,
+                business_id=biz_id,
+                organization_id=org_id,
                 ch=ch,
+                partner_directory=p_dir,
+                directory_lookup_failed=p_failed,
+                allowed_aids_override=p_allowed,
                 order_owners_cache=order_owners_cache,
             )
-            if dropped_foreign:
-                LOGGER.info("ym_united_netting_dropped_foreign_rows", dropped=dropped_foreign)
+            for rk in (
+                "file_rows",
+                "routed_rows",
+                "other_shop_rows",
+                "unmatched_rows",
+                "conflict_rows",
+            ):
+                parse_stats[rk] += int(routing_stats.get(rk) or 0)
+            for reason_k, reason_v in (routing_stats.get("routing_reasons") or {}).items():
+                parse_stats["routing_reasons"][reason_k] = parse_stats["routing_reasons"].get(
+                    reason_k, 0
+                ) + int(reason_v)
+            if routing_stats.get("directory_lookup_failed"):
+                parse_stats["directory_lookup_failed"] = True
+            if routing_stats.get("order_owners_lookup_failed"):
+                parse_stats["order_owners_lookup_failed"] = True
+
+            LOGGER.info(
+                "ym_united_netting_routing_summary",
+                business_id=biz_id,
+                file_rows=routing_stats["file_rows"],
+                routed_rows=routing_stats["routed_rows"],
+                other_shop_rows=routing_stats["other_shop_rows"],
+                unmatched_rows=routing_stats["unmatched_rows"],
+                conflict_rows=routing_stats["conflict_rows"],
+                routing_reasons=routing_stats["routing_reasons"],
+                directory_lookup_failed=routing_stats["directory_lookup_failed"],
+                order_owners_lookup_failed=routing_stats["order_owners_lookup_failed"],
+                date_from=start.isoformat(),
+                date_to=end.isoformat(),
+            )
 
             win_records = []
             for _, aid in active_targets:
@@ -2195,6 +3040,14 @@ def _collect_business_report(
 
     def _build_ingestion_stats() -> dict[str, Any]:
         return {
+            "file_rows": parse_stats["file_rows"],
+            "routed_rows": parse_stats["routed_rows"],
+            "other_shop_rows": parse_stats["other_shop_rows"],
+            "unmatched_rows": parse_stats["unmatched_rows"],
+            "conflict_rows": parse_stats["conflict_rows"],
+            "routing_reasons": dict(parse_stats["routing_reasons"]),
+            "directory_lookup_failed": bool(parse_stats["directory_lookup_failed"]),
+            "order_owners_lookup_failed": bool(parse_stats["order_owners_lookup_failed"]),
             "read_rows": parse_stats["read_rows"],
             "accepted_money": parse_stats["accepted_money"],
             "accepted_bonus": parse_stats["accepted_bonus"],
@@ -2215,23 +3068,52 @@ def _collect_business_report(
         return meta
 
     def _empty_netting_guard(ch: Any, state: dict[str, Any]) -> dict[str, Any] | None:
-        if table != "raw_ym_finance" or int(state.get("total_inserted") or 0) > 0:
+        if table != "raw_ym_finance":
             return None
         req_from = state.get("requested_from") or parse_stats["requested_from"]
         req_to = state.get("requested_to") or parse_stats["requested_to"]
+        ingestion_stats = _build_ingestion_stats()
+
+        def _partial(reason: str) -> dict[str, Any]:
+            return {
+                "status": "partial",
+                "reason": reason,
+                "meta": {
+                    "ingestion_stats": ingestion_stats,
+                    "requested_from": req_from.isoformat() if isinstance(req_from, date) else None,
+                    "requested_to": req_to.isoformat() if isinstance(req_to, date) else None,
+                },
+                "result": {"ingestion_stats": ingestion_stats},
+            }
+
+        file_rows = int(parse_stats["file_rows"] or 0)
+        routed_rows = int(parse_stats["routed_rows"] or 0)
+        unmatched_rows = int(parse_stats["unmatched_rows"] or 0)
+        conflict_rows = int(parse_stats["conflict_rows"] or 0)
+        other_shop_rows = int(parse_stats["other_shop_rows"] or 0)
+
+        if (
+            parse_stats["directory_lookup_failed"] or parse_stats["order_owners_lookup_failed"]
+        ) and (unmatched_rows > 0 or conflict_rows > 0):
+            return _partial("routing_directory_unavailable")
+
+        if file_rows > 0 and routed_rows == 0:
+            if unmatched_rows > 0 or conflict_rows > 0:
+                return _partial("all_rows_unmatched_or_conflicted")
+            if other_shop_rows > 0 and _account_has_orders_or_sales(
+                ch, active_aids_list, req_from, req_to
+            ):
+                return _partial("all_rows_other_shops_with_sales")
+            return None
+
+        if unmatched_rows > 0 or conflict_rows > 0:
+            return _partial("partial_routing_unmatched_or_conflicted")
+
+        if int(state.get("total_inserted") or 0) > 0:
+            return None
         if not _account_has_orders_or_sales(ch, active_aids_list, req_from, req_to):
             return None
-        ingestion_stats = _build_ingestion_stats()
-        return {
-            "status": "partial",
-            "reason": "empty_netting_with_sales",
-            "meta": {
-                "ingestion_stats": ingestion_stats,
-                "requested_from": req_from.isoformat() if isinstance(req_from, date) else None,
-                "requested_to": req_to.isoformat() if isinstance(req_to, date) else None,
-            },
-            "result": {"ingestion_stats": ingestion_stats},
-        }
+        return _partial("empty_netting_with_sales")
 
     collect_kwargs: dict[str, Any] = {
         "account_id": lock_aid,
@@ -2296,6 +3178,9 @@ def _collect_report(
     date_to: str | date | None = None,
     account_id: str | None = None,
     attribution_type: str = "CLICKS",
+    job_id: str | None = None,
+    tariff_tier: str | None = None,
+    max_retry_attempts: int = YM_SHOWS_SALES_DEFAULT_MAX_RETRIES,
 ) -> dict[str, Any]:
     if report_type == "shows-sales":
         return _collect_shows_sales_report(
@@ -2307,6 +3192,9 @@ def _collect_report(
             date_from=date_from,
             date_to=date_to,
             account_id=account_id,
+            job_id=job_id,
+            tariff_tier=tariff_tier,
+            max_retry_attempts=max_retry_attempts,
         )
     return _collect_business_report(
         name,
@@ -2324,7 +3212,12 @@ def _collect_report(
 
 @shared_task(name="tasks.ym_collect.ym_funnel_recent")
 @credentials.marketplace_task("ym")
-def ym_funnel_recent(account_id: str | None = None) -> dict[str, Any]:
+def ym_funnel_recent(
+    account_id: str | None = None,
+    date_from: str | None = None,
+    date_to: str | None = None,
+    job_id: str | None = None,
+) -> dict[str, Any]:
     return _collect_report(
         "ym_funnel_recent",
         "shows-sales",
@@ -2332,7 +3225,10 @@ def ym_funnel_recent(account_id: str | None = None) -> dict[str, Any]:
         "raw_ym_funnel",
         FUNNEL_COLUMNS,
         parse_shows_sales,
+        date_from=date_from,
+        date_to=date_to,
         account_id=account_id,
+        job_id=job_id,
     )
 
 
@@ -2343,6 +3239,7 @@ def ym_funnel_backfill_days(
     date_from: str | None = None,
     date_to: str | None = None,
     account_id: str | None = None,
+    job_id: str | None = None,
 ) -> dict[str, Any]:
     res = _collect_report(
         "ym_funnel_backfill_days",
@@ -2354,6 +3251,7 @@ def ym_funnel_backfill_days(
         date_from=date_from,
         date_to=date_to,
         account_id=account_id,
+        job_id=job_id,
     )
     if res.get("status") in {"success", "partial"}:
         trigger_post_backfill_rebuild(
@@ -2367,7 +3265,10 @@ def ym_funnel_backfill_days(
 @shared_task(name="tasks.ym_collect.ym_ads_recent")
 @credentials.marketplace_task("ym")
 def ym_ads_recent(
-    account_id: str | None = None, attribution_type: str = "CLICKS"
+    account_id: str | None = None,
+    attribution_type: str = "CLICKS",
+    date_from: str | None = None,
+    date_to: str | None = None,
 ) -> dict[str, Any]:
     attr_type = _validate_attribution_type(attribution_type)
     return _collect_report(
@@ -2377,6 +3278,8 @@ def ym_ads_recent(
         "raw_ym_ads",
         ADS_COLUMNS,
         parse_shows_boost,
+        date_from=date_from,
+        date_to=date_to,
         account_id=account_id,
         attribution_type=attr_type,
     )
@@ -2500,8 +3403,13 @@ def ym_netting_bonuses_month(
                 )
             ]
             lock.ensure_held()
-            routed, _ = _route_ym_business_rows(
-                raw_rows, all_targets, primary_account_id=primary_aid, ch=ch
+            routed, bonus_routing_stats = _route_ym_business_rows_detailed(
+                raw_rows,
+                all_targets,
+                active_targets=active_targets,
+                business_id=_business_id(),
+                organization_id=credentials.organization_id("ym"),
+                ch=ch,
             )
             for _, aid in active_targets:
                 aid_rows = routed.get(aid, [])
@@ -2514,7 +3422,18 @@ def ym_netting_bonuses_month(
                     )
             if total_inserted == 0:
                 observe_empty_payload("ym_netting_bonuses")
-        meta_ok: dict[str, Any] = {"account_id": lock_aid, "rows": total_inserted}
+        bonus_incomplete = (
+            bonus_routing_stats["unmatched_rows"] > 0
+            or bonus_routing_stats["conflict_rows"] > 0
+            or bonus_routing_stats["directory_lookup_failed"]
+            or bonus_routing_stats["order_owners_lookup_failed"]
+        )
+        bonus_status = "partial" if bonus_incomplete else "success"
+        meta_ok: dict[str, Any] = {
+            "account_id": lock_aid,
+            "rows": total_inserted,
+            "routing_stats": bonus_routing_stats,
+        }
         if len(active_aids_list) > 1:
             meta_ok["account_ids"] = active_aids_list
         log_task_run(
@@ -2522,12 +3441,17 @@ def ym_netting_bonuses_month(
             "tasks.ym_collect.ym_netting_bonuses_month",
             run_id,
             started,
-            "success",
+            bonus_status,
             total_inserted,
-            "ym_netting_bonuses collected",
+            "ym_netting_bonuses partial" if bonus_incomplete else "ym_netting_bonuses collected",
             meta=meta_ok,
         )
-        return {"status": "success", "rows": total_inserted, "run_id": run_id}
+        return {
+            "status": bonus_status,
+            "rows": total_inserted,
+            "run_id": run_id,
+            "routing_stats": bonus_routing_stats,
+        }
     except LockNotAcquiredError:
         return {"status": "skipped", "reason": "lock_not_acquired"}
     except YmRateLimitError as exc:
@@ -2624,24 +3548,61 @@ def ym_marketplace_services_collect(
                 )
                 aid_to_cid = {aid: cid for cid, aid in all_targets}
                 cid_to_aid = {_normalize_campaign_id(cid): aid for cid, aid in all_targets}
-                all_aids = [aid for _, aid in all_targets]
-                order_owners = _load_order_owners(ch, parsed, all_aids)
+                partner_to_aids, allowed_aids, dir_failed = _load_ym_partner_directory(
+                    ch,
+                    all_targets,
+                    business_id=_business_id(),
+                    organization_id=credentials.organization_id("ym"),
+                )
+                order_owners, owners_failed = _load_order_owners(ch, parsed, sorted(allowed_aids))
                 active_aids = {aid for _, aid in active_targets}
                 routed_rows: list[dict[str, Any]] = []
                 for row in parsed:
                     # Strictly route by shop_id, NEVER by ad_campaign_id!
-                    explicit_shop_ids = _extract_row_campaign_ids(
-                        {"campaignId": row.get("shop_id") or ""}
+                    explicit_shop_ids = _extract_row_partner_ids(
+                        {"partnerId": row.get("shop_id") or ""}
                     )
+                    row_oid = int(row["order_id"]) if row.get("order_id") else None
+                    owners_set = (
+                        (order_owners.get(row_oid) or set()) & allowed_aids
+                        if row_oid is not None and not owners_failed
+                        else set()
+                    )
+                    if len(owners_set) > 1:
+                        continue
+                    order_aid = next(iter(owners_set)) if len(owners_set) == 1 else None
                     if explicit_shop_ids:
-                        matched_cid = next((c for c in explicit_shop_ids if c in cid_to_aid), None)
-                        if matched_cid is None:
+                        if dir_failed:
                             continue
-                        target_aid = cid_to_aid[matched_cid]
-                        row_shop_id = matched_cid
-                        attr_level = "shop"
-                    elif row.get("order_id") and int(row["order_id"]) in order_owners:
-                        target_aid = order_owners[int(row["order_id"])]
+                        matched_aids_ordered: list[str] = []
+                        for sid in explicit_shop_ids:
+                            cands: set[str] = set()
+                            if sid in partner_to_aids:
+                                cands.update(partner_to_aids[sid] & allowed_aids)
+                            elif sid in cid_to_aid and cid_to_aid[sid] in allowed_aids:
+                                cands.add(cid_to_aid[sid])
+                            for c_aid in sorted(cands):
+                                if c_aid not in matched_aids_ordered:
+                                    matched_aids_ordered.append(c_aid)
+                        if not matched_aids_ordered:
+                            continue
+                        if len(matched_aids_ordered) == 1:
+                            target_aid = matched_aids_ordered[0]
+                            if order_aid is not None and order_aid != target_aid:
+                                continue
+                            row_shop_id = aid_to_cid.get(target_aid, explicit_shop_ids[0])
+                            attr_level = "shop"
+                        else:
+                            # Multi-shop shared service row within the same business: attribute once
+                            target_aid = (
+                                primary_aid
+                                if primary_aid in matched_aids_ordered
+                                else matched_aids_ordered[0]
+                            )
+                            row_shop_id = ""
+                            attr_level = "business"
+                    elif order_aid is not None:
+                        target_aid = order_aid
                         row_shop_id = aid_to_cid.get(target_aid, "")
                         attr_level = "shop"
                     else:
@@ -2744,7 +3705,11 @@ def _sync_bonuses_for_window(
 
 @shared_task(name="tasks.ym_collect.ym_finance_recent")
 @credentials.marketplace_task("ym")
-def ym_finance_recent(account_id: str | None = None) -> dict[str, Any]:
+def ym_finance_recent(
+    account_id: str | None = None,
+    date_from: str | None = None,
+    date_to: str | None = None,
+) -> dict[str, Any]:
     res = _collect_report(
         "ym_finance_recent",
         "united-netting",
@@ -2752,6 +3717,8 @@ def ym_finance_recent(account_id: str | None = None) -> dict[str, Any]:
         "raw_ym_finance",
         FINANCE_COLUMNS,
         parse_united_netting,
+        date_from=date_from,
+        date_to=date_to,
         account_id=account_id,
     )
     if res.get("status") in {"success", "partial"}:

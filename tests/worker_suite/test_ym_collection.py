@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import pytest
@@ -30,9 +30,8 @@ def test_report_windows_and_required_body(
             calls.append(body)
             return []
 
-    def collect(*args: Any, **kwargs: Any) -> dict[str, Any]:
-        args[4](Client(), datetime(2026, 11, 2, tzinfo=UTC))
-        return {"status": "success"}
+        def close(self) -> None:
+            pass
 
     monkeypatch.setattr(ym_collect, "YM_BUSINESS_ID", "111")
     monkeypatch.setattr(ym_collect, "YM_CAMPAIGN_ID", "222")
@@ -42,10 +41,64 @@ def test_report_windows_and_required_body(
         "get_watermark",
         lambda *_args: datetime(2026, 8, 1, tzinfo=UTC),
     )
-    monkeypatch.setattr(ym_collect, "_collect", collect)
-    ym_collect._collect_report(
-        "ym_finance_backfill_days", report_type, 100, "raw_ym_finance", [], lambda x: x
-    )
+    if report_type == "shows-sales":
+        import contextlib
+
+        @contextlib.contextmanager
+        def noop_lock(*_a: Any, **_kw: Any) -> Any:
+            yield type("Lock", (), {"ensure_held": staticmethod(lambda: None)})()
+
+        now_box = [datetime(2026, 11, 2, tzinfo=UTC)]
+        fake_store: dict[str, str] = {}
+
+        class _MemRedis:
+            def get(self, k: str) -> str | None:
+                return fake_store.get(k)
+
+            def set(self, k: str, v: Any, nx: bool = False, ex: int | None = None) -> bool:
+                if nx and k in fake_store:
+                    return False
+                fake_store[k] = str(v)
+                return True
+
+            def delete(self, k: str) -> int:
+                return 1 if fake_store.pop(k, None) is not None else 0
+
+        redis = _MemRedis()
+        monkeypatch.setattr(ym_collect, "_client", lambda: Client())
+        monkeypatch.setattr(ym_collect, "get_redis_client", lambda: redis)
+        monkeypatch.setattr(ym_collect, "lock_scope", noop_lock)
+        monkeypatch.setattr(ym_collect, "log_task_run", lambda *_a, **_kw: None)
+        monkeypatch.setattr(ym_collect, "observe_empty_payload", lambda *_a, **_kw: None)
+        monkeypatch.setattr(ym_collect, "_enrich_product_ids", lambda _c, r, **_k: r)
+        monkeypatch.setattr(ym_collect, "_utc_now", lambda: now_box[0])
+        monkeypatch.setattr(ym_collect, "_schedule_ym_retry", lambda *_a, **_kw: True)
+        # Step through the 4 windows respecting the 600s quota interval
+        job_id: str | None = None
+        for _ in range(4):
+            res = ym_collect._collect_report(
+                "ym_funnel_backfill_days",
+                report_type,
+                100,
+                "raw_ym_funnel",
+                ym_collect.FUNNEL_COLUMNS,
+                lambda x, **_k: x,
+                job_id=job_id,
+            )
+            job_id = res.get("job_id")
+            if res["status"] == "success":
+                break
+            now_box[0] = now_box[0] + timedelta(seconds=601)
+    else:
+
+        def collect(*args: Any, **kwargs: Any) -> dict[str, Any]:
+            args[4](Client(), datetime(2026, 11, 2, tzinfo=UTC))
+            return {"status": "success"}
+
+        monkeypatch.setattr(ym_collect, "_collect", collect)
+        ym_collect._collect_report(
+            "ym_finance_backfill_days", report_type, 100, "raw_ym_finance", [], lambda x: x
+        )
     assert len(calls) == 4
     for body in calls:
         assert ("businessId" in body) != ("campaignId" in body)
