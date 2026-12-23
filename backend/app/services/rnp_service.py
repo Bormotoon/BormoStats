@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import calendar
 import io
-import os
 import uuid
 from collections import defaultdict
 from datetime import date, datetime, timedelta
@@ -23,9 +22,10 @@ from app.models.rnp import (
     SalesPlanItem,
     SalesPlanUpsert,
 )
+from app.services.tax_settings_service import TaxSettingsService
 from app.services.tenancy import ensure_account_access, filter_active_accounts
 
-from common.pnl_tax import is_tax_applicable
+from common.pnl_tax import calculate_tax
 from common.rnp_math import (
     compute_pacing,
     decompose_sales_plan,
@@ -1399,8 +1399,20 @@ class RnpService:
                         if st == "partial" and finance_status == "missing":
                             finance_status = "partial"
 
-        tax_enabled = any(is_tax_applicable(self._org, mp, aid) for mp, aid in accounts)
+        tax_profiles = TaxSettingsService(self._ch, self._org).resolve_many(accounts)
+        active_profiles = [p for p in tax_profiles.values() if p.is_active]
+        tax_enabled = bool(active_profiles)
         tax_status = "estimated" if tax_enabled else "disabled"
+        unique_tax_labels = list(dict.fromkeys(p.summary_label() for p in active_profiles))
+        tax_label = (
+            "Без налога"
+            if not tax_enabled
+            else (
+                unique_tax_labels[0]
+                if len(unique_tax_labels) == 1
+                else "Смешанные режимы (" + ", ".join(unique_tax_labels[:3]) + ")"
+            )
+        )
 
         source_coverage: dict[str, dict[str, Any]] = {}
         for mp in active_mps:
@@ -1456,6 +1468,7 @@ class RnpService:
             "finance_status": finance_status,
             "source_coverage": source_coverage,
             "tax_status": tax_status,
+            "tax_label": tax_label,
         }
 
     def _plan_totals_for_month(
@@ -1577,19 +1590,29 @@ class RnpService:
         drr_orders = drr_by_orders_pct(total_ad, orders_rub)
         drr_buyouts = drr_by_buyouts_pct(total_ad, organic_rev)
 
-        # Tax calculation
-        tax_rate_pct = float(os.getenv("PNL_TAX_RATE_PCT", "8") or "8")
+        # Tax calculation via unified TaxSettingsService
+        tax_profiles = TaxSettingsService(self._ch, self._org).resolve_many(accounts)
         tax_total = 0.0
         for mp, aid in accounts:
             if sku_filter is not None and (mp, aid) != (sku_filter[0], sku_filter[1]):
                 continue
-            if not is_tax_applicable(self._org, mp, aid):
+            profile = tax_profiles.get((mp, aid))
+            if profile is None or not profile.is_active:
                 continue
             if sku_filter is None:
                 base = sum(
                     v["buyer_revenue_rub"] or 0.0
                     for (d, m, a, _p), v in dataset["sales_sku"].items()
                     if d in day_set and m == mp and a == aid and v["buyer_revenue_rub"] is not None
+                )
+                acct_profit_before = sum(
+                    v["net_accrued"]
+                    for (d, m, a), v in dataset["finance_acct_day"].items()
+                    if d in day_set and m == mp and a == aid
+                ) - sum(
+                    v
+                    for (d, m, a), v in dataset["cogs_acct_day"].items()
+                    if d in day_set and m == mp and a == aid
                 )
             else:
                 base = sum(
@@ -1599,8 +1622,19 @@ class RnpService:
                     and (m, a, p) == sku_filter
                     and v["buyer_revenue_rub"] is not None
                 )
-            if base > 0.0:
-                tax_total += base * tax_rate_pct / 100.0
+                acct_profit_before = sum(
+                    _f(v["profit_rub"])
+                    for (d, m, a, p), v in dataset["profit_sku"].items()
+                    if d in day_set and (m, a, p) == sku_filter
+                )
+            if base > 0.0 or acct_profit_before > 0.0:
+                tax_total += float(
+                    calculate_tax(
+                        profile,
+                        revenue_base=Decimal(str(base)),
+                        profit_before_tax=Decimal(str(acct_profit_before)),
+                    ).total_tax_rub
+                )
 
         margin_after_tax: float | None
         if sku_filter is None:
@@ -2110,7 +2144,7 @@ class RnpService:
             if nd in notes_by_day:
                 notes_by_day[nd].append(n)
 
-        tax_rate_pct = float(os.getenv("PNL_TAX_RATE_PCT", "8") or "8")
+        tax_profiles = TaxSettingsService(self._ch, self._org).resolve_many(accounts)
         catalog = dataset["catalog"]
         stocks_sku = dataset["stocks_sku"]
         stocks_day_sku = dataset["stocks_day_sku"]
@@ -2230,8 +2264,25 @@ class RnpService:
                     sku_profit = _f(prof_d["profit_rub"]) if prof_d else 0.0
                     sku_cogs = _f(prof_d["cogs_rub"]) if prof_d else 0.0
                     sku_tax = 0.0
-                    if is_tax_applicable(self._org, mp, aid) and cell["buyer_revenue_rub"]:
-                        sku_tax = float(cell["buyer_revenue_rub"]) * tax_rate_pct / 100.0
+                    sku_profile = tax_profiles.get((mp, aid))
+                    if (
+                        sku_profile is not None
+                        and sku_profile.is_active
+                        and cell["buyer_revenue_rub"]
+                    ):
+                        sku_profit_before = (
+                            sku_profit
+                            - cell["internal_ad_rub"]
+                            - cell["external_ad_rub"]
+                            - extra_buyout_cost
+                        )
+                        sku_tax = float(
+                            calculate_tax(
+                                sku_profile,
+                                revenue_base=Decimal(str(cell["buyer_revenue_rub"])),
+                                profit_before_tax=Decimal(str(sku_profit_before)),
+                            ).total_tax_rub
+                        )
                     has_fin = (day_iso, mp, aid) in dataset["fin_keys"] or (
                         sku_cogs == 0.0 and cell["buyouts_qty"] == 0
                     )
@@ -2347,8 +2398,26 @@ class RnpService:
                         cogs_acc == 0.0 and (day_iso, mp, aid) not in dataset["sales_keys"]
                     )
                     acc_tax = 0.0
-                    if is_tax_applicable(self._org, mp, aid) and cell["buyer_revenue_rub"]:
-                        acc_tax = float(cell["buyer_revenue_rub"]) * tax_rate_pct / 100.0
+                    acc_profile = tax_profiles.get((mp, aid))
+                    if (
+                        acc_profile is not None
+                        and acc_profile.is_active
+                        and cell["buyer_revenue_rub"]
+                    ):
+                        net_acc_pre = fin_acc["net_accrued"] if fin_acc else 0.0
+                        acc_profit_before = (
+                            net_acc_pre
+                            - cogs_acc
+                            - cell["external_ad_rub"]
+                            - extra_buyout_cost
+                        )
+                        acc_tax = float(
+                            calculate_tax(
+                                acc_profile,
+                                revenue_base=Decimal(str(cell["buyer_revenue_rub"])),
+                                profit_before_tax=Decimal(str(acc_profit_before)),
+                            ).total_tax_rub
+                        )
                     if has_fin:
                         net_acc = fin_acc["net_accrued"] if fin_acc else 0.0
                         cell["margin_after_tax_rub"] = _r2(
@@ -2537,7 +2606,8 @@ class RnpService:
             )
             day_tax = 0.0
             for mp, aid in accounts:
-                if is_tax_applicable(self._org, mp, aid):
+                day_profile = tax_profiles.get((mp, aid))
+                if day_profile is not None and day_profile.is_active:
                     base = sum(
                         v["buyer_revenue_rub"] or 0.0
                         for (dd, m, a, _p), v in dataset["sales_sku"].items()
@@ -2547,7 +2617,17 @@ class RnpService:
                         and v["buyer_revenue_rub"] is not None
                     )
                     if base > 0.0:
-                        day_tax += base * tax_rate_pct / 100.0
+                        mp_fin = (dataset["finance_acct_day"].get((day_iso, mp, aid)) or {}).get(
+                            "net_accrued", 0.0
+                        )
+                        mp_cogs = dataset["cogs_acct_day"].get((day_iso, mp, aid), 0.0)
+                        day_tax += float(
+                            calculate_tax(
+                                day_profile,
+                                revenue_base=Decimal(str(base)),
+                                profit_before_tax=Decimal(str(mp_fin - mp_cogs)),
+                            ).total_tax_rub
+                        )
             day_has_fin = day_iso in dataset["fin_days"] and all(
                 k in dataset["fin_keys"] for k in day_sales_keys
             )
@@ -2685,6 +2765,7 @@ class RnpService:
             ["Кабинет", monitoring["account_id"] or "Все", "", "", ""],
             ["Статус финансов", monitoring["finance_status"], "", "", ""],
             ["Статус налогов", monitoring["tax_status"], "", "", ""],
+            ["Налогообложение", monitoring.get("tax_label", "Без налога"), "", "", ""],
             ["План выручки месяца (₽)", pacing["month_plan"], "", "", ""],
             ["Факт выручки MTD (₽)", pacing["fact_mtd"], "", "", ""],
             ["Прошло месяца (%)", round(pacing["elapsed_ratio"] * 100.0, 2), "", "", ""],

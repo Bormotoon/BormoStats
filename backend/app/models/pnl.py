@@ -79,10 +79,18 @@ class PnlRow(BaseModel):
     ebitda_rub: float
     net_profit_rub: float | None
     tax_enabled: bool = False
+    tax_regime: str = "none"
     tax_rate_pct: float = 0.0
+    vat_enabled: bool = False
+    vat_rate_pct: float = 0.0
+    vat_mode: str = "included"
+    vat_rub: float | None = None
+    income_tax_rub: float | None = None
+    tax_label: str = "Без налога"
     tax_base_rub: float | None = None
     tax_rub: float | None = None
     tax_status: str = "disabled"
+    tax_error_reason: str | None = None
     profit_before_tax_rub: float | None = None
     realization_fetched_at: str | None = None
     margin_pct: float

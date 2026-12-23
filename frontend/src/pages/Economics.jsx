@@ -297,10 +297,20 @@ export default function Economics() {
       return base;
     });
     const colCount = cols.length + (showDataStatus ? 1 : 0);
-    if (!fullContract && taxDisabled) {
+    if (!fullContract) {
       const taxRow = new Array(colCount).fill('');
-      taxRow[0] = 'Налог';
-      if (taxRow.length > 1) taxRow[1] = 'Без учёта налога';
+      taxRow[0] = 'Налогообложение';
+      if (taxRow.length > 1) {
+        taxRow[1] = taxDisabled
+          ? 'Без учёта налога'
+          : `${data.tax_label || `Налог ${data.tax_rate_pct}%`} · ${
+              data.tax_status === 'error'
+                ? `ошибка расчёта (${data.tax_error_reason || 'прибыль предварительная'})`
+                : data.tax_estimate
+                  ? 'предварительная оценка'
+                  : 'по закрытым отчётам реализации'
+            }`;
+      }
       rowsToExport.unshift(taxRow);
     }
     if (showDataStatus) {
@@ -457,7 +467,19 @@ export default function Economics() {
     </div>}
     <div className="text-xs text-[var(--color-on-surface-variant)] flex flex-wrap gap-x-4 gap-y-1">
       <span>Артикулов: {filtered.length} · Период: {dateFrom}–{dateTo}</span>
-      <span>{taxDisabled?'До налога (без учёта налога)':`Налог ${data.tax_rate_pct}% · ${data.tax_estimate?'оценка по дням / открытым месяцам':'по закрытым отчётам реализации'}`}</span>
+      <span>
+        {taxDisabled
+          ? 'До налога (без учёта налога)'
+          : `${data.tax_label || `Налог ${data.tax_rate_pct}%`} · ${
+              data.tax_status === 'error'
+                ? 'ошибка расчёта (прибыль предварительная)'
+                : data.tax_estimate
+                  ? 'оценка по дням / открытым месяцам'
+                  : 'по закрытым отчётам реализации'
+            }`}
+        {' · '}
+        <a href="#/taxes" className="underline hover:text-[var(--color-primary)]">Настроить налоги</a>
+      </span>
       <span>{hasOzon?`ЕАЭС: ${eaeuMode==='exclude'?'без ЕАЭС':eaeuMode==='preliminary'?'предварительно':'подтверждённые'} · `:''}Полнота: {data.completeness_status==='incomplete'?'Неполные данные':'Полные данные'}{data.updated_at?` · Обновлено: ${data.updated_at}`:''}</span>
       <span>Реклама: {data.ad_allocation_status==='disabled'||data.ad_allocation_status==='unallocated'?'До распределения рекламы':data.ad_allocation_status==='partial'?`Реклама распределена частично (расхождение ${Number(data.ad_discrepancy||0).toLocaleString('ru-RU',{maximumFractionDigits:2})} ₽)`:'Полная привязка'} · по SKU: {(data.ads_sku_linked||0).toLocaleString('ru-RU',{maximumFractionDigits:2})} ₽</span>
       {hasOzon&&<span>СНГ: {data.cis_coverage_complete?`${data.total?.sales_cis??0} шт. · отчёты за весь период`:'период загружен не полностью'}</span>}
@@ -467,6 +489,7 @@ export default function Economics() {
     </div>
     {exportError&&<p role="alert" className="rounded-lg bg-red-50 border border-red-300 p-3 text-sm text-red-800">{exportError}</p>}
     {data.errors?.length>0&&<p role="alert" className="rounded-lg bg-red-50 border border-red-300 p-3 text-sm text-red-800">Ошибка загрузки витрины: {data.errors.join(' ')}</p>}
+    {(data.tax_status==='error'||data.tax_error_reason)&&<div role="alert" className="rounded-lg bg-amber-50 border border-amber-300 p-3 text-sm text-amber-950 flex flex-wrap items-center gap-2"><span className="px-2 py-0.5 rounded-full text-xs font-semibold bg-amber-200 text-amber-950">Прибыль предварительная</span><span>{data.tax_error_reason||'Ошибка расчёта налога. Прибыль показана предварительно без учёта налога.'}</span><a href="#/taxes" className="underline font-medium">Проверить настройки налогов</a></div>}
     {data.finance_status&&data.finance_status!=='complete'&&<div role="status" className="rounded-lg bg-amber-50 border border-amber-300 p-3 text-sm text-amber-950 flex flex-wrap items-center gap-2"><span className="px-2 py-0.5 rounded-full text-xs font-semibold bg-amber-200 text-amber-950">Расчётная оценка</span><span>{data.finance_error_message||'Финансовый отчёт за период загружен не полностью. Суммы с «≈» рассчитаны по заказам и тарифам и не являются подтверждённым фактом.'}{data.last_finance_report_at?` Последний успешный отчёт: ${data.last_finance_report_at}.`:''}</span></div>}
     {Math.abs(data.unreconciled_delta||0)>0.01&&<p className="rounded-lg bg-amber-50 border border-amber-200 p-3 text-sm">Неразобранная разница сверки: {(data.unreconciled_delta||0).toLocaleString('ru-RU',{maximumFractionDigits:2})} ₽.</p>}
     {data.reconciliation_status==='unavailable'&&<p className="rounded-lg bg-amber-50 border border-amber-200 p-3 text-sm">{data.reconciliation_message||'Сверка недоступна — нет финансовых данных'}.</p>}

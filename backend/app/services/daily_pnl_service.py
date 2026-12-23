@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import calendar
 import json
-import os
 from collections import defaultdict
 from datetime import date, timedelta
 from decimal import ROUND_HALF_UP, Decimal
@@ -13,6 +12,7 @@ from typing import Any
 import structlog
 from app.services.pnl_service import PnlService
 from app.services.supply_batch_service import SupplyBatchService
+from app.services.tax_settings_service import TaxSettingsService
 from app.services.tenancy import filter_active_accounts
 
 from common.article_economics import AccrualEconomics
@@ -21,7 +21,7 @@ from common.finance import allocate_amount
 from common.financing_math import build_repayment_schedule
 from common.fulfillment import expand_fulfillment_filter, normalize_fulfillment_model
 from common.ozon_buyouts import parse_buyouts
-from common.pnl_tax import is_tax_applicable, tax_amount
+from common.pnl_tax import calculate_tax
 
 LOGGER = structlog.get_logger(__name__)
 
@@ -425,7 +425,13 @@ class DailyPnlService:
                 " AND operation_ts<toDateTime(addDays({stop:Date},1),'Europe/Moscow')"
             )
             for r in self.ch.query(ops_sql, parameters=p).named_results():
-                payload = json.loads(r["payload"], parse_float=Decimal)
+                try:
+                    payload = json.loads(r["payload"], parse_float=Decimal)
+                except Exception:
+                    continue
+                op_day = str(payload.get("date") or payload.get("operation_date") or "")[:10]
+                if len(op_day) != 10:
+                    continue
                 if allowed_models:
                     schema = normalize_fulfillment_model(
                         (payload.get("posting") or {}).get("delivery_schema"),
@@ -433,7 +439,7 @@ class DailyPnlService:
                     )
                     if schema not in allowed_models:
                         continue
-                engines[str(payload["date"])[:10]].add(payload)
+                engines[op_day].add(payload)
 
             # Query buyouts from raw_ozon_cis_buyouts
             buyout_records: list[dict[str, Any]] = []
@@ -659,6 +665,7 @@ class DailyPnlService:
                 allowed_models=allowed_models,
             )
 
+        tax_profiles = TaxSettingsService(self.ch, self.org).resolve_many(accounts)
         month = first
         while month <= last:
             count = calendar.monthrange(month.year, month.month)[1]
@@ -666,19 +673,38 @@ class DailyPnlService:
             for mp, aid in accounts:
                 keys = [(d.isoformat(), mp, aid) for d in days]
                 monthly_row = monthly.get((month.isoformat()[:7], mp, aid))
-                enabled = is_tax_applicable(self.org, mp, aid)
-                if enabled:
+                profile = tax_profiles.get((mp, aid))
+                if profile is not None and profile.is_active:
                     weights = [rows[k]["buyer"] for k in keys]
                     confirmed = monthly_row is not None and monthly_row.tax_status == "confirmed"
-                    amount = (
-                        Decimal(str(monthly_row.tax_rub))
-                        if (
-                            confirmed
-                            and monthly_row is not None
-                            and monthly_row.tax_rub is not None
+                    if (
+                        monthly_row is not None
+                        and monthly_row.tax_error_reason
+                        and monthly_row.tax_error_reason not in warnings
+                    ):
+                        warnings.append(monthly_row.tax_error_reason)
+                    if (
+                        confirmed
+                        and monthly_row is not None
+                        and monthly_row.tax_rub is not None
+                    ):
+                        amount = Decimal(str(monthly_row.tax_rub))
+                    else:
+                        month_rev = sum(weights, Decimal(0))
+                        month_profit_before = sum(
+                            (
+                                rows[k]["net_accrued"]
+                                - rows[k]["cogs"]
+                                - (rows[k]["ads"] - rows[k]["ads_in_accrued"])
+                                for k in keys
+                            ),
+                            Decimal(0),
                         )
-                        else tax_amount(sum(weights), Decimal(os.getenv("PNL_TAX_RATE_PCT", "8")))
-                    )
+                        amount = calculate_tax(
+                            profile,
+                            revenue_base=month_rev,
+                            profit_before_tax=month_profit_before,
+                        ).total_tax_rub
                     for key, part in zip(keys, allocate(amount, weights), strict=True):
                         rows[key]["tax"] = part
                         rows[key]["tax_status"] = "allocated_report" if confirmed else "estimated"

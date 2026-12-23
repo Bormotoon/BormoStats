@@ -4,13 +4,13 @@ from __future__ import annotations
 
 import calendar
 import json
-import os
 import uuid
 from collections import defaultdict
 from datetime import date
 from decimal import ROUND_HALF_UP, Decimal
 from typing import Any
 
+import structlog
 from app.db.ch import PARTITION_LOCAL_FINAL, insert_values_sql, utc_now
 from app.models.pnl import (
     AdditionalExpense,
@@ -19,6 +19,7 @@ from app.models.pnl import (
     PnlRow,
 )
 from app.services.supply_batch_service import SupplyBatchService
+from app.services.tax_settings_service import TaxSettingsService
 from app.services.tenancy import filter_active_accounts
 from clickhouse_connect.driver import Client
 from fastapi import HTTPException
@@ -28,7 +29,9 @@ from common.cogs_resolver import CogsMethod, InventoryEvent, resolve_cogs_multi_
 from common.financing_math import build_repayment_schedule, monthly_interest_for_month
 from common.fulfillment import expand_fulfillment_filter
 from common.ozon_buyouts import parse_buyouts
-from common.pnl_tax import is_tax_applicable, tax_amount
+from common.pnl_tax import TaxProfile, calculate_tax
+
+LOGGER = structlog.get_logger(__name__)
 
 _EXP_COLUMNS: tuple[tuple[str, str], ...] = (
     ("expense_id", "String"),
@@ -227,10 +230,7 @@ class PnlService:
             allowed_models=allowed_models,
         )
         self._apply_finance_completeness(result, allowed_models)
-        if os.getenv(
-            "PNL_REALIZATION_TAX_ENABLED", "false"
-        ).lower() == "true" and self._org == os.getenv("PNL_TAX_ORGANIZATION_ID", "default"):
-            self._apply_realization_tax(result, allowed_models)
+        self._apply_realization_tax(result, allowed_models)
         self._apply_loan_interest(
             result,
             date_from=date_from,
@@ -963,42 +963,68 @@ class PnlService:
     def _apply_realization_tax(
         self, rows: list[PnlRow], allowed_models: tuple[str, ...] = ()
     ) -> None:
-        applicable_rows = [
-            row for row in rows if is_tax_applicable(self._org, row.marketplace, row.account_id)
-        ]
+        tax_svc = TaxSettingsService(self._ch, self._org)
+        profiles: dict[tuple[str, str], TaxProfile] = {}
+        applicable_rows: list[PnlRow] = []
+        for row in rows:
+            if not row.marketplace:
+                continue
+            key = (row.marketplace, row.account_id)
+            if key not in profiles:
+                profiles[key] = tax_svc.resolve_for_account(row.marketplace, row.account_id)
+            if profiles[key].is_active:
+                applicable_rows.append(row)
         if not applicable_rows:
             return
 
-        rate = Decimal(os.getenv("PNL_TAX_RATE_PCT", "8"))
         today = date.today()
 
         ozon_rows = [r for r in applicable_rows if r.marketplace == "ozon"]
         ozon_reports: dict[tuple[str, str], dict[str, Any]] = {}
         ozon_days: dict[tuple[str, str], int] = {}
+        ozon_report_errors: dict[str, str] = {}
         if ozon_rows and not allowed_models:
             ozon_aids = sorted({r.account_id for r in ozon_rows})
             for aid in ozon_aids:
-                reports = self._ch.query(
-                    "SELECT month, sum(sale_amount) - sum(return_amount) AS tax_base,"
-                    " max(ingested_at) AS fetched_at"
-                    " FROM raw_ozon_realization_reports FINAL WHERE account_id = {aid:String}"
-                    " GROUP BY month",
-                    parameters={"aid": aid},
-                )
-                for r in reports.named_results():
-                    ozon_reports[(aid, str(r["month"])[:7])] = r
-                coverage = self._ch.query(
-                    "SELECT toStartOfMonth(day) AS month, uniqExact(day) AS days"
-                    " FROM raw_ozon_finance_balance FINAL"
-                    " WHERE account_id = {aid:String} GROUP BY month",
-                    parameters={"aid": aid},
-                )
-                for r in coverage.named_results():
-                    ozon_days[(aid, str(r["month"])[:7])] = int(r["days"])
+                try:
+                    reports = self._ch.query(
+                        "SELECT month, sum(sale_amount) - sum(return_amount) AS tax_base,"
+                        " max(ingested_at) AS fetched_at"
+                        " FROM raw_ozon_realization_reports FINAL WHERE account_id = {aid:String}"
+                        " GROUP BY month",
+                        parameters={"aid": aid},
+                    )
+                    for r in reports.named_results():
+                        ozon_reports[(aid, str(r["month"])[:7])] = r
+                except Exception as exc:
+                    LOGGER.exception(
+                        "pnl_ozon_realization_query_failed",
+                        organization_id=self._org,
+                        account_id=aid,
+                    )
+                    ozon_report_errors[aid] = (
+                        f"Не удалось прочитать отчёт реализации Ozon: {type(exc).__name__}"
+                    )
+                try:
+                    coverage = self._ch.query(
+                        "SELECT toStartOfMonth(day) AS month, uniqExact(day) AS days"
+                        " FROM raw_ozon_finance_balance FINAL"
+                        " WHERE account_id = {aid:String} GROUP BY month",
+                        parameters={"aid": aid},
+                    )
+                    for r in coverage.named_results():
+                        ozon_days[(aid, str(r["month"])[:7])] = int(r["days"])
+                except Exception:
+                    LOGGER.warning(
+                        "pnl_ozon_balance_coverage_failed",
+                        organization_id=self._org,
+                        account_id=aid,
+                    )
 
         wb_rows = [r for r in applicable_rows if r.marketplace == "wb"]
         wb_reports: dict[tuple[str, str], dict[str, Any]] = {}
         wb_fallback: dict[tuple[str, str], Decimal] = {}
+        wb_report_errors: dict[str, str] = {}
         if wb_rows:
             wb_aids = sorted({r.account_id for r in wb_rows})
             wb_months = sorted({f"{r.month[:7]}-01" for r in wb_rows})
@@ -1050,10 +1076,21 @@ class PnlService:
                     "AND toStartOfMonth(day) IN {months:Array(Date)} "
                     "GROUP BY account_id, month"
                 )
-                for r in self._ch.query(
-                    wb_query, parameters={"aids": wb_aids, "months": wb_months}
-                ).named_results():
-                    wb_reports[(r["account_id"], str(r["month"])[:7])] = r
+                try:
+                    for r in self._ch.query(
+                        wb_query, parameters={"aids": wb_aids, "months": wb_months}
+                    ).named_results():
+                        wb_reports[(r["account_id"], str(r["month"])[:7])] = r
+                except Exception as exc:
+                    LOGGER.exception(
+                        "pnl_wb_realization_query_failed",
+                        organization_id=self._org,
+                        account_ids=wb_aids,
+                    )
+                    for aid in wb_aids:
+                        wb_report_errors[aid] = (
+                            f"Не удалось прочитать отчёт реализации WB: {type(exc).__name__}"
+                        )
 
             needs_fallback_aids = [
                 r.account_id
@@ -1079,12 +1116,18 @@ class PnlService:
                     f"{wb_fin_model_filter}"
                     "GROUP BY account_id, month"
                 )
-                for r in self._ch.query(
-                    wb_finance_query,
-                    parameters=wb_fin_params,
-                ).named_results():
-                    wb_fallback[(r["account_id"], str(r["month"])[:7])] = Decimal(
-                        str(r["revenue_base"])
+                try:
+                    for r in self._ch.query(
+                        wb_finance_query,
+                        parameters=wb_fin_params,
+                    ).named_results():
+                        wb_fallback[(r["account_id"], str(r["month"])[:7])] = Decimal(
+                            str(r["revenue_base"])
+                        )
+                except Exception:
+                    LOGGER.warning(
+                        "pnl_wb_fallback_finance_query_failed",
+                        organization_id=self._org,
                     )
 
         ym_rows = [r for r in applicable_rows if r.marketplace == "ym"]
@@ -1107,111 +1150,143 @@ class PnlService:
                 f"{ym_model_filter}"
                 "GROUP BY account_id, month"
             )
-            for r in self._ch.query(ym_query, parameters=ym_fin_params).named_results():
-                ym_finance[(r["account_id"], str(r["month"])[:7])] = r
+            try:
+                for r in self._ch.query(ym_query, parameters=ym_fin_params).named_results():
+                    ym_finance[(r["account_id"], str(r["month"])[:7])] = r
+            except Exception:
+                LOGGER.warning(
+                    "pnl_ym_tax_finance_query_failed",
+                    organization_id=self._org,
+                )
 
         for row in rows:
-            if not is_tax_applicable(self._org, row.marketplace, row.account_id):
+            profile = profiles.get((row.marketplace, row.account_id))
+            if profile is None or not profile.is_active:
                 continue
 
             row.tax_enabled = True
-            row.tax_rate_pct = float(rate)
+            row.tax_regime = profile.regime
+            row.tax_rate_pct = float(profile.tax_rate_pct)
+            row.vat_enabled = profile.vat_enabled
+            row.vat_rate_pct = float(profile.vat_rate_pct)
+            row.vat_mode = profile.vat_mode
+            row.tax_label = profile.summary_label()
             row.profit_before_tax_rub = row.net_profit_rub
+            profit_before_dec = (
+                Decimal(str(row.profit_before_tax_rub))
+                if row.profit_before_tax_rub is not None
+                else None
+            )
             month = row.month[:7]
             year, month_number = map(int, month.split("-"))
             last_day_of_month = date(year, month_number, calendar.monthrange(year, month_number)[1])
             is_month_closed = last_day_of_month < today
 
+            revenue_base: Decimal | None = None
+            status_candidate = "estimated"
+            error_reason: str | None = None
+
             if row.marketplace == "ozon":
                 if allowed_models:
-                    base = Decimal(str(row.revenue_rub)) - Decimal(str(row.returns_cost_rub))
-                    tax = tax_amount(base, rate)
-                    row.tax_base_rub = float(base)
-                    row.tax_rub = float(tax)
-                    row.tax_status = "estimated"
-                    row.net_profit_rub = float(
-                        (Decimal(str(row.profit_before_tax_rub)) - tax).quantize(Decimal("0.01"))
+                    revenue_base = Decimal(str(row.revenue_rub)) - Decimal(
+                        str(row.returns_cost_rub)
                     )
-                    continue
-                receipts = getattr(self, "_cis_receipts", {}).get(
-                    (row.month[:7], row.account_id), Decimal(0)
-                )
-                report = ozon_reports.get((row.account_id, month))
-                if report is None:
-                    base = self._buyer_tax_base(row.account_id, month)
-                    tax = tax_amount(base, rate)
-                    row.tax_base_rub = float(base)
-                    row.tax_rub = float(tax)
-                    row.tax_status = "estimated"
-                    row.net_profit_rub = float(
-                        (Decimal(str(row.profit_before_tax_rub)) - tax).quantize(Decimal("0.01"))
-                    )
+                    status_candidate = "estimated"
                 else:
-                    base = Decimal(str(report["tax_base"])) + receipts
-                    tax = tax_amount(base, rate)
-                    row.tax_base_rub = float(base)
-                    row.tax_rub = float(tax)
-                    row.realization_fetched_at = str(report["fetched_at"])
-                    if (
-                        ozon_days.get((row.account_id, month), 0)
-                        != calendar.monthrange(year, month_number)[1]
-                    ):
-                        base = self._buyer_tax_base(row.account_id, month)
-                        tax = tax_amount(base, rate)
-                        row.tax_base_rub = float(base)
-                        row.tax_rub = float(tax)
-                        row.tax_status = "estimated"
-                        row.net_profit_rub = float(
-                            (Decimal(str(row.profit_before_tax_rub)) - tax).quantize(
-                                Decimal("0.01")
+                    receipts = getattr(self, "_cis_receipts", {}).get(
+                        (row.month[:7], row.account_id), Decimal(0)
+                    )
+                    report = ozon_reports.get((row.account_id, month))
+                    if report is None:
+                        try:
+                            revenue_base = self._buyer_tax_base(row.account_id, month)
+                            status_candidate = "estimated"
+                            if row.account_id in ozon_report_errors:
+                                error_reason = ozon_report_errors[row.account_id]
+                        except Exception as exc:
+                            LOGGER.exception(
+                                "pnl_ozon_buyer_tax_base_failed",
+                                organization_id=self._org,
+                                account_id=row.account_id,
+                                month=month,
                             )
-                        )
+                            revenue_base = Decimal(str(row.revenue_rub)) - Decimal(
+                                str(row.returns_cost_rub)
+                            )
+                            status_candidate = "estimated"
+                            error_reason = ozon_report_errors.get(row.account_id) or (
+                                f"Ошибка чтения операций Ozon для базы налога "
+                                f"({type(exc).__name__}); использована выручка P&L"
+                            )
                     else:
-                        row.tax_status = "confirmed"
-                        row.net_profit_rub = float(
-                            (Decimal(str(row.profit_before_tax_rub)) - tax).quantize(
-                                Decimal("0.01")
-                            )
-                        )
+                        row.realization_fetched_at = str(report["fetched_at"])
+                        if (
+                            ozon_days.get((row.account_id, month), 0)
+                            != calendar.monthrange(year, month_number)[1]
+                        ):
+                            try:
+                                revenue_base = self._buyer_tax_base(row.account_id, month)
+                            except Exception:
+                                revenue_base = Decimal(str(report["tax_base"])) + receipts
+                            status_candidate = "estimated"
+                        else:
+                            revenue_base = Decimal(str(report["tax_base"])) + receipts
+                            status_candidate = "confirmed"
 
             elif row.marketplace == "wb":
                 wb_rep = wb_reports.get((row.account_id, month))
                 if wb_rep is not None and wb_rep["rows_cnt"] > 0:
-                    base = Decimal(str(wb_rep["retail_base"]))
-                    tax = tax_amount(base, rate)
-                    row.tax_base_rub = float(base)
-                    row.tax_rub = float(tax)
+                    revenue_base = Decimal(str(wb_rep["retail_base"]))
                     if wb_rep.get("fetched_at"):
                         row.realization_fetched_at = str(wb_rep["fetched_at"])
-                    row.tax_status = "confirmed" if is_month_closed else "estimated"
+                    status_candidate = "confirmed" if is_month_closed else "estimated"
                 else:
-                    base = wb_fallback.get(
+                    revenue_base = wb_fallback.get(
                         (row.account_id, month),
                         Decimal(str(row.revenue_rub)) - Decimal(str(row.returns_cost_rub)),
                     )
-                    tax = tax_amount(base, rate)
-                    row.tax_base_rub = float(base)
-                    row.tax_rub = float(tax)
-                    row.tax_status = "estimated"
-                row.net_profit_rub = float(
-                    (Decimal(str(row.profit_before_tax_rub)) - tax).quantize(Decimal("0.01"))
-                )
+                    status_candidate = "estimated"
+                    if row.account_id in wb_report_errors:
+                        error_reason = wb_report_errors[row.account_id]
 
             elif row.marketplace == "ym":
                 ym_data = ym_finance.get((row.account_id, month))
                 if ym_data is not None:
-                    base = Decimal(str(ym_data["revenue_base"]))
+                    revenue_base = Decimal(str(ym_data["revenue_base"]))
                     has_tx = ym_data["tx_cnt"] > 0
                 else:
-                    base = Decimal(str(row.revenue_rub)) - Decimal(str(row.returns_cost_rub))
+                    revenue_base = Decimal(str(row.revenue_rub)) - Decimal(
+                        str(row.returns_cost_rub)
+                    )
                     has_tx = row.revenue_rub != 0 or row.net_accrued_rub != 0
+                status_candidate = "confirmed" if (is_month_closed and has_tx) else "estimated"
 
-                tax = tax_amount(base, rate)
-                row.tax_base_rub = float(base)
-                row.tax_rub = float(tax)
-                row.tax_status = "confirmed" if (is_month_closed and has_tx) else "estimated"
+            if revenue_base is None:
+                revenue_base = Decimal(0)
+
+            # Profit-based regimes cannot be confirmed when pre-tax profit is missing
+            if profit_before_dec is None and profile.regime in ("usn_income_expense", "osno"):
+                status_candidate = "estimated"
+                error_reason = error_reason or (
+                    "Неполные финансовые данные — налог на прибыль рассчитан предварительно"
+                )
+            elif profit_before_dec is None:
+                status_candidate = "estimated"
+
+            calc = calculate_tax(
+                profile,
+                revenue_base=revenue_base,
+                profit_before_tax=profit_before_dec,
+            )
+            row.tax_base_rub = float(calc.tax_base_rub)
+            row.income_tax_rub = float(calc.income_tax_rub)
+            row.vat_rub = float(calc.vat_rub)
+            row.tax_rub = float(calc.total_tax_rub)
+            row.tax_status = status_candidate
+            row.tax_error_reason = error_reason
+            if profit_before_dec is not None:
                 row.net_profit_rub = float(
-                    (Decimal(str(row.profit_before_tax_rub)) - tax).quantize(Decimal("0.01"))
+                    (profit_before_dec - calc.total_tax_rub).quantize(Decimal("0.01"))
                 )
 
             net_rev = row.revenue_rub - row.returns_cost_rub
@@ -1231,7 +1306,10 @@ class PnlService:
             " AND operation_ts<toDateTime(addMonths({month:Date},1), 'Europe/Moscow')",
             parameters=params,
         ).named_results():
-            engine.add(json.loads(record["payload"], parse_float=Decimal))
+            try:
+                engine.add(json.loads(record["payload"], parse_float=Decimal))
+            except Exception:
+                continue
         try:
             buyouts = self._ch.query(
                 "SELECT day, sku, offer_id, product_name AS title, "

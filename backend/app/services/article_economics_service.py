@@ -5,7 +5,6 @@ from __future__ import annotations
 import calendar
 import contextlib
 import json
-import os
 from collections import defaultdict
 from datetime import date, timedelta
 from decimal import Decimal
@@ -13,8 +12,10 @@ from pathlib import Path
 from typing import Any
 
 import structlog
-from app.services.daily_pnl_service import DailyPnlService, allocate
+from app.services.daily_pnl_service import allocate
+from app.services.pnl_service import PnlService
 from app.services.supply_batch_service import SupplyBatchService
+from app.services.tax_settings_service import TaxSettingsService
 from app.services.tenancy import filter_active_accounts
 from clickhouse_connect.driver import Client
 
@@ -34,7 +35,7 @@ from common.cogs_resolver import (
 from common.finance import classify_ym_finance, classify_ym_netting_contour
 from common.fulfillment import expand_fulfillment_filter, normalize_fulfillment_model
 from common.ozon_buyouts import parse_buyouts
-from common.pnl_tax import is_tax_applicable
+from common.pnl_tax import TaxProfile, calculate_tax
 
 LOGGER = structlog.get_logger(__name__)
 
@@ -3112,45 +3113,171 @@ class ArticleEconomicsService:
                 "ads": "loaded" if ym_ads_loaded else "missing",
             }
 
-        # 6. Taxes: scoped per marketplace/account
-        rate = number(os.getenv("PNL_TAX_RATE_PCT", "8"))
+        # 6. Taxes: scoped per marketplace/account using unified TaxSettingsService
+        tax_profiles = TaxSettingsService(self.ch, self.org).resolve_many(accounts)
         taxes: dict[tuple[str, str, str], Decimal] = {}
         tax_estimate = False
+        tax_failed = False
+        tax_errors: list[str] = []
         any_tax_enabled = False
+        active_tax_profiles: list[TaxProfile] = []
+        tax_profiles_summary: list[dict[str, Any]] = []
+
+        first_month = date_from.replace(day=1)
+        last_month = date_to.replace(day=calendar.monthrange(date_to.year, date_to.month)[1])
+        period_months: list[tuple[str, int, int]] = []
+        cur_m = first_month
+        while cur_m <= last_month:
+            m_days = calendar.monthrange(cur_m.year, cur_m.month)[1]
+            m_start = max(date_from, cur_m)
+            m_end = min(date_to, cur_m.replace(day=m_days))
+            overlap_days = (m_end - m_start).days + 1 if m_end >= m_start else 0
+            period_months.append((cur_m.isoformat()[:7], overlap_days, m_days))
+            cur_m = (cur_m.replace(day=28) + timedelta(days=4)).replace(day=1)
 
         for mp, aid in accounts:
-            if is_tax_applicable(self.org, mp, aid):
-                any_tax_enabled = True
-                try:
-                    daily_res = DailyPnlService(self.ch, self.org).build(
-                        date_from, date_to, mp, aid, cogs_method="flat"
+            profile = tax_profiles.get((mp, aid))
+            if profile is None or not profile.is_active:
+                continue
+            any_tax_enabled = True
+            active_tax_profiles.append(profile)
+            tax_profiles_summary.append(
+                {
+                    "marketplace": mp,
+                    "account_id": aid,
+                    "tax_regime": profile.regime,
+                    "tax_rate_pct": float(profile.tax_rate_pct),
+                    "vat_enabled": profile.vat_enabled,
+                    "vat_rate_pct": float(profile.vat_rate_pct),
+                    "vat_mode": profile.vat_mode,
+                    "summary_label": profile.summary_label(),
+                }
+            )
+            try:
+                mp_engine = engines[(mp, aid)]
+                monthly_rows = {
+                    r.month[:7]: r
+                    for r in PnlService(self.ch, self.org).get_pnl(
+                        first_month,
+                        last_month,
+                        mp,
+                        aid,
+                        fulfillment_model=fulfillment_model,
+                        cogs_method="flat",
                     )
-                    target_tax = sum((number(r["tax"]) for r in daily_res["items"]), ZERO)
-                    if any(r.get("tax_status") == "estimated" for r in daily_res["items"]):
+                    if r.marketplace == mp and r.account_id == aid
+                }
+                all_months_confirmed = bool(period_months) and all(
+                    (
+                        (m_key in monthly_rows)
+                        and monthly_rows[m_key].tax_status == "confirmed"
+                        and monthly_rows[m_key].tax_rub is not None
+                    )
+                    for m_key, _ov, _tot in period_months
+                )
+                is_full_months = all(ov == tot for _mk, ov, tot in period_months)
+                if all_months_confirmed:
+                    target_tax = ZERO
+                    for m_key, ov, tot in period_months:
+                        m_tax = number(monthly_rows[m_key].tax_rub)
+                        if ov == tot:
+                            target_tax += m_tax
+                        else:
+                            target_tax += (m_tax * Decimal(ov) / Decimal(tot)).quantize(CENT)
+                            tax_estimate = True
+                    if not is_full_months:
                         tax_estimate = True
-                    mp_engine = engines[(mp, aid)]
-                    sku_weights = {
-                        sku: row["buyer_revenue"]
-                        for sku, row in mp_engine.rows.items()
-                        if row["buyer_revenue"] > ZERO and sku != "unallocated"
-                    }
-                    skus = list(sku_weights)
-                    if not skus and target_tax > ZERO:
-                        taxes[(mp, aid, "unallocated")] = (
-                            taxes.get((mp, aid, "unallocated"), ZERO) + target_tax
-                        )
-                    elif skus:
-                        allocated_taxes = allocate(target_tax, [sku_weights[s] for s in skus])
-                        for s, t in zip(skus, allocated_taxes, strict=True):
-                            taxes[(mp, aid, s)] = taxes.get((mp, aid, s), ZERO) + t
-                except Exception:
-                    LOGGER.exception(
-                        "article_economics_tax_failed",
-                        organization_id=self.org,
-                        marketplace=mp,
-                        account_id=aid,
+                else:
+                    tax_estimate = True
+                    for m_row in monthly_rows.values():
+                        if m_row.tax_error_reason and m_row.tax_error_reason not in warnings:
+                            warnings.append(m_row.tax_error_reason)
+                    mp_buyer_rev = sum(
+                        (
+                            row["buyer_revenue"] + row.get("buyer_cis", ZERO)
+                            for sku, row in mp_engine.rows.items()
+                            if sku != "unallocated"
+                        ),
+                        ZERO,
                     )
-                    warnings.append(f"Не удалось рассчитать налог для {mp.upper()} ({aid}).")
+                    if mp_buyer_rev <= ZERO:
+                        mp_buyer_rev = sum(
+                            (
+                                row.get("revenue", ZERO)
+                                for sku, row in mp_engine.rows.items()
+                                if sku != "unallocated"
+                            ),
+                            ZERO,
+                        )
+                    mp_profit_before = sum(
+                        (
+                            row.get("net_accrued", ZERO)
+                            for row in mp_engine.rows.values()
+                        ),
+                        ZERO,
+                    )
+                    target_tax = calculate_tax(
+                        profile,
+                        revenue_base=mp_buyer_rev,
+                        profit_before_tax=mp_profit_before,
+                    ).total_tax_rub
+
+                sku_weights = {
+                    sku: row["buyer_revenue"] + row.get("buyer_cis", ZERO)
+                    for sku, row in mp_engine.rows.items()
+                    if (row["buyer_revenue"] + row.get("buyer_cis", ZERO)) > ZERO
+                    and sku != "unallocated"
+                }
+                if not sku_weights:
+                    sku_weights = {
+                        sku: row.get("revenue", ZERO)
+                        for sku, row in mp_engine.rows.items()
+                        if row.get("revenue", ZERO) > ZERO and sku != "unallocated"
+                    }
+                skus = list(sku_weights)
+                if not skus and target_tax > ZERO:
+                    taxes[(mp, aid, "unallocated")] = (
+                        taxes.get((mp, aid, "unallocated"), ZERO) + target_tax
+                    )
+                elif skus:
+                    allocated_taxes = allocate(target_tax, [sku_weights[s] for s in skus])
+                    for s, t in zip(skus, allocated_taxes, strict=True):
+                        taxes[(mp, aid, s)] = taxes.get((mp, aid, s), ZERO) + t
+            except Exception as exc:
+                LOGGER.exception(
+                    "article_economics_tax_failed",
+                    organization_id=self.org,
+                    marketplace=mp,
+                    account_id=aid,
+                )
+                tax_failed = True
+                tax_estimate = True
+                err_detail = str(exc).strip()
+                short_detail = (
+                    f"{type(exc).__name__}: {err_detail[:180]}"
+                    if err_detail
+                    else type(exc).__name__
+                )
+                err_msg = (
+                    f"Не удалось рассчитать налог для {mp.upper()} ({aid}): "
+                    f"{short_detail}. Прибыль показана предварительно (без налога)."
+                )
+                tax_errors.append(err_msg)
+                warnings.append(err_msg)
+
+        primary_profile = active_tax_profiles[0] if active_tax_profiles else None
+        rate = primary_profile.tax_rate_pct if primary_profile is not None else ZERO
+        unique_labels = list(dict.fromkeys(p.summary_label() for p in active_tax_profiles))
+        combined_tax_label = (
+            "Без налога"
+            if not any_tax_enabled
+            else (
+                unique_labels[0]
+                if len(unique_labels) == 1
+                else "Смешанные режимы (" + ", ".join(unique_labels[:3]) + ")"
+            )
+        )
+        tax_error_reason = "; ".join(tax_errors) if tax_errors else None
 
         # 7. Additional external expenses
         external = ZERO
@@ -4089,6 +4216,12 @@ class ArticleEconomicsService:
                 reason for r in items for reason in (r.get("completeness_reasons") or []) if reason
             )
         )
+        if tax_failed and tax_error_reason:
+            any_row_estimated = True
+            if not top_reason:
+                top_reason = tax_error_reason
+            if tax_error_reason not in all_completeness_reasons:
+                all_completeness_reasons.append(tax_error_reason)
         total.update(
             offer_id="Итого",
             period="Итого",
@@ -4099,7 +4232,7 @@ class ArticleEconomicsService:
             is_estimated=any_row_estimated,
             data_status_reason=top_reason,
             preliminary_profit=total_prelim_profit,
-            completeness_status="incomplete" if total_incomplete else "complete",
+            completeness_status="incomplete" if (total_incomplete or tax_failed) else "complete",
             completeness_reasons=all_completeness_reasons,
             eaeu_qty=total.get("cis_qty", ZERO),
             cogs_c=total.get("cogs"),
@@ -4313,12 +4446,22 @@ class ArticleEconomicsService:
             "to": date_to.isoformat(),
             "tax_rate_pct": float(rate),
             "tax_enabled": any_tax_enabled,
-            "tax_estimate": any_tax_enabled and tax_estimate,
+            "tax_regime": primary_profile.regime if primary_profile is not None else "none",
+            "tax_label": combined_tax_label,
+            "vat_enabled": any(p.vat_enabled for p in active_tax_profiles),
+            "vat_rate_pct": (
+                float(primary_profile.vat_rate_pct)
+                if primary_profile is not None and primary_profile.vat_enabled
+                else 0.0
+            ),
+            "tax_profiles": tax_profiles_summary,
+            "tax_estimate": any_tax_enabled and (tax_estimate or tax_failed),
             "tax_status": (
                 "disabled"
                 if not any_tax_enabled
-                else ("estimated" if tax_estimate else "confirmed")
+                else ("error" if tax_failed else ("estimated" if tax_estimate else "confirmed"))
             ),
+            "tax_error_reason": tax_error_reason,
             "missing_costs": missing,
             "operations": total_operations,
             "source_net_accrued": float(total_raw_net),
@@ -4346,7 +4489,8 @@ class ArticleEconomicsService:
                 "и повторного списания комиссии.",
                 "Нет загруженного отчёта СНГ за день — это отсутствие данных, не ноль. "
                 "Самовыкупы и внешняя реклама по SKU учитываются из журнала корректировок; "
-                "отдельный НДС пока не настроен.",
+                "система налогообложения, ставки и НДС настраиваются по кабинетам "
+                "в разделе «Налоги».",
                 "ABC: выручка / операционная прибыль / чистая прибыль; границы 80% и 95%.",
                 "Реклама: фактический расход по SKU из Performance API. Сопоставление "
                 "с начислениями по дню и кампании; остаток и разница сумм сохранены "

@@ -121,6 +121,7 @@ export default function PnL() {
   };
   const taxEnabled = pnl.some((r) => r.tax_enabled);
   const incompleteTax = pnl.some((r) => r.tax_enabled && r.tax_status !== "confirmed");
+  const taxLabels = [...new Set(pnl.filter((r) => r.tax_enabled).map((r) => r.tax_label || `${r.tax_rate_pct}%`))];
   const taxRate = pnl.find((r) => r.tax_enabled)?.tax_rate_pct;
   const totalTax = daily.reduce((s, r) => s + (r.tax), 0);
   const total = (key) => pnl.reduce((s, r) => s + (r[key] || 0), 0);
@@ -202,8 +203,9 @@ export default function PnL() {
 
       {taxEnabled && (
         <div className="md3-card-elevated p-4 text-sm">
-          Налог {taxRate}% = (реализовано на сумму − возвраты) по отчётам реализации маркетплейсов.
-          {" "}Суммы начислений и выплат не заменяют эту базу. Налог — расчёт по заданной ставке.
+          Налогообложение: <strong>{taxLabels.length ? taxLabels.join(", ") : `${taxRate}%`}</strong>.
+          {" "}Расчёт ведётся по отчётам реализации маркетплейсов и настройкам кабинетов (
+          <a href="#/taxes" className="underline font-medium">изменить в разделе «Налоги»</a>).
           {incompleteTax && <p className="mt-1">Пока нет полного отчёта, налог предварительно считается по ценам покупателя за вычетом возвратов.
             После загрузки отчёта расчёт автоматически уточняется.</p>}
         </div>
@@ -222,9 +224,11 @@ export default function PnL() {
                 <div className="text-right">
                   {row.tax_enabled && <>
                     <p className="text-xs">До налога: {moneyFmt(row.profit_before_tax_rub)}</p>
-                    <p className="text-xs">{row.tax_status === "estimated" ? "Предварительная база" : "База по реализации"}: {row.tax_base_rub == null ? "нет отчёта" : moneyFmt(row.tax_base_rub)}</p>
-                    <p className="text-xs">Налог {row.tax_rate_pct}%: {row.tax_rub == null ? "нет отчёта" : moneyFmt(row.tax_rub)}</p>
+                    <p className="text-xs">{row.tax_status === "estimated" ? "Предварительная база" : "База налога"}: {row.tax_base_rub == null ? "нет отчёта" : moneyFmt(row.tax_base_rub)}</p>
+                    <p className="text-xs">{row.tax_label || `Налог ${row.tax_rate_pct}%`}: {row.tax_rub == null ? "нет отчёта" : moneyFmt(row.tax_rub)}</p>
+                    {row.vat_enabled && (row.vat_rub || 0) > 0 && <p className="text-xs text-[var(--color-on-surface-variant)]">в т.ч. НДС {row.vat_rate_pct}%: {moneyFmt(row.vat_rub)}</p>}
                     {row.tax_status === "estimated" && <p className="text-xs">Предварительно, до полного отчёта</p>}
+                    {row.tax_error_reason && <p className="text-xs text-amber-700">{row.tax_error_reason}</p>}
                   </>}
                   <p className="font-mono font-semibold">
                     {row.finance_status && row.finance_status !== "complete"

@@ -600,7 +600,34 @@ def ozon_funnel_related(
     return _query_funnel_related(auth, client, filters, default_marketplace="ozon")
 
 
-def _safe_tax_rate(auth: AnalyticsReadAuth, filters: DateRangeQueryParams) -> float | None:
+def _safe_tax_rate(
+    auth: AnalyticsReadAuth,
+    filters: DateRangeQueryParams,
+    client: Any = None,
+    marketplace: str = "ozon",
+) -> float | None:
+    if client is not None:
+        try:
+            from app.services.tax_settings_service import TaxSettingsService
+
+            svc = TaxSettingsService(client, auth.organization_id)
+            mp = (filters.marketplace or marketplace or "ozon").strip().lower()
+            aid = (
+                (filters.account_id or "").strip()
+                or os.getenv("PNL_TAX_ACCOUNT_ID", "default").strip()
+                or "default"
+            )
+            profile = svc.resolve_for_account(mp, aid)
+            if profile.source in ("account", "marketplace", "organization"):
+                if not profile.is_active:
+                    return None
+                effective = float(profile.tax_rate_pct)
+                if profile.vat_enabled and profile.vat_rate_pct > 0:
+                    effective += float(profile.vat_rate_pct)
+                if math.isfinite(effective) and 0.0 <= effective <= 100.0:
+                    return effective / 100.0
+        except Exception:
+            pass
     tax_account = os.getenv("PNL_TAX_ACCOUNT_ID", "default").strip() or "default"
     if filters.account_id and filters.account_id != tax_account:
         return None
@@ -883,7 +910,7 @@ def _query_funnel_finance(
         )
         external_res = client.query(ext_sql, parameters=params).result_rows
         external = int(external_res[0][0]) if external_res else 0
-        tax_rate = _safe_tax_rate(auth, filters)
+        tax_rate = _safe_tax_rate(auth, filters, client=client, marketplace=mp)
 
     notes = (
         [

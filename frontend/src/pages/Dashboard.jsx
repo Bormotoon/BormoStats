@@ -172,7 +172,7 @@ export default function Dashboard() {
   const profit = {
     available: profitAvailable,
     calculated: profitAvailable,
-    estimated: daily.some((r) => r.tax_status === "estimated"),
+    estimated: daily.some((r) => r.tax_status === "estimated" || r.tax_status === "error"),
     net: sum(daily, "profit"),
     beforeTax: sum(daily, "before_tax"),
     expenses: sum(daily, "external"),

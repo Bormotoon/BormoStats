@@ -49,6 +49,7 @@ from app.api.v1 import (
     stocks,
     supplies,
     sync,
+    tax_settings,
     users,
 )
 from app.core.auth import ViewerAuth
@@ -122,6 +123,7 @@ API_ROUTERS = (
     cashflow,
     balance,
     dashboard,
+    tax_settings,
 )
 
 
