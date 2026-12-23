@@ -110,7 +110,12 @@ def extract_retry_after_seconds(exc: Exception, *, min_seconds: int = 60) -> int
             raw_val = max(1, round(parsed))
         else:
             headers = exc.response.headers
-            for hdr in ("X-Ratelimit-Retry", "x-ratelimit-retry"):
+            for hdr in (
+                "X-Ratelimit-Retry",
+                "x-ratelimit-retry",
+                "X-Ratelimit-Reset",
+                "x-ratelimit-reset",
+            ):
                 val = headers.get(hdr)
                 if val:
                     with contextlib.suppress(ValueError):
@@ -254,6 +259,9 @@ def handle_collector_rate_limit(
         else getattr(exc, "endpoint", source)
     )
     meta = {
+        "marketplace": marketplace,
+        "source": source,
+        "account_id": account_id,
         "reason": reason,
         "endpoint": endpoint,
         "retry_after_seconds": retry_after,

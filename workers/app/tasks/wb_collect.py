@@ -28,6 +28,7 @@ from app.utils.sync_control import (
     get_dataset_sync_settings,
     handle_collector_rate_limit,
     parse_optional_date,
+    reset_rate_limit_budget,
     trigger_post_backfill_rebuild,
 )
 from app.utils.watermarks import set_watermark
@@ -239,6 +240,9 @@ def _run_wb_daily_backfill(
                 completed_to = day_cursor
                 day_cursor += timedelta(days=1)
 
+            reset_rate_limit_budget(
+                redis_client, marketplace="wb", source=source, account_id=account_id
+            )
             log_task_run(
                 ch_client,
                 task_name,
@@ -247,6 +251,7 @@ def _run_wb_daily_backfill(
                 "success",
                 total_rows,
                 f"{source} backfill {start_day.isoformat()}..{end_day.isoformat()}",
+                meta={"account_id": account_id, "source": source},
             )
             trigger_post_backfill_rebuild(
                 max(1, (end_day - start_day).days + 1),
@@ -613,6 +618,9 @@ def wb_funnel_roll(
                 if completed_from is None:
                     completed_from = chunk_from
                 completed_to = chunk_to
+            reset_rate_limit_budget(
+                redis_client, marketplace="wb", source="wb_funnel", account_id=account_id
+            )
             log_task_run(
                 ch_client,
                 task_name,
@@ -621,6 +629,7 @@ def wb_funnel_roll(
                 "success",
                 inserted,
                 "wb funnel hourly roll",
+                meta={"account_id": account_id, "source": "wb_funnel"},
             )
             return {"status": "success", "rows": inserted}
     except LockNotAcquiredError:
@@ -708,6 +717,9 @@ def wb_funnel_backfill_days(
                     completed_from = chunk_from
                 completed_to = chunk_to
 
+            reset_rate_limit_budget(
+                redis_client, marketplace="wb", source="wb_funnel", account_id=account_id
+            )
             log_task_run(
                 ch_client,
                 task_name,
@@ -716,6 +728,7 @@ def wb_funnel_backfill_days(
                 "success",
                 total_rows,
                 f"wb funnel backfill {safe_days} days",
+                meta={"account_id": account_id, "source": "wb_funnel"},
             )
             trigger_post_backfill_rebuild(safe_days, redis_client, start_day=start_day)
             return {"status": "success", "rows": total_rows, "days": safe_days}
@@ -833,12 +846,39 @@ def _collect_sales_report(
                     completed_from = chunk_from
                 completed_to = chunk_to
 
+            rejected_rows = max(0, read_rows - inserted)
             ingestion_stats = {
                 "read_rows": read_rows,
                 "accepted_rows": inserted,
-                "filtered_out": max(0, read_rows - inserted),
-                "rejected": 0,
+                "filtered_out": 0,
+                "rejected": rejected_rows,
             }
+            if read_rows > 0 and inserted == 0:
+                log_task_run(
+                    ch_client,
+                    task_name,
+                    run_id,
+                    started_at,
+                    "partial",
+                    0,
+                    "wb realization report rejected all rows",
+                    meta={
+                        "account_id": account_id,
+                        "source": "wb_finance_report",
+                        "from_day": start_day.isoformat(),
+                        "to_day": end_day.isoformat(),
+                        "reason": "all_rows_rejected_or_filtered",
+                        "ingestion_stats": ingestion_stats,
+                    },
+                )
+                return {
+                    "status": "partial",
+                    "reason": "all_rows_rejected_or_filtered",
+                    "rows": 0,
+                    "from_day": start_day.isoformat(),
+                    "to_day": end_day.isoformat(),
+                    "ingestion_stats": ingestion_stats,
+                }
             if inserted == 0 and _wb_account_has_orders_or_sales(
                 ch_client, account_id, start_day, end_day
             ):
@@ -851,6 +891,8 @@ def _collect_sales_report(
                     0,
                     "wb realization report returned 0 rows with existing orders/sales",
                     meta={
+                        "account_id": account_id,
+                        "source": "wb_finance_report",
                         "from_day": start_day.isoformat(),
                         "to_day": end_day.isoformat(),
                         "reason": "empty_finance_with_sales",
@@ -872,6 +914,9 @@ def _collect_sales_report(
                 account_id,
                 datetime.combine(end_day, datetime.min.time(), tzinfo=MOSCOW_TZ).astimezone(UTC),
             )
+            reset_rate_limit_budget(
+                redis_client, marketplace="wb", source="wb_finance_report", account_id=account_id
+            )
             log_task_run(
                 ch_client,
                 task_name,
@@ -881,6 +926,8 @@ def _collect_sales_report(
                 inserted,
                 "wb realization report collected",
                 meta={
+                    "account_id": account_id,
+                    "source": "wb_finance_report",
                     "from_day": start_day.isoformat(),
                     "to_day": end_day.isoformat(),
                     "ingestion_stats": ingestion_stats,
@@ -1143,14 +1190,49 @@ def wb_ads_daily(
             stats = wb.promotion_fullstats(campaign_ids, from_day, end_day)
             rows = parse_wb_ads_daily(stats, run_id=run_id, account_id=account_id)
             inserted = insert_rows(ch_client, "raw_wb_ads_daily", RAW_WB_ADS_DAILY_COLUMNS, rows)
+            reset_rate_limit_budget(
+                redis_client, marketplace="wb", source="wb_ads", account_id=account_id
+            )
             log_task_run(
-                ch_client, task_name, run_id, started_at, "success", inserted, "wb ads daily"
+                ch_client,
+                task_name,
+                run_id,
+                started_at,
+                "success",
+                inserted,
+                "wb ads daily",
+                meta={"account_id": account_id, "source": "wb_ads"},
             )
             if is_backfill:
                 trigger_post_backfill_rebuild(safe_days, redis_client, start_day=from_day)
             return {"status": "success", "rows": inserted, "days": safe_days}
     except LockNotAcquiredError:
         return {"status": "skipped", "reason": "lock_not_acquired"}
+    except httpx.HTTPStatusError as exc:
+        if exc.response is not None and exc.response.status_code == 429:
+            return handle_collector_rate_limit(
+                ch_client,
+                redis_client,
+                marketplace="wb",
+                exc=exc,
+                task_name=task_name,
+                run_id=run_id,
+                started=started_at,
+                source="wb_ads",
+                account_id=account_id,
+                total_inserted=0,
+                completed_from=None,
+                completed_to=None,
+                requested_from=from_day,
+                requested_to=end_day,
+                watermark=False,
+                retry_kwargs={
+                    "account_id": account_id,
+                    **({"days": safe_days} if is_backfill else {}),
+                },
+            )
+        log_task_run(ch_client, task_name, run_id, started_at, "failed", 0, str(exc))
+        raise
     except Exception as exc:
         log_task_run(ch_client, task_name, run_id, started_at, "failed", 0, str(exc))
         raise
@@ -1470,6 +1552,9 @@ def wb_ad_clusters_daily(
                 MRT_AD_CLUSTER_STATS_COLUMNS,
                 mart_rows,
             )
+            reset_rate_limit_budget(
+                redis_client, marketplace="wb", source="wb_ad_clusters", account_id=account_id
+            )
             log_task_run(
                 ch_client,
                 task_name,
@@ -1478,6 +1563,7 @@ def wb_ad_clusters_daily(
                 "success",
                 inserted_raw,
                 f"wb ad clusters daily (mart={inserted_mart})",
+                meta={"account_id": account_id, "source": "wb_ad_clusters"},
             )
             return {
                 "status": "success",

@@ -69,7 +69,9 @@ def parse_sku_report_payload(data: dict[str, Any]) -> list[dict[str, Any]]:
         for row in report.get("rows") or []:
             if not isinstance(row, dict):
                 continue
-            sku_raw = str(row.get("sku") or "")
+            from common.xlsx_reader import normalize_identifier
+
+            sku_raw = normalize_identifier(row.get("sku"))
             if not sku_raw.isdigit() or int(sku_raw) <= 0:
                 continue
             rows.append({**row, "campaign_id": str(campaign_id), "sku": int(sku_raw)})
@@ -82,8 +84,8 @@ def rows_to_clickhouse_tuples(
     run_id: str,
     account_id: str,
 ) -> list[tuple[Any, ...]]:
-    """Convert parsed rows to tuples matching raw_ozon_sku_ad_reports schema."""
-    tuples: list[tuple[Any, ...]] = []
+    """Convert parsed rows to aggregated tuples matching raw_ozon_sku_ad_reports PK."""
+    aggregated: dict[tuple[date, str, int], dict[str, Any]] = {}
     for r in rows:
         day_raw = r.get("date")
         if isinstance(day_raw, str):
@@ -91,33 +93,67 @@ def rows_to_clickhouse_tuples(
                 day = datetime.strptime(day_raw, "%d.%m.%Y").date()
             except ValueError:
                 day = date.fromisoformat(day_raw[:10])
-        elif isinstance(day_raw, (date, datetime)):
-            day = day_raw if isinstance(day_raw, date) else day_raw.date()
+        elif isinstance(day_raw, datetime):
+            day = day_raw.date()
+        elif isinstance(day_raw, date):
+            day = day_raw
         else:
             continue
-        sku = int(r.get("sku") or 0)
+        from common.xlsx_reader import normalize_identifier
+
+        sku_str = normalize_identifier(r.get("sku"))
+        sku = int(sku_str) if sku_str.isdigit() else 0
         if sku <= 0:
             continue
+        cid = str(r.get("campaign_id") or "")
         cost = float(decimal_value(r.get("moneySpent") or r.get("cost") or 0))
-        impressions = int(r.get("views") or r.get("impressions") or 0)
-        clicks = int(r.get("clicks") or 0)
-        orders = int(r.get("orders") or 0)
-        revenue = float(decimal_value(r.get("orders_money") or r.get("revenue") or 0))
+        impressions = int(decimal_value(r.get("views") or r.get("impressions") or 0))
+        clicks = int(decimal_value(r.get("clicks") or 0))
+        orders = int(decimal_value(r.get("orders") or 0))
+        revenue = float(
+            decimal_value(r.get("ordersMoney") or r.get("orders_money") or r.get("revenue") or 0)
+        )
+        key = (day, cid, sku)
+        prev = aggregated.get(key)
+        if prev is None:
+            aggregated[key] = {
+                "offer_id": str(r.get("offer_id") or ""),
+                "title": str(r.get("title") or ""),
+                "impressions": impressions,
+                "clicks": clicks,
+                "cost": cost,
+                "orders": orders,
+                "revenue": revenue,
+                "raw": r,
+            }
+        else:
+            prev["impressions"] += impressions
+            prev["clicks"] += clicks
+            prev["cost"] += cost
+            prev["orders"] += orders
+            prev["revenue"] += revenue
+            if not prev["offer_id"] and r.get("offer_id"):
+                prev["offer_id"] = str(r["offer_id"])
+            if not prev["title"] and r.get("title"):
+                prev["title"] = str(r["title"])
+
+    tuples: list[tuple[Any, ...]] = []
+    for (day, cid, sku), agg in aggregated.items():
         tuples.append(
             (
                 run_id,
                 account_id,
                 day,
-                str(r.get("campaign_id") or ""),
+                cid,
                 sku,
-                str(r.get("offer_id") or ""),
-                str(r.get("title") or ""),
-                impressions,
-                clicks,
-                cost,
-                orders,
-                revenue,
-                json.dumps(r, ensure_ascii=False),
+                agg["offer_id"],
+                agg["title"],
+                agg["impressions"],
+                agg["clicks"],
+                agg["cost"],
+                agg["orders"],
+                agg["revenue"],
+                json.dumps(agg["raw"], ensure_ascii=False),
             )
         )
     return tuples
@@ -151,7 +187,9 @@ def parse_report(
             raise ValueError("Performance report rows are missing")
         known = Decimal(0)
         for row in rows:
-            raw_sku = str(row.get("sku") or "")
+            from common.xlsx_reader import normalize_identifier
+
+            raw_sku = normalize_identifier(row.get("sku"))
             if not raw_sku.isdigit() or int(raw_sku) <= 0:
                 continue
             day = datetime.strptime(row["date"], "%d.%m.%Y").date()

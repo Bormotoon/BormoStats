@@ -88,11 +88,11 @@ def read_xlsx_sheets(content: bytes) -> dict[str, list[dict[str, Any]]]:
             if h_idx is None:
                 out[name] = []
                 continue
-            headers = dict(raw_rows[h_idx])
+            headers = {k: " ".join(str(v).split()) for k, v in raw_rows[h_idx].items()}
             start = h_idx + 1
             if start < len(raw_rows) and "A" not in raw_rows[start]:
                 for col_k, col_v in raw_rows[start].items():
-                    headers.setdefault(col_k, col_v)
+                    headers.setdefault(col_k, " ".join(str(col_v).split()))
                 start += 1
             out[name] = [
                 {headers[k]: v for k, v in r.items() if k in headers} for r in raw_rows[start:]
@@ -467,7 +467,7 @@ class YmClient:
         """Request a multi-sheet FILE (XLSX) report such as united-marketplace-services."""
         orig_max_attempts = getattr(self.http, "max_attempts", 5)
         if hasattr(self.http, "max_attempts"):
-            self.http.max_attempts = min(orig_max_attempts, 2)
+            self.http.max_attempts = 1
         try:
             payload = self._post(
                 endpoints.REPORT_GENERATE_PATH.format(report_type=report_type),
@@ -551,7 +551,7 @@ class YmClient:
             sanitized_body["attributionType"] = "CLICKS"
         orig_max_attempts = getattr(self.http, "max_attempts", 5)
         if hasattr(self.http, "max_attempts"):
-            self.http.max_attempts = min(orig_max_attempts, 2)
+            self.http.max_attempts = 1
         try:
             payload = self._post(
                 endpoints.REPORT_GENERATE_PATH.format(report_type="shows-boost"),
@@ -665,7 +665,9 @@ class YmClient:
                     dialect = csv.excel_tab
                 else:
                     dialect = csv.excel
-            reader = csv.DictReader(io.StringIO(text), dialect=dialect)
+            reader = csv.DictReader(
+                io.StringIO(text), dialect=dialect, quotechar='"', doublequote=True
+            )
             return [
                 {k: v for k, v in row.items() if isinstance(k, str) and k.strip()}
                 for row in reader
@@ -848,11 +850,7 @@ class YmClient:
                         dialect = csv.excel
                 # Sniffer guesses doublequote=False if the sample contains no escaped
                 # quotes. Quoted product names later in the file then shift amounts.
-                options: dict[str, Any] = (
-                    {"quotechar": '"', "doublequote": True}
-                    if report_type == "united-netting"
-                    else {}
-                )
+                options: dict[str, Any] = {"quotechar": '"', "doublequote": True}
                 reader = csv.DictReader(
                     io.StringIO(text), dialect=dialect, restkey="__ym_extra_cols__", **options
                 )

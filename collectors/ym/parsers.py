@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import io
 import json
@@ -400,9 +401,37 @@ def _split_ads_cash_and_bonuses(record: dict[str, Any]) -> tuple[float, float, f
 
 
 def _parse_report_day(day_value: Any) -> date | None:
-    raw = str(day_value).strip()[:10]
-    if not raw:
+    if day_value is None:
         return None
+    if isinstance(day_value, datetime):
+        from common.dates_msk import to_moscow_date
+
+        return to_moscow_date(day_value)
+    if isinstance(day_value, date):
+        return day_value
+    raw_full = str(day_value).strip()
+    if not raw_full:
+        return None
+    # Excel serial date (e.g. 46123 or "46123.0")
+    if isinstance(day_value, int | float) or (
+        raw_full.replace(".", "", 1).isdigit() and 20000 <= float(raw_full) <= 80000
+    ):
+        from common.xlsx_reader import excel_serial_to_date
+
+        serial_d = excel_serial_to_date(day_value)
+        if serial_d is not None:
+            return serial_d
+    # Full ISO timestamp with time/timezone -> convert to Europe/Moscow date
+    if "T" in raw_full or (" " in raw_full and ":" in raw_full):
+        with contextlib.suppress(ValueError):
+            iso_norm = raw_full[:-1] + "+00:00" if raw_full.endswith("Z") else raw_full
+            dt = datetime.fromisoformat(iso_norm)
+            if dt.tzinfo is not None:
+                from common.dates_msk import to_moscow_date
+
+                return to_moscow_date(dt)
+            return dt.date()
+    raw = raw_full[:10]
     try:
         return date.fromisoformat(raw)
     except ValueError:
@@ -575,18 +604,20 @@ def _parse_single_report_row(
         )
         or ""
     )
-    offer_val = str(_first(record, "offerId", "shopSku", "offer_id", "Ваш SKU", "SKU") or "")
+    from common.xlsx_reader import normalize_identifier
+
+    offer_val = normalize_identifier(
+        _first(record, "offerId", "shopSku", "offer_id", "Ваш SKU", "SKU")
+    )
     order_raw = _first(record, "orderId", "Номер заказа или отгрузки", "Номер заказа", "Заказ")
     business_id = _normalize_report_cid(_first(record, "businessId", "ID бизнес-аккаунта"))
+    # Pattern 1: strictly separate shop partnerId from API campaignId and ad saleCampaignId.
     partner_id = _normalize_id_list(
         _first(
             record,
             "partnerId",
-            "campaignId",
-            "saleCampaignId",
             "ID магазинов",
             "ID магазина",
-            "Номер кампании",
         )
     )
     contract_number = str(
@@ -656,7 +687,9 @@ def _parse_single_report_row(
                 # Keep it as metadata, not part of the pending transaction key.
                 "bonus_ym": (
                     ""
-                    if kind == "finance_bonuses" and order_raw and "балл" in tx_source.lower()
+                    if kind in {"finance", "finance_bonuses"}
+                    and order_raw
+                    and "балл" in tx_source.lower()
                     else bonus_ym
                 ),
                 "amount": f"{amount_val:.2f}",
@@ -671,7 +704,7 @@ def _parse_single_report_row(
         seen_fingerprints[fingerprint] += 1
         tx_id = hashlib.sha256(f"{fingerprint}#{occ}".encode()).hexdigest()
     row_base = _rows([record], run_id, account_id)[0]
-    if offer_val and not row_base["offer_id"]:
+    if offer_val:
         row_base["offer_id"] = offer_val
     return {
         **row_base,
@@ -1326,20 +1359,21 @@ def parse_united_marketplace_services(
         for rec in records:
             order_raw = _first(rec, "orderId", "Номер заказа или отгрузки", "Номер заказа")
             order_id = _int(order_raw) or None
-            offer_id = str(_first(rec, "offerId", "shopSku", "Ваш SKU", "SKU") or "").strip()
+            from common.xlsx_reader import normalize_identifier
+
+            offer_id = normalize_identifier(_first(rec, "offerId", "shopSku", "Ваш SKU", "SKU"))
             row_biz = (
                 _normalize_report_cid(_first(rec, "businessId", "ID бизнес-аккаунта"))
                 or business_id
             )
-            # Strictly separate shop_id from ad_campaign_id
+            # Strictly separate shop_id (partnerId) from ad_campaign_id
             raw_shop_id = _first(
                 rec,
                 "ID магазина",
                 "ID магазинов",
                 "partnerId",
-                "campaignId",
             )
-            shop_id = _normalize_report_cid(raw_shop_id)
+            shop_id = _normalize_id_list(raw_shop_id)
             raw_ad_cid = _first(
                 rec,
                 "Номер кампании",
@@ -1432,8 +1466,8 @@ def parse_united_marketplace_services(
                 if "возврат" in svc_name_l or "невыкуп" in svc_name_l:
                     svc_cat = "reverse_logistics"
 
-            # Deterministic identity excluding volatile ingestion metadata so re-importing
-            # the same file/overlapping range replaces rows cleanly.
+            # Deterministic identity excluding volatile ingestion/act/row-index metadata so
+            # re-importing the same file, overlapping ranges, or post-act updates replaces cleanly.
             identity = {
                 "sheet": sheet_key,
                 "biz": row_biz,
@@ -1444,14 +1478,12 @@ def parse_united_marketplace_services(
                 "offer_id": offer_id,
                 "rec_type": rec_type,
                 "service_name": service_name,
-                "source_row_num": source_row_num,
                 "cost_after": f"{cost_after:.2f}",
                 "netted": f"{netted:.2f}",
                 "promo_bonuses": f"{promo_bonuses:.2f}",
                 "loyalty_discount": f"{loyalty_discount:.2f}",
                 "shows": shows,
                 "payment_amount": f"{payment_amount:.2f}",
-                "act_date": act_date.isoformat() if act_date else "",
             }
             fp = json.dumps(identity, sort_keys=True, ensure_ascii=True)
             occ = seen_fp[fp]

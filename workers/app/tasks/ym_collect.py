@@ -27,7 +27,11 @@ from app.utils.report_quota import (
     resolve_ym_shows_sales_interval_seconds,
 )
 from app.utils.runtime import get_ch_client, get_redis_client, log_task_run, new_run_context
-from app.utils.sync_control import trigger_post_backfill_rebuild
+from app.utils.sync_control import (
+    DEFAULT_MAX_RATE_LIMIT_RETRIES,
+    reset_rate_limit_budget,
+    trigger_post_backfill_rebuild,
+)
 from app.utils.watermarks import get_watermark, set_watermark
 
 from collectors.common.retry import sleep_seconds
@@ -177,7 +181,8 @@ def _with_product_ids(
     return [enrich(row) for row in records]
 
 
-REPORT_WINDOW_PAUSE_SECONDS = 65.0
+# Non-blocking default: quota coordination & delayed Celery retries handle 420 windows.
+REPORT_WINDOW_PAUSE_SECONDS = 0.0
 _WINDOW_FLUSH_CTX: ContextVar[Any | None] = ContextVar("_ym_window_flush_ctx", default=None)
 
 
@@ -291,16 +296,39 @@ def _handle_ym_rate_limit(
     extra_account_ids: list[str] | None = None,
     extra_meta: dict[str, Any] | None = None,
     skip_watermark_if: Any = None,
+    max_retry_attempts: int = DEFAULT_MAX_RATE_LIMIT_RETRIES,
 ) -> dict[str, Any]:
     status = "partial" if completed_to is not None else "rate_limited"
     wm_accounts = list(dict.fromkeys(extra_account_ids or [account_id]))
-    if watermark and completed_to is not None:
+    allow_watermark = bool(watermark and completed_to is not None)
+    if allow_watermark and callable(skip_watermark_if):
+        try:
+            guard = skip_watermark_if(
+                ch,
+                {
+                    "total_inserted": total_inserted,
+                    "completed_from": completed_from,
+                    "completed_to": completed_to,
+                    "requested_from": requested_from,
+                    "requested_to": requested_to,
+                },
+            )
+            if guard:
+                allow_watermark = False
+        except Exception:
+            allow_watermark = False
+    if allow_watermark and completed_to is not None:
         wm_ts = datetime.combine(completed_to, datetime.max.time(), tzinfo=UTC)
         for wm_aid in wm_accounts:
             set_watermark(ch, source, wm_aid, wm_ts)
+
     effective_kwargs = dict(retry_kwargs or {})
+    remaining_from: str | None = None
+    remaining_to: str | None = None
     if completed_to is not None and requested_to is not None and completed_to < requested_to:
         next_from = (completed_to + timedelta(days=1)).isoformat()
+        remaining_from = next_from
+        remaining_to = requested_to.isoformat()
         effective_kwargs.setdefault("date_from", next_from)
         effective_kwargs.setdefault("date_to", requested_to.isoformat())
         with contextlib.suppress(Exception):
@@ -310,29 +338,58 @@ def _handle_ym_rate_limit(
                 ex=3600,
             )
     elif requested_from is not None and requested_to is not None:
+        remaining_from = requested_from.isoformat()
+        remaining_to = requested_to.isoformat()
         effective_kwargs.setdefault("date_from", requested_from.isoformat())
         effective_kwargs.setdefault("date_to", requested_to.isoformat())
     if backfill_days is not None:
         effective_kwargs.setdefault("days", backfill_days)
-    _schedule_ym_retry(
-        redis_client,
-        source=source,
-        account_id=account_id,
-        task_name=task_name,
-        retry_after_seconds=exc.retry_after_seconds,
-        kwargs=effective_kwargs,
-    )
+
+    attempts = 1
+    attempts_key = f"ratelimit:attempts:ym:{source}:{account_id}"
+    if redis_client is not None:
+        with contextlib.suppress(Exception):
+            if hasattr(redis_client, "incr"):
+                attempts = int(redis_client.incr(attempts_key))
+                if hasattr(redis_client, "expire"):
+                    redis_client.expire(attempts_key, 24 * 3600)
+            elif hasattr(redis_client, "get") and hasattr(redis_client, "set"):
+                prev = redis_client.get(attempts_key)
+                attempts = (int(prev) if prev is not None else 0) + 1
+                redis_client.set(attempts_key, str(attempts), ex=24 * 3600)
+
+    safe_max_retries = max(1, int(max_retry_attempts))
+    budget_exhausted = attempts > safe_max_retries
+    retry_scheduled = False
+    if not budget_exhausted:
+        retry_scheduled = _schedule_ym_retry(
+            redis_client,
+            source=source,
+            account_id=account_id,
+            task_name=task_name,
+            retry_after_seconds=exc.retry_after_seconds,
+            kwargs=effective_kwargs,
+        )
+
+    reason = "rate_limit_budget_exhausted" if budget_exhausted else "rate_limited_420"
+    next_retry_at_iso = None if budget_exhausted else exc.next_retry_at.isoformat()
     meta: dict[str, Any] = {
+        "marketplace": "ym",
         "account_id": account_id,
         "source": source,
-        "reason": "rate_limited_420",
+        "reason": reason,
         "endpoint": exc.endpoint,
         "retry_after_seconds": exc.retry_after_seconds,
-        "next_retry_at": exc.next_retry_at.isoformat(),
+        "next_retry_at": next_retry_at_iso,
         "completed_from": completed_from.isoformat() if completed_from else None,
         "completed_to": completed_to.isoformat() if completed_to else None,
         "requested_from": requested_from.isoformat() if requested_from else None,
         "requested_to": requested_to.isoformat() if requested_to else None,
+        "remaining_from": remaining_from,
+        "remaining_to": remaining_to,
+        "retry_attempts": attempts,
+        "max_retry_attempts": safe_max_retries,
+        "retry_scheduled": retry_scheduled,
         "rows": total_inserted,
     }
     if extra_account_ids:
@@ -362,11 +419,16 @@ def _handle_ym_rate_limit(
     )
     return {
         "status": status,
-        "reason": "rate_limited_420",
+        "reason": reason,
         "endpoint": exc.endpoint,
         "rows": total_inserted,
         "retry_after_seconds": exc.retry_after_seconds,
-        "next_retry_at": exc.next_retry_at.isoformat(),
+        "next_retry_at": next_retry_at_iso,
+        "remaining_from": remaining_from,
+        "remaining_to": remaining_to,
+        "retry_attempts": attempts,
+        "max_retry_attempts": safe_max_retries,
+        "retry_scheduled": retry_scheduled,
         "run_id": run_id,
     }
 
@@ -548,6 +610,9 @@ def _collect(
             dynamic_meta = success_meta_fn(state)
             if dynamic_meta:
                 success_meta.update(dynamic_meta)
+        reset_rate_limit_budget(
+            redis_client, marketplace="ym", source=source, account_id=resolved_account
+        )
         log_task_run(
             ch,
             task_name,
@@ -589,6 +654,7 @@ def _collect(
             backfill_days=backfill_days,
             extra_account_ids=extra_account_ids,
             extra_meta=extra_meta,
+            skip_watermark_if=skip_watermark_if,
         )
     except Exception as exc:
         fail_meta: dict[str, Any] = {"account_id": resolved_account, "source": source}
@@ -1269,8 +1335,14 @@ def _order_stats(
 
 @shared_task(name="tasks.ym_collect.ym_order_stats_recent")
 @credentials.marketplace_task("ym")
-def ym_order_stats_recent(account_id: str | None = None) -> dict[str, Any]:
-    return _order_stats(60, recent=True, account_id=account_id)
+def ym_order_stats_recent(
+    account_id: str | None = None,
+    date_from: str | None = None,
+    date_to: str | None = None,
+) -> dict[str, Any]:
+    return _order_stats(
+        60, recent=True, date_from=date_from, date_to=date_to, account_id=account_id
+    )
 
 
 @shared_task(name="tasks.ym_collect.ym_order_stats_backfill_days")
@@ -1295,7 +1367,12 @@ def ym_order_stats_backfill_days(
 
 @shared_task(name="tasks.ym_collect.ym_tariff_quotes_snapshot")
 @credentials.marketplace_task("ym")
-def ym_tariff_quotes_snapshot(account_id: str | None = None) -> dict[str, Any]:
+def ym_tariff_quotes_snapshot(
+    account_id: str | None = None,
+    date_from: str | None = None,
+    date_to: str | None = None,
+) -> dict[str, Any]:
+    del date_from, date_to
     shared_mappings: list[dict[str, Any]] | None = None
 
     def make_fetch(cid: str) -> Any:
@@ -1410,7 +1487,12 @@ def _campaign_placement_types(
 
 @shared_task(name="tasks.ym_collect.ym_stocks_snapshot")
 @credentials.marketplace_task("ym")
-def ym_stocks_snapshot(account_id: str | None = None) -> dict[str, Any]:
+def ym_stocks_snapshot(
+    account_id: str | None = None,
+    date_from: str | None = None,
+    date_to: str | None = None,
+) -> dict[str, Any]:
+    del date_from, date_to
     targets = _targets(account_id)
     stock_mode = os.getenv("YM_STOCK_MODE", "grouped")
     placement_cache: dict[str, str] | None = None
@@ -1441,7 +1523,12 @@ def ym_stocks_snapshot(account_id: str | None = None) -> dict[str, Any]:
 
 @shared_task(name="tasks.ym_collect.ym_prices_snapshot")
 @credentials.marketplace_task("ym")
-def ym_prices_snapshot(account_id: str | None = None) -> dict[str, Any]:
+def ym_prices_snapshot(
+    account_id: str | None = None,
+    date_from: str | None = None,
+    date_to: str | None = None,
+) -> dict[str, Any]:
+    del date_from, date_to
     return _run_for_targets(
         account_id,
         lambda cid, aid: _collect(
@@ -1459,7 +1546,12 @@ def ym_prices_snapshot(account_id: str | None = None) -> dict[str, Any]:
 
 @shared_task(name="tasks.ym_collect.ym_offer_mappings_snapshot")
 @credentials.marketplace_task("ym")
-def ym_offer_mappings_snapshot(account_id: str | None = None) -> dict[str, Any]:
+def ym_offer_mappings_snapshot(
+    account_id: str | None = None,
+    date_from: str | None = None,
+    date_to: str | None = None,
+) -> dict[str, Any]:
+    del date_from, date_to
     shared_mappings: list[dict[str, Any]] | None = None
 
     def make_fetch() -> Any:
@@ -2593,7 +2685,7 @@ def _account_has_orders_or_sales(
         rows = ch.query(
             "SELECT count() FROM raw_ym_orders"
             " WHERE account_id IN {aids:Array(String)}"
-            " AND toDate(created_at) BETWEEN {d1:Date} AND {d2:Date}",
+            " AND toDate(created_at, 'Europe/Moscow') BETWEEN {d1:Date} AND {d2:Date}",
             parameters=params,
         ).result_rows
         if rows and int(rows[0][0] or 0) > 0:
@@ -3115,17 +3207,19 @@ def _collect_business_report(
             return None
         return _partial("empty_netting_with_sales")
 
+    base_retry_kwargs: dict[str, Any] = {}
+    if not recent:
+        base_retry_kwargs["days"] = safe
+    if account_id:
+        base_retry_kwargs["account_id"] = account_id
+    if table == "raw_ym_ads" and attribution_type:
+        base_retry_kwargs["attribution_type"] = attribution_type
+
     collect_kwargs: dict[str, Any] = {
         "account_id": lock_aid,
         "watermark": recent,
         "backfill_days": None if recent else safe,
-        "retry_kwargs": {"account_id": account_id}
-        if (recent and account_id)
-        else (
-            {"days": safe, **({"account_id": account_id} if account_id else {})}
-            if not recent
-            else {}
-        ),
+        "retry_kwargs": base_retry_kwargs,
         "bind_retry_account": account_id is not None,
         "extra_account_ids": active_aids_list if len(active_aids_list) > 1 else None,
         "extra_meta": business_meta if len(active_aids_list) > 1 else None,
@@ -3319,11 +3413,21 @@ def ym_ads_backfill_days(
 @shared_task(name="tasks.ym_collect.ym_backfill_pipeline")
 @credentials.marketplace_task("ym")
 def ym_backfill_pipeline(
-    dataset: str, days: int = 14, account_id: str | None = None
+    dataset: str,
+    days: int = 14,
+    account_id: str | None = None,
+    date_from: str | None = None,
+    date_to: str | None = None,
 ) -> dict[str, Any]:
     """Collect, transform and publish one YM backfill sequentially for the same window."""
     safe_days = max(1, min(days, 730))
-    kw = {"account_id": account_id} if account_id is not None else {}
+    kw: dict[str, Any] = {}
+    if account_id is not None:
+        kw["account_id"] = account_id
+    if date_from is not None:
+        kw["date_from"] = date_from
+    if date_to is not None:
+        kw["date_to"] = date_to
     collectors = {
         "sales": lambda: ym_orders_backfill_days(safe_days, **kw),
         "orders": lambda: ym_orders_backfill_days(safe_days, **kw),
@@ -3360,10 +3464,19 @@ def ym_backfill_pipeline(
 @shared_task(name="tasks.ym_collect.ym_netting_bonuses_month")
 @credentials.marketplace_task("ym")
 def ym_netting_bonuses_month(
-    year: int | None = None, month: int | None = None, account_id: str | None = None
+    year: int | None = None,
+    month: int | None = None,
+    account_id: str | None = None,
+    date_from: str | None = None,
+    date_to: str | None = None,
 ) -> dict[str, Any]:
     """Monthly fallback request for united-netting `netting_bonuses` sheet (monthOfYear)."""
     now = datetime.now(UTC)
+    if year is None and month is None and date_from:
+        with contextlib.suppress(ValueError):
+            parsed_from = date.fromisoformat(date_from[:10])
+            year = parsed_from.year
+            month = parsed_from.month
     target_year = year or now.year
     target_month = month or now.month
     all_targets = _targets(None)
@@ -3542,10 +3655,20 @@ def ym_marketplace_services_collect(
                 "united-marketplace-services", body
             )
             lock.ensure_held()
+            routing_stats: dict[str, Any] = {
+                "file_rows": 0,
+                "routed_rows": 0,
+                "other_shop_rows": 0,
+                "unmatched_rows": 0,
+                "conflict_rows": 0,
+                "directory_lookup_failed": False,
+                "order_owners_lookup_failed": False,
+            }
             if sheets:
                 parsed = parse_united_marketplace_services(
                     sheets, run_id, primary_aid, business_id=_business_id()
                 )
+                routing_stats["file_rows"] = len(parsed)
                 aid_to_cid = {aid: cid for cid, aid in all_targets}
                 cid_to_aid = {_normalize_campaign_id(cid): aid for cid, aid in all_targets}
                 partner_to_aids, allowed_aids, dir_failed = _load_ym_partner_directory(
@@ -3555,6 +3678,8 @@ def ym_marketplace_services_collect(
                     organization_id=credentials.organization_id("ym"),
                 )
                 order_owners, owners_failed = _load_order_owners(ch, parsed, sorted(allowed_aids))
+                routing_stats["directory_lookup_failed"] = bool(dir_failed)
+                routing_stats["order_owners_lookup_failed"] = bool(owners_failed)
                 active_aids = {aid for _, aid in active_targets}
                 routed_rows: list[dict[str, Any]] = []
                 for row in parsed:
@@ -3563,16 +3688,21 @@ def ym_marketplace_services_collect(
                         {"partnerId": row.get("shop_id") or ""}
                     )
                     row_oid = int(row["order_id"]) if row.get("order_id") else None
+                    if row_oid is not None and owners_failed:
+                        routing_stats["unmatched_rows"] += 1
+                        continue
                     owners_set = (
                         (order_owners.get(row_oid) or set()) & allowed_aids
-                        if row_oid is not None and not owners_failed
+                        if row_oid is not None
                         else set()
                     )
                     if len(owners_set) > 1:
+                        routing_stats["conflict_rows"] += 1
                         continue
                     order_aid = next(iter(owners_set)) if len(owners_set) == 1 else None
                     if explicit_shop_ids:
                         if dir_failed:
+                            routing_stats["unmatched_rows"] += 1
                             continue
                         matched_aids_ordered: list[str] = []
                         for sid in explicit_shop_ids:
@@ -3585,10 +3715,12 @@ def ym_marketplace_services_collect(
                                 if c_aid not in matched_aids_ordered:
                                     matched_aids_ordered.append(c_aid)
                         if not matched_aids_ordered:
+                            routing_stats["unmatched_rows"] += 1
                             continue
                         if len(matched_aids_ordered) == 1:
                             target_aid = matched_aids_ordered[0]
                             if order_aid is not None and order_aid != target_aid:
+                                routing_stats["conflict_rows"] += 1
                                 continue
                             row_shop_id = aid_to_cid.get(target_aid, explicit_shop_ids[0])
                             attr_level = "shop"
@@ -3605,11 +3737,17 @@ def ym_marketplace_services_collect(
                         target_aid = order_aid
                         row_shop_id = aid_to_cid.get(target_aid, "")
                         attr_level = "shop"
+                    elif row_oid is not None and len(all_targets) > 1:
+                        # Unknown order owner in multi-shop business: never auto-assign
+                        routing_stats["unmatched_rows"] += 1
+                        continue
                     else:
+                        # Pure business-level service row with no shop_id and no order_id
                         target_aid = primary_aid
                         row_shop_id = ""
                         attr_level = "business"
                     if target_aid in active_aids:
+                        routing_stats["routed_rows"] += 1
                         routed_rows.append(
                             {
                                 **row,
@@ -3619,26 +3757,64 @@ def ym_marketplace_services_collect(
                                 "attribution_level": attr_level,
                             }
                         )
+                    else:
+                        routing_stats["other_shop_rows"] += 1
                 if routed_rows:
                     total_inserted = insert_rows(
                         ch, "raw_ym_marketplace_services", MARKETPLACE_SERVICES_COLUMNS, routed_rows
                     )
             if total_inserted == 0:
                 observe_empty_payload("ym_marketplace_services")
-        svc_meta: dict[str, Any] = {"account_id": lock_aid, "rows": total_inserted}
+        svc_meta: dict[str, Any] = {
+            "account_id": lock_aid,
+            "rows": total_inserted,
+            "routing_stats": routing_stats,
+        }
         if len(active_aids_list) > 1:
             svc_meta["account_ids"] = active_aids_list
+        run_status = "success"
+        run_reason: str | None = None
+        if routing_stats["directory_lookup_failed"] or routing_stats["order_owners_lookup_failed"]:
+            run_status = "partial"
+            run_reason = "routing_directory_unavailable"
+        elif (
+            routing_stats["file_rows"] > 0
+            and routing_stats["routed_rows"] == 0
+            and (routing_stats["unmatched_rows"] > 0 or routing_stats["conflict_rows"] > 0)
+        ):
+            run_status = "partial"
+            run_reason = "all_rows_unmatched_or_conflicted"
+        elif routing_stats["unmatched_rows"] > 0 or routing_stats["conflict_rows"] > 0:
+            run_status = "partial"
+            run_reason = "partial_routing_unmatched_or_conflicted"
+        if run_reason:
+            svc_meta["reason"] = run_reason
+        if run_status == "success":
+            reset_rate_limit_budget(
+                redis_client,
+                marketplace="ym",
+                source="ym_marketplace_services",
+                account_id=lock_aid,
+            )
         log_task_run(
             ch,
             "tasks.ym_collect.ym_marketplace_services_collect",
             run_id,
             started,
-            "success",
+            run_status,
             total_inserted,
-            "ym_marketplace_services collected",
+            run_reason or "ym_marketplace_services collected",
             meta=svc_meta,
         )
-        return {"status": "success", "rows": total_inserted, "run_id": run_id}
+        result_out: dict[str, Any] = {
+            "status": run_status,
+            "rows": total_inserted,
+            "routing_stats": routing_stats,
+            "run_id": run_id,
+        }
+        if run_reason:
+            result_out["reason"] = run_reason
+        return result_out
     except LockNotAcquiredError:
         return {"status": "skipped", "reason": "lock_not_acquired"}
     except YmRateLimitError as exc:
@@ -3788,7 +3964,12 @@ def ym_balance_snapshot() -> dict[str, Any]:
 
 @shared_task(name="tasks.ym_collect.ym_campaigns_snapshot")
 @credentials.marketplace_task("ym")
-def ym_campaigns_snapshot(account_id: str | None = None) -> dict[str, Any]:
+def ym_campaigns_snapshot(
+    account_id: str | None = None,
+    date_from: str | None = None,
+    date_to: str | None = None,
+) -> dict[str, Any]:
+    del date_from, date_to
     shared_campaigns: list[dict[str, Any]] | None = None
     ch = get_ch_client()
 
@@ -3856,8 +4037,13 @@ def ym_campaigns_snapshot(account_id: str | None = None) -> dict[str, Any]:
 
 @shared_task(name="tasks.ym_collect.ym_bids_snapshot")
 @credentials.marketplace_task("ym")
-def ym_bids_snapshot() -> dict[str, Any]:
-    primary_aid = _primary_account_id()
+def ym_bids_snapshot(
+    account_id: str | None = None,
+    date_from: str | None = None,
+    date_to: str | None = None,
+) -> dict[str, Any]:
+    del date_from, date_to
+    primary_aid = account_id or _primary_account_id()
 
     def parse(
         records: list[dict[str, Any]], *, run_id: str, account_id: str

@@ -23,6 +23,7 @@ from app.utils.sync_control import (
     get_dataset_sync_settings,
     handle_collector_rate_limit,
     parse_optional_date,
+    reset_rate_limit_budget,
     trigger_post_backfill_rebuild,
 )
 from app.utils.watermarks import get_watermark, set_watermark
@@ -272,6 +273,9 @@ def _collect_postings(
             )
 
             set_watermark(ch_client, "ozon_postings", account_id, effective_to)
+            reset_rate_limit_budget(
+                redis_client, marketplace="ozon", source="ozon_postings", account_id=account_id
+            )
             log_task_run(
                 ch_client,
                 task_name,
@@ -280,6 +284,7 @@ def _collect_postings(
                 "success",
                 inserted,
                 "ozon postings collected",
+                meta={"account_id": account_id, "source": "ozon_postings"},
             )
             return {"status": "success", "rows": inserted, "watermark": effective_to.isoformat()}
         except httpx.HTTPStatusError as exc:
@@ -297,8 +302,10 @@ def _collect_postings(
                     total_inserted=0,
                     completed_from=None,
                     completed_to=None,
-                    requested_from=effective_from.date() if effective_from else None,
-                    requested_to=effective_to.date(),
+                    requested_from=(
+                        effective_from.astimezone(OZON_TZ).date() if effective_from else None
+                    ),
+                    requested_to=effective_to.astimezone(OZON_TZ).date(),
                     watermark=False,
                     retry_kwargs={"account_id": account_id},
                     backfill_days=backfill_days,
@@ -496,12 +503,40 @@ def _collect_finance(
                 completed_to = day
                 day += timedelta(days=1)
 
+            rejected_rows = max(0, read_rows - inserted)
             ingestion_stats = {
                 "read_rows": read_rows,
                 "accepted_rows": inserted,
-                "filtered_out": max(0, read_rows - inserted),
-                "rejected": 0,
+                "filtered_out": 0,
+                "rejected": rejected_rows,
             }
+            if read_rows > 0 and inserted == 0:
+                observe_empty_payload("ozon_finance")
+                log_task_run(
+                    ch_client,
+                    task_name,
+                    run_id,
+                    started_at,
+                    "partial",
+                    0,
+                    "ozon finance accruals rejected all rows",
+                    meta={
+                        "account_id": account_id,
+                        "source": "ozon_finance",
+                        "from_day": start_day.isoformat(),
+                        "to_day": end_day.isoformat(),
+                        "reason": "all_rows_rejected_or_filtered",
+                        "ingestion_stats": ingestion_stats,
+                    },
+                )
+                return {
+                    "status": "partial",
+                    "reason": "all_rows_rejected_or_filtered",
+                    "rows": 0,
+                    "from_day": start_day.isoformat(),
+                    "to_day": end_day.isoformat(),
+                    "ingestion_stats": ingestion_stats,
+                }
             if inserted == 0:
                 observe_empty_payload("ozon_finance")
                 if _ozon_account_has_orders_or_sales(ch_client, account_id, start_day, end_day):
@@ -514,6 +549,8 @@ def _collect_finance(
                         0,
                         "ozon finance accruals returned 0 rows with existing orders/sales",
                         meta={
+                            "account_id": account_id,
+                            "source": "ozon_finance",
                             "from_day": start_day.isoformat(),
                             "to_day": end_day.isoformat(),
                             "reason": "empty_finance_with_sales",
@@ -534,6 +571,9 @@ def _collect_finance(
             end_start = datetime.combine(end_day, datetime.min.time(), tzinfo=OZON_TZ)
             set_watermark(ch_client, "ozon_finance", account_id, end_start.astimezone(UTC))
 
+            reset_rate_limit_budget(
+                redis_client, marketplace="ozon", source="ozon_finance", account_id=account_id
+            )
             log_task_run(
                 ch_client,
                 task_name,
@@ -543,6 +583,8 @@ def _collect_finance(
                 inserted,
                 "ozon finance accruals collected",
                 meta={
+                    "account_id": account_id,
+                    "source": "ozon_finance",
                     "from_day": start_day.isoformat(),
                     "to_day": end_day.isoformat(),
                     "ingestion_stats": ingestion_stats,
@@ -855,7 +897,7 @@ def ozon_stocks_snapshot(account_id: str = OZON_ACCOUNT_ID) -> dict[str, Any]:
         catalog_skus = _load_ozon_skus()
         skus = list(catalog_skus)
         for row in fbs_rows:
-            raw_sku = row.get("sku") or row.get("product_id")
+            raw_sku = row.get("sku")
             if raw_sku is not None and str(raw_sku).isdigit():
                 skus.append(int(str(raw_sku)))
         if not catalog_skus:
@@ -1167,7 +1209,7 @@ def ozon_realization_monthly(
         parts = year_month.split("-")[:2]
         y, m = int(parts[0]), int(parts[1])
     else:
-        prev = date.today().replace(day=1) - timedelta(days=1)
+        prev = _ozon_today().replace(day=1) - timedelta(days=1)
         y, m = prev.year, prev.month
     month_date = date(y, m, 1)
     try:
@@ -1187,7 +1229,11 @@ def ozon_realization_monthly(
             raw_rows = payload["result"].get("rows") or []
         items_list = raw_rows if isinstance(raw_rows, list) else []
         rows = []
-        for idx, item in enumerate(items_list):
+        import hashlib
+        from collections import Counter
+
+        seen_realization_fp: Counter[str] = Counter()
+        for item in items_list:
             if not isinstance(item, dict):
                 continue
             ozon_product_id = int(item.get("ozon_product_id") or item.get("sku") or 0)
@@ -1204,12 +1250,23 @@ def ozon_realization_monthly(
             return_amount = float(item.get("return_amount") or 0.0)
             return_commission = float(item.get("return_commission") or 0.0)
             net_accrued = float(item.get("net_accrued") or (sale_amount - return_amount))
+            # Order-independent deterministic UInt32 key so row insertion/reordering never
+            # shifts row_number and duplicates totals in ReplacingMergeTree.
+            fp_base = (
+                f"{ozon_product_id}|{offer_id}|{seller_price:.2f}|{sale_qty}|"
+                f"{sale_amount:.2f}|{return_qty}|{return_amount:.2f}"
+            )
+            occ = seen_realization_fp[fp_base]
+            seen_realization_fp[fp_base] += 1
+            stable_row_num = (
+                int.from_bytes(hashlib.sha256(f"{fp_base}#{occ}".encode()).digest()[:4], "big") or 1
+            )
             rows.append(
                 {
                     "run_id": run_id,
                     "account_id": account_id,
                     "month": month_date,
-                    "row_number": idx + 1,
+                    "row_number": stable_row_num,
                     "ozon_product_id": ozon_product_id,
                     "offer_id": offer_id,
                     "seller_price": seller_price,
@@ -1353,25 +1410,34 @@ def ozon_cis_buyouts_daily(
 @shared_task(name="tasks.ozon_collect.ozon_sku_ad_reports_daily")
 @credentials.marketplace_task("ozon")
 def ozon_sku_ad_reports_daily(
-    target_day: str | None = None, account_id: str = OZON_ACCOUNT_ID
+    target_day: str | None = None,
+    account_id: str = OZON_ACCOUNT_ID,
+    date_from: str | None = None,
+    date_to: str | None = None,
 ) -> dict[str, Any]:
     task_name = "tasks.ozon_collect.ozon_sku_ad_reports_daily"
     run_id, started_at = new_run_context()
     performance = _ozon_performance_client()
     ch_client = get_ch_client()
+    redis_client = get_redis_client()
     if performance is None:
         log_task_run(ch_client, task_name, run_id, started_at, "skipped", 0, "missing credentials")
         return {"status": "skipped", "reason": "missing_performance_credentials"}
-    if target_day:
+    parsed_from = parse_optional_date(date_from)
+    parsed_to = parse_optional_date(date_to)
+    if parsed_from is not None or parsed_to is not None:
+        to_day = parsed_to or (_ozon_today() - timedelta(days=1))
+        from_day = min(parsed_from or to_day, to_day)
+    elif target_day:
         from_day = to_day = date.fromisoformat(target_day)
     else:
         to_day = _ozon_today() - timedelta(days=1)
         from_day = to_day - timedelta(days=ADS_LOOKBACK_DAYS - 1)
+    total_inserted = 0
     try:
-        total_inserted = 0
         with (
             lock_scope(
-                redis_client=get_redis_client(),
+                redis_client=redis_client,
                 source="ozon_sku_ad_reports_daily",
                 account_id=account_id,
                 ttl_seconds=1800,
@@ -1391,7 +1457,6 @@ def ozon_sku_ad_reports_daily(
                     rows_to_clickhouse_tuples,
                 )
 
-                all_rows: list[dict[str, Any]] = []
                 for batch in group_campaigns_into_batches(c_ids, batch_size=10):
                     lock.ensure_held()
                     pkey = cache_key(account_id, batch, from_day, to_day)
@@ -1414,16 +1479,22 @@ def ozon_sku_ad_reports_daily(
                     )
                     parsed = parse_sku_report_payload(data)
                     tuples = rows_to_clickhouse_tuples(parsed, run_id=run_id, account_id=account_id)
-                    all_rows.extend(
+                    batch_rows = [
                         dict(zip(RAW_OZON_SKU_AD_REPORTS_COLUMNS, t, strict=False)) for t in tuples
-                    )
-                if all_rows:
-                    total_inserted = insert_rows(
-                        ch_client,
-                        "raw_ozon_sku_ad_reports",
-                        RAW_OZON_SKU_AD_REPORTS_COLUMNS,
-                        all_rows,
-                    )
+                    ]
+                    if batch_rows:
+                        total_inserted += insert_rows(
+                            ch_client,
+                            "raw_ozon_sku_ad_reports",
+                            RAW_OZON_SKU_AD_REPORTS_COLUMNS,
+                            batch_rows,
+                        )
+        reset_rate_limit_budget(
+            redis_client,
+            marketplace="ozon",
+            source="ozon_sku_ad_reports_daily",
+            account_id=account_id,
+        )
         log_task_run(
             ch_client,
             task_name,
@@ -1432,10 +1503,33 @@ def ozon_sku_ad_reports_daily(
             "success",
             total_inserted,
             "ozon sku ad reports",
+            meta={"account_id": account_id, "source": "ozon_sku_ad_reports_daily"},
         )
         return {"status": "success", "rows": total_inserted}
     except LockNotAcquiredError:
         return {"status": "skipped", "reason": "lock_not_acquired"}
+    except httpx.HTTPStatusError as exc:
+        if exc.response is not None and exc.response.status_code == 429:
+            return handle_collector_rate_limit(
+                ch_client,
+                redis_client,
+                marketplace="ozon",
+                exc=exc,
+                task_name=task_name,
+                run_id=run_id,
+                started=started_at,
+                source="ozon_sku_ad_reports_daily",
+                account_id=account_id,
+                total_inserted=total_inserted,
+                completed_from=None,
+                completed_to=None,
+                requested_from=from_day,
+                requested_to=to_day,
+                watermark=False,
+                retry_kwargs={"account_id": account_id},
+            )
+        log_task_run(ch_client, task_name, run_id, started_at, "failed", total_inserted, str(exc))
+        raise
     except Exception as exc:
-        log_task_run(ch_client, task_name, run_id, started_at, "failed", 0, str(exc))
+        log_task_run(ch_client, task_name, run_id, started_at, "failed", total_inserted, str(exc))
         raise

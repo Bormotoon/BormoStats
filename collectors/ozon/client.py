@@ -29,10 +29,12 @@ def _ozon_ts(value: datetime) -> str:
 class _BuyoutHttpClient(JsonHttpClient):
     def _retry_delay(self, response: httpx.Response, attempt: int, path: str = "") -> float | None:
         if response.status_code == 429:
-            try:
-                return max(5.0, min(60.0, float(response.headers.get("Retry-After", "60"))))
-            except ValueError:
-                return 60.0
+            from collectors.common.retry import parse_retry_after_seconds
+
+            parsed = parse_retry_after_seconds(response)
+            if parsed is not None:
+                return max(5.0, min(60.0, float(parsed)))
+            return 60.0
         return super()._retry_delay(response, attempt, path)
 
 
@@ -188,17 +190,24 @@ class OzonApiClient:
             if start:
                 time.sleep(endpoints.FBO_STOCKS_BATCH_PAUSE_SECONDS)
             body = {"skus": [str(sku) for sku in unique[start : start + batch]]}
+            orig_max = getattr(self.http, "max_attempts", None)
+            if orig_max is not None:
+                self.http.max_attempts = 1
             try:
-                payload = self.http.post(
-                    endpoints.FBO_STOCKS_PATH, headers=self._headers(), json=body
-                )
-            except httpx.HTTPStatusError as exc:
-                if exc.response.status_code != 429:
-                    raise
-                time.sleep(endpoints.FBO_STOCKS_RATE_WINDOW_SECONDS)
-                payload = self.http.post(
-                    endpoints.FBO_STOCKS_PATH, headers=self._headers(), json=body
-                )
+                try:
+                    payload = self.http.post(
+                        endpoints.FBO_STOCKS_PATH, headers=self._headers(), json=body
+                    )
+                except httpx.HTTPStatusError as exc:
+                    if exc.response.status_code != 429:
+                        raise
+                    time.sleep(endpoints.FBO_STOCKS_RATE_WINDOW_SECONDS)
+                    payload = self.http.post(
+                        endpoints.FBO_STOCKS_PATH, headers=self._headers(), json=body
+                    )
+            finally:
+                if orig_max is not None:
+                    self.http.max_attempts = orig_max
             if isinstance(payload, dict):
                 collected.extend(_dict_items(payload.get("items")))
         return collected
@@ -390,7 +399,7 @@ class OzonApiClient:
         if not 0 <= (to_day - from_day).days < 31:
             raise ValueError("Buyout report requires a period of at most 31 days")
         # This report has a much stricter quota than ordinary finance methods.
-        with _BuyoutHttpClient(endpoints.BASE_URL, marketplace="ozon", max_attempts=12) as http:
+        with _BuyoutHttpClient(endpoints.BASE_URL, marketplace="ozon", max_attempts=2) as http:
             payload = http.post(
                 "/v1/finance/products/buyout",
                 headers=self._headers(),

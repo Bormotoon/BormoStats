@@ -198,19 +198,17 @@ class AtomicOzonReportImporter:
             )
             return False, active
 
+        canonical_rows = sorted(
+            (
+                r.operation_day.isoformat(),
+                r.component_key,
+                r.occurrence_idx,
+                str(r.amount),
+            )
+            for r in rows
+        )
         digest = hashlib.sha256(
-            json.dumps(
-                [
-                    (
-                        r.operation_day.isoformat(),
-                        r.component_key,
-                        r.occurrence_idx,
-                        str(r.amount),
-                    )
-                    for r in rows
-                ],
-                sort_keys=False,
-            ).encode("utf-8")
+            json.dumps(canonical_rows, sort_keys=False).encode("utf-8")
         ).hexdigest()[:16]
 
         # Idempotent publish: re-importing identical content keeps the same dataset.

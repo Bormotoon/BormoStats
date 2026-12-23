@@ -69,8 +69,17 @@ def _to_day(value: Any) -> date | None:
             return datetime.strptime(value, "%d.%m.%Y").date()
         except ValueError:
             return None
+    if isinstance(value, str) and len(value.strip()) == 10 and value.strip()[4] == "-":
+        try:
+            return date.fromisoformat(value.strip())
+        except ValueError:
+            return None
     parsed = _to_datetime(value)
-    return parsed.date() if parsed else None
+    if parsed is None:
+        return None
+    from common.dates_msk import to_moscow_date
+
+    return to_moscow_date(parsed)
 
 
 def _posting_warehouse_id(posting: dict[str, Any]) -> int | None:
@@ -402,7 +411,7 @@ def parse_finance_accruals(
     for accrual in records:
         accrual_id = accrual.get("accrual_id")
         operation_day = _to_day(accrual.get("date"))
-        if accrual_id is None or operation_day is None:
+        if accrual_id is None or not str(accrual_id).strip() or operation_day is None:
             continue
         total = accrual.get("total_amount")
         rows.append(
