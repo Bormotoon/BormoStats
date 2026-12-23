@@ -49,12 +49,18 @@ def _noop_lock(*_a: Any, **_kw: Any) -> Any:
 
 
 def _load_fixture_csv(name: str) -> list[dict[str, str]]:
-    with (FIXTURE_DIR / name).open(encoding="utf-8-sig", newline="") as fh:
+    path = FIXTURE_DIR / name
+    if not path.exists():
+        pytest.skip(f"Local collaborator fixture not present: {path.name}")
+    with path.open(encoding="utf-8-sig", newline="") as fh:
         return list(csv.DictReader(fh))
 
 
 def _load_fixture_accounts() -> list[dict[str, Any]]:
-    return json.loads((FIXTURE_DIR / "accounts.json").read_text(encoding="utf-8"))
+    path = FIXTURE_DIR / "accounts.json"
+    if not path.exists():
+        pytest.skip(f"Local collaborator fixture not present: {path.name}")
+    return json.loads(path.read_text(encoding="utf-8"))
 
 
 def _two_shop_conn() -> dict[str, Connection]:

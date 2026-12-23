@@ -138,7 +138,10 @@ def test_funnel_json_synthetic_420_restart_and_resume_last_day_only(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Replay docs/collaborators/231226/BormoStats-YM/funnel.json with controllable clock."""
-    fixture = json.loads((FIXTURE_DIR / "funnel.json").read_text(encoding="utf-8"))
+    fixture_path = FIXTURE_DIR / "funnel.json"
+    if not fixture_path.exists():
+        pytest.skip("Local collaborator fixture not present: funnel.json")
+    fixture = json.loads(fixture_path.read_text(encoding="utf-8"))
     synth = fixture["synthetic"]
     t0 = datetime(2026, 12, 23, 12, 0, 0, tzinfo=UTC)
     clock = [t0]
