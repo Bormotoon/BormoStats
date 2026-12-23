@@ -260,7 +260,7 @@ def test_plugin_overlay_is_isolated_across_tenants(
                 "marketplace",
                 "product_id",
                 "offer_id",
-                "name",
+                "title",
                 "updated_at",
             ],
         )
