@@ -250,6 +250,16 @@ def test_plugin_overlay_is_isolated_across_tenants(
 
     pid = 99887766
     now = datetime.now(UTC).replace(microsecond=0)
+    if marketplace != "wb":
+        acct = api_client.post(
+            f"/api/v1/organizations/{tenants['org_a']}/accounts",
+            json={
+                "account_id": f"acc-a-{tenants['suffix']}",
+                "marketplace": marketplace,
+                "title": f"acc-a-{tenants['suffix']}-{marketplace}",
+            },
+        )
+        assert acct.status_code == 201, acct.text
     client = integration_runtime.ch_client()
     try:
         client.insert(
