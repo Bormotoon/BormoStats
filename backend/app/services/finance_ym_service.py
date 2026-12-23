@@ -531,11 +531,14 @@ class FinanceSummaryService:
         run_cols = self._table_columns("sys_task_runs")
         select_meta = ", meta_json" if (not run_cols or "meta_json" in run_cols) else ""
 
+        from common.task_runs import run_matches_accounts
+
         for mp in mps:
             prefix = _TASK_PREFIXES.get(mp)
             if not prefix:
                 continue
             hints = _FINANCE_TASK_HINTS.get(mp, ())
+            mp_allowed = [(m, a) for m, a in accounts if m == mp]
             try:
                 rows = self._query_dicts(
                     f"SELECT task_name, status, finished_at, started_at{select_meta}"
@@ -549,6 +552,17 @@ class FinanceSummaryService:
             for row in rows:
                 tname = str(row.get("task_name") or "").lower()
                 if hints and not any(h in tname for h in hints):
+                    continue
+                if (
+                    select_meta
+                    and mp_allowed
+                    and not run_matches_accounts(
+                        str(row.get("task_name") or ""),
+                        row.get("meta_json"),
+                        mp_allowed,
+                        allow_unscoped=True,
+                    )
+                ):
                     continue
                 fin = row.get("finished_at") or row.get("started_at")
                 if isinstance(fin, datetime):
@@ -1399,11 +1413,15 @@ class FinanceSummaryService:
         by_mp_mart_payouts: dict[str, Decimal | None] = {}
         by_mp_opening: dict[str, Decimal | None] = {}
         by_mp_closing: dict[str, Decimal | None] = {}
+        by_acc_opening: dict[tuple[str, str], Decimal] = {}
+        by_acc_closing: dict[tuple[str, str], Decimal] = {}
+        wb_for_withdraw_by_acc: dict[str, Decimal] = {}
         wb_for_withdraw: Decimal | None = None
 
         for r in mart_rows:
             day = _parse_date(r.get("day"))
             mp = str(r.get("marketplace") or "")
+            acc = str(r.get("account_id") or "")
             if day is not None:
                 covered_days.add(day)
                 by_mp_days[mp].add(day)
@@ -1417,14 +1435,21 @@ class FinanceSummaryService:
             if p_val is not None:
                 by_mp_mart_payouts[mp] = (by_mp_mart_payouts.get(mp) or ZERO) + p_val
             op_val = _to_decimal_opt(r.get("opening_balance"))
-            if op_val is not None and mp not in by_mp_opening:
-                by_mp_opening[mp] = op_val
+            if op_val is not None and (mp, acc) not in by_acc_opening:
+                by_acc_opening[(mp, acc)] = op_val
             cl_val = _to_decimal_opt(r.get("closing_balance"))
             if cl_val is not None:
-                by_mp_closing[mp] = cl_val
+                by_acc_closing[(mp, acc)] = cl_val
             fw_val = _to_decimal_opt(r.get("for_withdraw"))
             if fw_val is not None:
-                wb_for_withdraw = fw_val
+                wb_for_withdraw_by_acc[acc] = fw_val
+
+        for (mp_k, _acc_k), val in by_acc_opening.items():
+            by_mp_opening[mp_k] = (by_mp_opening.get(mp_k) or ZERO) + val
+        for (mp_k, _acc_k), val in by_acc_closing.items():
+            by_mp_closing[mp_k] = (by_mp_closing.get(mp_k) or ZERO) + val
+        if wb_for_withdraw_by_acc:
+            wb_for_withdraw = sum(wb_for_withdraw_by_acc.values(), ZERO)
 
         # Load YM bank orders & raw rows (with lookback so single-day queries capture bank orders).
         ym_bank_orders, ym_raw_rows, ym_bo_table_rows = self._load_ym_bank_orders_and_raw(
@@ -1438,7 +1463,7 @@ class FinanceSummaryService:
         all_payouts = _dedupe_bank_orders([*ym_bank_orders, *ozon_payouts])
 
         # Compute payouts total (None when unknown — NEVER fake 0!).
-        payout_known = False
+        payout_known_by_mp: dict[str, bool] = {}
         payouts_total: Decimal | None = None
         if ym_accounts:
             ym_bo_amounts = [
@@ -1450,32 +1475,42 @@ class FinanceSummaryService:
                 payouts_total = (payouts_total or ZERO) + sum(
                     (a for a in ym_bo_amounts if a is not None), ZERO
                 )
-                payout_known = True
+                payout_known_by_mp["ym"] = True
             elif by_mp_mart_payouts.get("ym") is not None:
                 payouts_total = (payouts_total or ZERO) + (by_mp_mart_payouts["ym"] or ZERO)
-                payout_known = True
+                payout_known_by_mp["ym"] = True
             elif ym_raw_rows:
                 # YM period covered by ledger with no bank orders issued on those days.
                 payouts_total = (payouts_total or ZERO) + ZERO
-                payout_known = True
+                payout_known_by_mp["ym"] = True
+            else:
+                payout_known_by_mp["ym"] = False
         if ozon_accounts:
             if ozon_balances:
                 ozon_p_sum = sum((b["payouts"] or ZERO for b in ozon_balances.values()), ZERO)
                 payouts_total = (payouts_total or ZERO) + ozon_p_sum
-                payout_known = True
+                payout_known_by_mp["ozon"] = True
             elif by_mp_mart_payouts.get("ozon") is not None:
                 payouts_total = (payouts_total or ZERO) + (by_mp_mart_payouts["ozon"] or ZERO)
-                payout_known = True
-        if wb_accounts and by_mp_mart_payouts.get("wb") is not None:
-            payouts_total = (payouts_total or ZERO) + (by_mp_mart_payouts["wb"] or ZERO)
-            payout_known = True
-        if not payout_known:
+                payout_known_by_mp["ozon"] = True
+            else:
+                payout_known_by_mp["ozon"] = False
+        if wb_accounts:
+            if by_mp_mart_payouts.get("wb") is not None:
+                payouts_total = (payouts_total or ZERO) + (by_mp_mart_payouts["wb"] or ZERO)
+                payout_known_by_mp["wb"] = True
+            else:
+                payout_known_by_mp["wb"] = False
+        all_mps_payout_known = bool(payout_known_by_mp) and all(payout_known_by_mp.values())
+        if not any(payout_known_by_mp.values()):
             payouts_total = None
 
-        # Debt delta = net_accrued - payouts (None if either side is unknown).
+        # Debt delta = net_accrued - payouts (only when ALL active marketplaces have known payouts).
         debt_delta: Decimal | None = (
             (net_accrued_total - payouts_total)
-            if (net_accrued_total is not None and payouts_total is not None)
+            if (
+                net_accrued_total is not None and payouts_total is not None and all_mps_payout_known
+            )
             else None
         )
 
@@ -1525,6 +1560,15 @@ class FinanceSummaryService:
         covered_to = max(covered_days).isoformat() if covered_days else None
         total_days = (date_to - date_from).days + 1 if date_from <= date_to else 0
 
+        active_mp_codes = [
+            mp_code
+            for mp_code, accs in (("ym", ym_accounts), ("wb", wb_accounts), ("ozon", ozon_accounts))
+            if accs
+        ]
+        any_mp_incomplete = any(
+            len(by_mp_days.get(mp_code, set())) < total_days for mp_code in active_mp_codes
+        )
+
         if not covered_days:
             if worst_run_status == "rate_limited":
                 finance_status = "rate_limited"
@@ -1532,7 +1576,7 @@ class FinanceSummaryService:
                 finance_status = "error"
             else:
                 finance_status = "missing"
-        elif missing_intervals or len(covered_days) < total_days:
+        elif missing_intervals or len(covered_days) < total_days or any_mp_incomplete:
             finance_status = "rate_limited" if worst_run_status == "rate_limited" else "partial"
         else:
             finance_status = "complete"
@@ -1858,9 +1902,9 @@ class FinanceSummaryService:
             except Exception:
                 LOGGER.debug("finance_ops_wb_unavailable", exc_info=True)
 
-        # 3. Ozon: prefer active raw_ozon_accrual_snapshots, fall back to raw_ozon_finance_ops.
+        # 3. Ozon: prefer active accrual snapshots per account, fallback to finance_ops.
         if ozon_accounts:
-            loaded_ozon = False
+            ozon_snapshot_accounts: set[str] = set()
             if self._table_columns("raw_ozon_accrual_snapshots"):
                 try:
                     oz_rows = self._query_dicts(
@@ -1876,8 +1920,10 @@ class FinanceSummaryService:
                         },
                     )
                     if oz_rows:
-                        loaded_ozon = True
                         for r in oz_rows:
+                            acc_s = str(r.get("account_id") or "")
+                            if acc_s:
+                                ozon_snapshot_accounts.add(acc_s)
                             payload = _parse_json(r.get("payload"))
                             ev_date = _parse_date(r.get("operation_day"))
                             amt = _to_decimal_opt(r.get("amount"))
@@ -1890,7 +1936,7 @@ class FinanceSummaryService:
                             items.append(
                                 {
                                     "marketplace": "ozon",
-                                    "account_id": str(r.get("account_id") or ""),
+                                    "account_id": acc_s,
                                     "operation_id": str(
                                         r.get("component_key") or r.get("accrual_id") or ""
                                     ),
@@ -1912,7 +1958,8 @@ class FinanceSummaryService:
                 except Exception:
                     LOGGER.debug("finance_ops_ozon_accruals_unavailable", exc_info=True)
 
-            if not loaded_ozon and self._table_columns("raw_ozon_finance_ops"):
+            fallback_ozon_accounts = [a for a in ozon_accounts if a not in ozon_snapshot_accounts]
+            if fallback_ozon_accounts and self._table_columns("raw_ozon_finance_ops"):
                 try:
                     ops_rows = self._query_dicts(
                         "SELECT account_id, operation_id, operation_ts, type, amount, payload"
@@ -1921,7 +1968,7 @@ class FinanceSummaryService:
                         " AND toDate(operation_ts, 'Europe/Moscow')"
                         "     BETWEEN {date_from:Date} AND {date_to:Date}",
                         parameters={
-                            "accounts": ozon_accounts,
+                            "accounts": fallback_ozon_accounts,
                             "date_from": date_from,
                             "date_to": date_to,
                         },

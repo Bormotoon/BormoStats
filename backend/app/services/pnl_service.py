@@ -527,7 +527,7 @@ class PnlService:
                             " FROM raw_ozon_cis_buyouts FINAL"
                             " WHERE account_id = {aid:String}"
                             " AND day BETWEEN {start:Date} AND {stop:Date}",
-                            parameters={"aid": o_aid, "start": start_d, "stop": stop_d},
+                            parameters={"aid": o_aid, "start": replay_start, "stop": stop_d},
                         ).named_results()
                     )
                 except Exception:
@@ -822,20 +822,15 @@ class PnlService:
         self, rows: list[PnlRow], allowed_models: tuple[str, ...] = ()
     ) -> None:
         """Prevent false 0 revenue and phantom loss when mrt_finance_daily is missing."""
-        incomplete_rows = [
-            r
-            for r in rows
-            if r.marketplace
-            and r.revenue_rub == 0.0
-            and r.net_accrued_rub == 0.0
-            and r.cogs_rub > 0.0
+        candidate_rows = [
+            r for r in rows if r.marketplace and r.revenue_rub == 0.0 and r.net_accrued_rub == 0.0
         ]
-        if not incomplete_rows:
+        if not candidate_rows:
             return
         sales_by_key: dict[tuple[str, str, str], float] = {}
         try:
             sales_params: dict[str, Any] = {
-                "accts": sorted({(r.marketplace, r.account_id) for r in incomplete_rows})
+                "accts": sorted({(r.marketplace, r.account_id) for r in candidate_rows})
             }
             sales_model_filter = ""
             if allowed_models:
@@ -857,22 +852,39 @@ class PnlService:
                 )
         except Exception:
             sales_by_key = {}
+        incomplete_rows = [
+            r
+            for r in candidate_rows
+            if r.cogs_rub > 0.0
+            or sales_by_key.get((r.month[:7], r.marketplace, r.account_id), 0.0) > 0.0
+        ]
+        if not incomplete_rows:
+            return
         task_prefixes = {
             "ym": "tasks.ym_collect.ym_finance",
             "wb": "tasks.wb_collect.wb_finance",
             "ozon": "tasks.ozon_collect.ozon_finance",
         }
         mp_run_status: dict[str, str] = {}
+        from common.task_runs import query_scoped_task_runs
+
         for mp_code in {r.marketplace for r in incomplete_rows if r.marketplace in task_prefixes}:
+            mp_accounts = [
+                (r.marketplace, r.account_id) for r in incomplete_rows if r.marketplace == mp_code
+            ]
             try:
-                run_rows = self._ch.query(
-                    "SELECT status FROM sys_task_runs"
-                    " WHERE startsWith(task_name, {prefix:String})"
-                    " ORDER BY finished_at DESC LIMIT 1",
-                    parameters={"prefix": task_prefixes[mp_code]},
-                ).result_rows
-                if run_rows and str(run_rows[0][0]) in {"rate_limited", "partial"}:
-                    mp_run_status[mp_code] = str(run_rows[0][0])
+                scoped_runs = query_scoped_task_runs(
+                    self._ch,
+                    allowed_accounts=mp_accounts,
+                    task_prefix=task_prefixes[mp_code],
+                    limit=50,
+                    allow_unscoped_legacy=True,
+                )
+                if scoped_runs and str(scoped_runs[0].get("status") or "") in {
+                    "rate_limited",
+                    "partial",
+                }:
+                    mp_run_status[mp_code] = str(scoped_runs[0]["status"])
             except Exception:
                 pass
         for row in incomplete_rows:
@@ -928,7 +940,7 @@ class PnlService:
             )
 
     def _apply_cis(self, rows: list[PnlRow]) -> None:
-        from app.services.ozon_cis_service import cis_adjustments
+        from app.services.ozon_cis_service import OzonCisDataError, cis_adjustments
 
         self._cis_receipts = {}
         for row in rows:
@@ -938,7 +950,13 @@ class PnlService:
             year, month_number = map(int, row.month[:7].split("-"))
             first = date(year, month_number, 1)
             last = date(year, month_number, calendar.monthrange(year, month_number)[1])
-            adjustments = cis_adjustments(self._ch, account_id, first, last)
+            try:
+                adjustments = cis_adjustments(self._ch, account_id, first, last)
+            except OzonCisDataError:
+                row.is_estimated = True
+                if not row.data_status_reason:
+                    row.data_status_reason = "ozon_cis_lookup_failed"
+                continue
             receipts = sum((v["receipts"] for v in adjustments.values()), Decimal(0))
             cogs = sum((v["cogs"] for v in adjustments.values()), Decimal(0))
             row.revenue_rub += float(sum(v["revenue"] for v in adjustments.values()))
@@ -977,7 +995,9 @@ class PnlService:
         if not applicable_rows:
             return
 
-        today = date.today()
+        from common.dates_msk import moscow_today
+
+        today = moscow_today()
 
         ozon_rows = [r for r in applicable_rows if r.marketplace == "ozon"]
         ozon_reports: dict[tuple[str, str], dict[str, Any]] = {}

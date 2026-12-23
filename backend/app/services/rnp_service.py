@@ -965,8 +965,9 @@ class RnpService:
                 " sum(a.orders) AS orders"
                 " FROM raw_ym_ads AS a FINAL"
                 " LEFT JOIN ("
-                "   SELECT account_id, offer_id, market_sku"
+                "   SELECT account_id, offer_id, max(market_sku) AS market_sku"
                 "   FROM raw_ym_offer_mappings FINAL WHERE market_sku > 0"
+                "   GROUP BY account_id, offer_id"
                 " ) AS m ON m.account_id = a.account_id AND m.offer_id = a.offer_id"
                 " WHERE a.day BETWEEN {dfrom:Date} AND {dto:Date}"
                 f" AND a.account_id IN {{aids:Array(String)}}{attr_filter}"
@@ -1385,11 +1386,20 @@ class RnpService:
 
         active_mps = sorted({mp for mp, _ in accounts})
         if finance_status != "complete" and active_mps:
+            from common.task_runs import query_scoped_task_runs
+
             prefixes = [f"tasks.{mp}_collect.{mp}_finance" for mp in active_mps if mp in _VALID_MPS]
             if prefixes:
-                for r in self._safe_query_named(
-                    "SELECT task_name, status FROM sys_task_runs ORDER BY finished_at DESC LIMIT 50"
-                ):
+                try:
+                    scoped_runs = query_scoped_task_runs(
+                        self._ch,
+                        allowed_accounts=accounts,
+                        limit=100,
+                        allow_unscoped_legacy=True,
+                    )
+                except Exception:
+                    scoped_runs = []
+                for r in scoped_runs:
                     tname = str(r.get("task_name") or "")
                     if any(tname.startswith(p) for p in prefixes):
                         st = str(r.get("status") or "").lower()
@@ -2406,10 +2416,7 @@ class RnpService:
                     ):
                         net_acc_pre = fin_acc["net_accrued"] if fin_acc else 0.0
                         acc_profit_before = (
-                            net_acc_pre
-                            - cogs_acc
-                            - cell["external_ad_rub"]
-                            - extra_buyout_cost
+                            net_acc_pre - cogs_acc - cell["external_ad_rub"] - extra_buyout_cost
                         )
                         acc_tax = float(
                             calculate_tax(

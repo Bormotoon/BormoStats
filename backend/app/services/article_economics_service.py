@@ -374,17 +374,22 @@ class ArticleEconomicsService:
             task_prefix: str, rate_limit_msg: str, default_fail_msg: str
         ) -> tuple[str | None, str | None]:
             try:
-                run_rows = self.ch.query(
-                    "SELECT status, finished_at, meta_json, message FROM sys_task_runs"
-                    " WHERE startsWith(task_name, {prefix:String})"
-                    " ORDER BY finished_at DESC LIMIT 1",
-                    parameters={"prefix": task_prefix},
-                ).result_rows
-                if run_rows:
-                    r_status, _r_finished, _r_meta, r_msg = run_rows[0]
-                    if str(r_status) in {"rate_limited", "partial"}:
-                        return str(r_status), rate_limit_msg
-                    if str(r_status) == "failed":
+                from common.task_runs import query_scoped_task_runs
+
+                scoped_runs = query_scoped_task_runs(
+                    self.ch,
+                    allowed_accounts=accounts,
+                    task_prefix=task_prefix,
+                    limit=50,
+                    allow_unscoped_legacy=True,
+                )
+                if scoped_runs:
+                    first_run = scoped_runs[0]
+                    r_status = str(first_run.get("status") or "")
+                    r_msg = first_run.get("message")
+                    if r_status in {"rate_limited", "partial"}:
+                        return r_status, rate_limit_msg
+                    if r_status == "failed":
                         return None, str(r_msg or default_fail_msg)
             except Exception:
                 pass
@@ -2903,15 +2908,14 @@ class ArticleEconomicsService:
                         or aid_val in ym_services_loaded_by_acc
                     ):
                         reconciliation_unavailable_accounts.append(f"ym:{aid_val}")
-                        if not ym_services_loaded:
-                            if ym_finance_status == "complete":
-                                ym_finance_status = "missing"
-                            if not ym_finance_error_msg:
-                                ym_finance_error_msg = (
-                                    "Финансовый отчёт Яндекс Маркета (united-netting) за "
-                                    "выбранный период не загружен. Показаны расчётные данные "
-                                    "по заказам и тарифам."
-                                )
+                        if ym_finance_status == "complete":
+                            ym_finance_status = "missing"
+                        if not ym_finance_error_msg:
+                            ym_finance_error_msg = (
+                                "Финансовый отчёт Яндекс Маркета (united-netting) за "
+                                "выбранный период не загружен. Показаны расчётные данные "
+                                "по заказам и тарифам."
+                            )
                     continue
 
                 acc_has_estimated_sku = any(
@@ -2958,8 +2962,9 @@ class ArticleEconomicsService:
                     "sum(if(a.cost_cash_rub > 0 OR a.cost_bonuses > 0, a.cost_cash_rub, a.cost)) "
                     "AS cost "
                     "FROM raw_ym_ads AS a FINAL "
-                    "LEFT JOIN (SELECT account_id, offer_id, market_sku "
-                    "FROM raw_ym_offer_mappings FINAL WHERE market_sku > 0) AS m "
+                    "LEFT JOIN (SELECT account_id, offer_id, max(market_sku) AS market_sku "
+                    "FROM raw_ym_offer_mappings FINAL WHERE market_sku > 0 "
+                    "GROUP BY account_id, offer_id) AS m "
                     "ON m.account_id = a.account_id AND m.offer_id = a.offer_id "
                     "WHERE a.account_id IN {ym_accounts:Array(String)} "
                     "AND a.day BETWEEN {start:Date} AND {stop:Date} "
@@ -3116,6 +3121,7 @@ class ArticleEconomicsService:
         # 6. Taxes: scoped per marketplace/account using unified TaxSettingsService
         tax_profiles = TaxSettingsService(self.ch, self.org).resolve_many(accounts)
         taxes: dict[tuple[str, str, str], Decimal] = {}
+        open_profit_tax_targets: dict[tuple[str, str], tuple[Any, Decimal, dict[str, Decimal]]] = {}
         tax_estimate = False
         tax_failed = False
         tax_errors: list[str] = []
@@ -3163,7 +3169,7 @@ class ArticleEconomicsService:
                         mp,
                         aid,
                         fulfillment_model=fulfillment_model,
-                        cogs_method="flat",
+                        cogs_method=resolved_cogs_method,
                     )
                     if r.marketplace == mp and r.account_id == aid
                 }
@@ -3211,7 +3217,7 @@ class ArticleEconomicsService:
                         )
                     mp_profit_before = sum(
                         (
-                            row.get("net_accrued", ZERO)
+                            row.get("net_accrued", ZERO) - row.get("marketing", ZERO)
                             for row in mp_engine.rows.values()
                         ),
                         ZERO,
@@ -3221,7 +3227,6 @@ class ArticleEconomicsService:
                         revenue_base=mp_buyer_rev,
                         profit_before_tax=mp_profit_before,
                     ).total_tax_rub
-
                 sku_weights = {
                     sku: row["buyer_revenue"] + row.get("buyer_cis", ZERO)
                     for sku, row in mp_engine.rows.items()
@@ -3234,6 +3239,8 @@ class ArticleEconomicsService:
                         for sku, row in mp_engine.rows.items()
                         if row.get("revenue", ZERO) > ZERO and sku != "unallocated"
                     }
+                if not all_months_confirmed and profile.regime in ("usn_income_expense", "osno"):
+                    open_profit_tax_targets[(mp, aid)] = (profile, mp_buyer_rev, sku_weights)
                 skus = list(sku_weights)
                 if not skus and target_tax > ZERO:
                     taxes[(mp, aid, "unallocated")] = (
@@ -4114,6 +4121,65 @@ class ArticleEconomicsService:
                 )
                 items.append(r)
 
+        # Recompute open-month profit-based taxes (usn_income_expense / osno) after COGS resolution
+        if open_profit_tax_targets and any_tax_enabled:
+            for (t_mp, t_aid), (
+                t_profile,
+                t_buyer_rev,
+                t_sku_weights,
+            ) in open_profit_tax_targets.items():
+                acc_items = [
+                    it
+                    for it in items
+                    if it.get("marketplace") == t_mp and it.get("account_id") == t_aid
+                ]
+                if not acc_items:
+                    continue
+                acc_profit_before = sum(
+                    (
+                        it["net_accrued"]
+                        - (it["cogs"] if it.get("cogs") is not None else ZERO)
+                        - it.get("marketing", ZERO)
+                        - it.get("external_ad_rub", ZERO)
+                        - it.get("self_buyout_extra_cost_rub", ZERO)
+                        - it.get("external", ZERO)
+                        for it in acc_items
+                    ),
+                    ZERO,
+                )
+                recalc_tax = calculate_tax(
+                    t_profile,
+                    revenue_base=t_buyer_rev,
+                    profit_before_tax=acc_profit_before,
+                ).total_tax_rub
+                recalc_map: dict[str, Decimal] = {}
+                t_skus = list(t_sku_weights)
+                if not t_skus and recalc_tax > ZERO:
+                    recalc_map["unallocated"] = recalc_tax
+                elif t_skus:
+                    for s_k, t_part in zip(
+                        t_skus,
+                        allocate(recalc_tax, [t_sku_weights[s] for s in t_skus]),
+                        strict=True,
+                    ):
+                        recalc_map[s_k] = t_part
+                for it in acc_items:
+                    new_tax = recalc_map.get(str(it.get("sku") or ""), ZERO)
+                    it["tax"] = new_tax
+                    it["tax_main"] = new_tax
+                    it["tax_amount"] = new_tax
+                    updated = metric_row(it)
+                    it.update(updated)
+                    p_cogs = it["cogs"] if it.get("cogs") is not None else ZERO
+                    p_oper = (
+                        it["net_accrued"]
+                        - p_cogs
+                        - it.get("marketing", ZERO)
+                        - it.get("external_ad_rub", ZERO)
+                        - it.get("self_buyout_extra_cost_rub", ZERO)
+                    )
+                    it["preliminary_profit"] = p_oper - it.get("external", ZERO) - new_tax
+
         # 9. ABC classification
         for key, letter in [
             ("revenue", "revenue_abc"),
@@ -4465,17 +4531,25 @@ class ArticleEconomicsService:
             "missing_costs": missing,
             "operations": total_operations,
             "source_net_accrued": float(total_raw_net),
-            "source_finance_accruals": float(
-                sum((e.raw_total for (m, _), e in engines.items() if m == "ozon"), ZERO)
+            "source_finance_accruals": (
+                float(sum((e.raw_total for (m, _), e in engines.items() if m == "ozon"), ZERO))
+                if ozon_accounts
+                else None
             ),
-            "cis_buyout_receipts": float(
-                sum((e.buyout_receipts for (m, _), e in engines.items() if m == "ozon"), ZERO)
+            "cis_buyout_receipts": (
+                float(
+                    sum((e.buyout_receipts for (m, _), e in engines.items() if m == "ozon"), ZERO)
+                )
+                if ozon_accounts
+                else None
             ),
-            "cis_coverage_complete": cis_complete,
-            "cis_missing_days": cis_missing_days,
-            "cis_days_loaded": len(covered_cis),
-            "cis_overlap_prevented": sum(
-                e.buyout_overlap_count for (m, _), e in engines.items() if m == "ozon"
+            "cis_coverage_complete": cis_complete if ozon_accounts else None,
+            "cis_missing_days": cis_missing_days if ozon_accounts else [],
+            "cis_days_loaded": len(covered_cis) if ozon_accounts else 0,
+            "cis_overlap_prevented": (
+                sum(e.buyout_overlap_count for (m, _), e in engines.items() if m == "ozon")
+                if ozon_accounts
+                else 0
             ),
             "unattributed_costs": combined_unattributed,
             "ads_sku_linked": float(total_linked_ads),
@@ -4484,10 +4558,16 @@ class ArticleEconomicsService:
             "notes": [
                 "Расходы без подтверждённого SKU сохранены в строке «Расходы без привязки». "
                 "Пропорционального распределения между артикулами нет.",
-                "СНГ/ЕАЭС: отдельный отчёт /v1/finance/products/buyout; подтверждённое "
-                "нетто-начисление E добавляется отдельно без раздутия выручки "
-                "и повторного списания комиссии.",
-                "Нет загруженного отчёта СНГ за день — это отсутствие данных, не ноль. "
+                *(
+                    [
+                        "СНГ/ЕАЭС: отдельный отчёт /v1/finance/products/buyout; подтверждённое "
+                        "нетто-начисление E добавляется отдельно без раздутия выручки "
+                        "и повторного списания комиссии.",
+                        "Нет загруженного отчёта СНГ за день — это отсутствие данных, не ноль.",
+                    ]
+                    if ozon_accounts
+                    else []
+                ),
                 "Самовыкупы и внешняя реклама по SKU учитываются из журнала корректировок; "
                 "система налогообложения, ставки и НДС настраиваются по кабинетам "
                 "в разделе «Налоги».",

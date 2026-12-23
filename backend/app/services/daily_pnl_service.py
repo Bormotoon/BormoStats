@@ -401,12 +401,6 @@ class DailyPnlService:
                 )
             ):
                 target["buyer"] = Decimal(str(r.get("net_buyer_revenue") or 0))
-            if mp_str == "ym" and (day_str, mp_str, aid_str) not in fin_keys:
-                net_rev = Decimal(str(r.get("sales_revenue") or 0)) - Decimal(
-                    str(r.get("returns_amount") or 0)
-                )
-                target["revenue"] += net_rev
-                target["net_accrued"] += Decimal(str(r.get("payout_after_commission") or 0))
             if start.isoformat() <= day_str <= stop.isoformat():
                 total_sales_revenue += Decimal(str(r.get("sales_revenue") or 0))
                 total_returns_amount += Decimal(str(r.get("returns_amount") or 0))
@@ -644,11 +638,17 @@ class DailyPnlService:
             )
             if r.marketplace
         }
-        from app.services.ozon_cis_service import cis_adjustments
+        from app.services.ozon_cis_service import OzonCisDataError, cis_adjustments
 
+        cis_lookup_failed = False
         for mp, aid in accounts:
             if mp == "ozon" and not allowed_models:
-                for day, extra in cis_adjustments(self.ch, aid, first, last).items():
+                try:
+                    cis_map = cis_adjustments(self.ch, aid, first, last)
+                except OzonCisDataError:
+                    cis_lookup_failed = True
+                    continue
+                for day, extra in cis_map.items():
                     target = rows[(day, mp, aid)]
                     target["revenue"] += extra["revenue"]
                     target["net_accrued"] += extra["receipts"]
@@ -676,21 +676,20 @@ class DailyPnlService:
                 profile = tax_profiles.get((mp, aid))
                 if profile is not None and profile.is_active:
                     weights = [rows[k]["buyer"] for k in keys]
+                    if sum(weights, Decimal(0)) <= Decimal(0):
+                        weights = [max(Decimal(0), rows[k]["revenue"]) for k in keys]
+                    if sum(weights, Decimal(0)) <= Decimal(0):
+                        weights = [max(Decimal(0), rows[k]["qty"]) for k in keys]
                     confirmed = monthly_row is not None and monthly_row.tax_status == "confirmed"
-                    if (
-                        monthly_row is not None
-                        and monthly_row.tax_error_reason
-                        and monthly_row.tax_error_reason not in warnings
-                    ):
-                        warnings.append(monthly_row.tax_error_reason)
-                    if (
-                        confirmed
-                        and monthly_row is not None
-                        and monthly_row.tax_rub is not None
-                    ):
+                    m_tax_err = getattr(monthly_row, "tax_error_reason", None)
+                    if m_tax_err and m_tax_err not in warnings:
+                        warnings.append(m_tax_err)
+                    if confirmed and monthly_row is not None and monthly_row.tax_rub is not None:
                         amount = Decimal(str(monthly_row.tax_rub))
                     else:
-                        month_rev = sum(weights, Decimal(0))
+                        month_rev = sum((rows[k]["buyer"] for k in keys), Decimal(0))
+                        if month_rev <= Decimal(0):
+                            month_rev = sum((rows[k]["revenue"] for k in keys), Decimal(0))
                         month_profit_before = sum(
                             (
                                 rows[k]["net_accrued"]
@@ -870,7 +869,7 @@ class DailyPnlService:
             and total_sales_revenue > Decimal(0)
         ):
             finance_status = "missing"
-        elif missing_in_period or missing_account_fin_keys:
+        elif missing_in_period or missing_account_fin_keys or cis_lookup_failed:
             finance_status = "partial"
 
         if finance_status != "complete":
@@ -900,22 +899,29 @@ class DailyPnlService:
             active_mps = {mp for mp, _ in accounts}
             rate_msgs: list[str] = []
             fail_msgs: list[str] = []
+            from common.task_runs import query_scoped_task_runs
+
             for mp_code, task_prefix, rl_msg, def_fail_msg in mp_task_specs:
                 if mp_code not in active_mps:
                     continue
+                mp_accounts = [(m, a) for m, a in accounts if m == mp_code]
                 try:
-                    run_rows = self.ch.query(
-                        "SELECT status, finished_at, message FROM sys_task_runs"
-                        " WHERE startsWith(task_name, {prefix:String})"
-                        " ORDER BY finished_at DESC LIMIT 1",
-                        parameters={"prefix": task_prefix},
-                    ).result_rows
-                    if run_rows:
-                        r_status, r_finished, r_msg = run_rows[0]
-                        if str(r_status) in {"rate_limited", "partial"}:
-                            finance_status = str(r_status)
+                    scoped_runs = query_scoped_task_runs(
+                        self.ch,
+                        allowed_accounts=mp_accounts,
+                        task_prefix=task_prefix,
+                        limit=50,
+                        allow_unscoped_legacy=True,
+                    )
+                    if scoped_runs:
+                        r0 = scoped_runs[0]
+                        r_status = str(r0.get("status") or "")
+                        r_finished = r0.get("finished_at")
+                        r_msg = r0.get("message")
+                        if r_status in {"rate_limited", "partial"}:
+                            finance_status = r_status
                             rate_msgs.append(rl_msg)
-                        elif str(r_status) == "failed":
+                        elif r_status == "failed":
                             fail_msgs.append(str(r_msg or def_fail_msg))
                         if r_finished and last_finance_report_at is None:
                             last_finance_report_at = str(r_finished)
@@ -937,7 +943,7 @@ class DailyPnlService:
 
         daily_loan_interest: dict[str, Decimal] = defaultdict(Decimal)
         excluded_loan_interest = Decimal(0)
-        is_filtered_for_loans = bool(marketplace or allowed_models)
+        is_filtered_for_loans = bool(marketplace or account_id or allowed_models)
         try:
             loan_rows = list(
                 self.ch.query(
@@ -1283,7 +1289,7 @@ class DailyPnlService:
                             " FROM raw_ozon_cis_buyouts FINAL"
                             " WHERE account_id = {aid:String}"
                             " AND day BETWEEN {start:Date} AND {stop:Date}",
-                            parameters={"aid": aid_c, "start": first, "stop": last},
+                            parameters={"aid": aid_c, "start": replay_start, "stop": last},
                         ).named_results()
                     )
                 except Exception:
