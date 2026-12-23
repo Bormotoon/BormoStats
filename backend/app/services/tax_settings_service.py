@@ -61,8 +61,7 @@ REGIME_CATALOG: list[dict[str, object]] = [
         "supports_vat": True,
         "supports_min_tax": False,
         "description": (
-            "Налог на прибыль (20% / 25%) с прибыли до налогообложения "
-            "плюс НДС с базы реализации."
+            "Налог на прибыль (20% / 25%) с прибыли до налогообложения плюс НДС с базы реализации."
         ),
     },
 ]
@@ -149,9 +148,7 @@ class TaxSettingsService:
             return _row_to_profile(rows[("", "")], source="organization")
         return env_tax_profile(self._org, mp, aid)
 
-    def resolve_many(
-        self, accounts: list[tuple[str, str]]
-    ) -> dict[tuple[str, str], TaxProfile]:
+    def resolve_many(self, accounts: list[tuple[str, str]]) -> dict[tuple[str, str], TaxProfile]:
         return {(mp, aid): self.resolve_for_account(mp, aid) for mp, aid in accounts}
 
     def list_settings(self) -> TaxSettingsResponse:

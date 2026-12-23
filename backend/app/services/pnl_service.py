@@ -953,9 +953,8 @@ class PnlService:
             try:
                 adjustments = cis_adjustments(self._ch, account_id, first, last)
             except OzonCisDataError:
-                row.is_estimated = True
-                if not row.data_status_reason:
-                    row.data_status_reason = "ozon_cis_lookup_failed"
+                if row.finance_status == "complete":
+                    row.finance_status = "partial"
                 continue
             receipts = sum((v["receipts"] for v in adjustments.values()), Decimal(0))
             cogs = sum((v["cogs"] for v in adjustments.values()), Decimal(0))

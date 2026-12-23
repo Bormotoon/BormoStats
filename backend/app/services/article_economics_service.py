@@ -2908,14 +2908,15 @@ class ArticleEconomicsService:
                         or aid_val in ym_services_loaded_by_acc
                     ):
                         reconciliation_unavailable_accounts.append(f"ym:{aid_val}")
-                        if ym_finance_status == "complete":
-                            ym_finance_status = "missing"
-                        if not ym_finance_error_msg:
-                            ym_finance_error_msg = (
-                                "Финансовый отчёт Яндекс Маркета (united-netting) за "
-                                "выбранный период не загружен. Показаны расчётные данные "
-                                "по заказам и тарифам."
-                            )
+                        if aid_val not in ym_services_loaded_by_acc:
+                            if ym_finance_status == "complete":
+                                ym_finance_status = "missing"
+                            if not ym_finance_error_msg:
+                                ym_finance_error_msg = (
+                                    "Финансовый отчёт Яндекс Маркета (united-netting) за "
+                                    "выбранный период не загружен. Показаны расчётные данные "
+                                    "по заказам и тарифам."
+                                )
                     continue
 
                 acc_has_estimated_sku = any(

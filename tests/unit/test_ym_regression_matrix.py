@@ -133,6 +133,7 @@ def test_3_http_420_rate_limit_partial_window_and_retry_after(
             if self.calls == 1:
                 return [
                     {
+                        "partnerId": "222",
                         "transactionDate": "2026-11-10",
                         "transactionType": "charge",
                         "serviceType": "FEE",

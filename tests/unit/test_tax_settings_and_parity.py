@@ -112,9 +112,7 @@ def test_calculate_tax_osno_with_vat() -> None:
         vat_mode="included",
     )
     # Revenue 120,000 -> VAT 20,000; profit before tax 50,000 -> after VAT 30,000 -> 20% = 6,000
-    res = calculate_tax(
-        profile, revenue_base=Decimal("120000"), profit_before_tax=Decimal("50000")
-    )
+    res = calculate_tax(profile, revenue_base=Decimal("120000"), profit_before_tax=Decimal("50000"))
     assert res.vat_rub == Decimal("20000.00")
     assert res.income_tax_rub == Decimal("6000.00")
     assert res.total_tax_rub == Decimal("26000.00")

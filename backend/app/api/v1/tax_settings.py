@@ -33,9 +33,7 @@ def upsert_tax_setting(
     cache: QueryCacheDependency,
 ) -> TaxSettingItem:
     """Create or update tax regime, rate, and VAT settings for an account or organization."""
-    item = TaxSettingsService(ch, auth.organization_id).upsert(
-        body, updated_by=auth.principal_id
-    )
+    item = TaxSettingsService(ch, auth.organization_id).upsert(body, updated_by=auth.principal_id)
     if cache is not None:
         cache.invalidate()
     return item
