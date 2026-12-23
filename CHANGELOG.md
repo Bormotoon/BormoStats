@@ -8,7 +8,14 @@
 
 ## [Не выпущено]
 
+## [1.8.2] — 2026-12-23
+
+**Крупный релиз надёжности, безопасности, налогов и полного паритета WB / Ozon / Яндекс Маркет: закрыты все 6 системных паттернов продакшен-ошибок, добавлены настройки налогообложения на уровне аккаунта (миграция `0080`), исправлена маршрутизация и квотирование ЯМ (`united-netting`, `shows-sales`, `united-marketplace-services`), внедрена тенантная изоляция `sys_task_runs`, fail-safe защиты автобиддера и Ozon СНГ, стабильные ключи `ReplacingMergeTree` и сквозной `Europe/Moscow` (миграция `0081`).**
+
 ### Безопасность
+
+- **Тенантная и аккаунтная изоляция `sys_task_runs` (`93d469a`):** добавлен единый модуль `common/task_runs.py` (`run_matches_accounts`, `query_scoped_task_runs`) с жёстким скоупингом по `(marketplace, account_id)` во всех 7 сервисах (`pnl`, `daily_pnl`, `article_economics`, `finance_ym`, `ads`, `rnp`, `sync`) — устранена кросс-тенантная утечка статусов и коллизия `"default"` между площадками.
+- **Зависимости и CVE (`608f906`, `027fa79`, `17869f7`):** обновлён `es-toolkit` до `1.54.0` в `/frontend` (PR #139), добавлены override для `css-select` и `domutils` в `docs/starlight` (устранены CVE-2026-145158..145168).
 
 - **`SEC-01`:** добавлена межтенантная проверка прав доступа в `/api/v1/plugin/product/{marketplace}/{product_id}` (`wb`, `ozon`, `ym`) и `FINAL` при чтении `raw_competitor_prices` / `raw_competitor_search`.
 - **`SEC-02`:** дефолт `BORMO_BRIDGE_ALLOW_PRIVATE_TARGETS` изменён на `false`, запрещён в `prod`/`stage`, внедрена обязательная DNS-проверка и IP-pinning с блокировкой link-local / cloud metadata (`169.254.0.0/16`) и `0.0.0.0/8` во всех исходящих запросах BormoBridge (`follow_redirects=False`).
@@ -17,6 +24,20 @@
 - **`CODE-05`:** вынесена `sanitize_error_message()` в `collectors/common/redaction.py`, подключена в `workers/app/utils/runtime.py:log_task_run()` и `SyncService`.
 
 ### Исправлено
+
+- **PR #138 — парсинг CSV и стабильность бонусов ЯМ (`fae24f3`, `7383ec6`):** спасибо внешнему контрибьютору [@mightlorgan](https://github.com/mightlorgan) — валидация колонок `united-netting` CSV с `doublequote=True`, сохранение идентичности бонусных транзакций и рекламных расходов.
+- **Настройки налогообложения на уровне аккаунта и исправление расчётов (`476335b`, `6201e9f`):**
+  - Добавлена таблица `dim_tax_settings` (миграция `0080`), API и UI раздела «Налоги» с настройкой режима налогообложения (УСН Доходы / Доходы − Расходы / ОСНО / НДС) по каждому кабинету `wb`, `ozon`, `ym`.
+  - В `ArticleEconomicsService` пересчёт открытых месяцев по УСН «Доходы − Расходы» / ОСНО перенесён **после** резолва COGS и вычета рекламы/расходов, прокинут фактический `cogs_method` (`flat`/`fifo`/`weighted_avg`), убрана утечка Ozon-полей/примечаний в WB и ЯМ, исправлено умножение строк в `LEFT JOIN raw_ym_offer_mappings` (также в `RnpService`).
+  - В `DailyPnlService` и `PnlService` добавлен каскад весов аллокации налога (`buyer → revenue → qty`) против обнуления подтверждённого налога ЯМ при `buyer_price = 0/NULL`, удалён YM-only фиктивный фолбэк `stg_sales.payout`, добавлен `account_id` в `is_filtered_for_loans`, FIFO/WA replay СНГ-выкупов Ozon переведён на `replay_start`, `_apply_finance_completeness` проверяет наличие продаж даже при `cogs_rub == 0`, а `today` переведён на `moscow_today()`.
+  - В `FinanceYmService` исправлено суммирование `opening`/`closing`/`for_withdraw` по аккаунтам, расчёт `debt_delta` и `finance_status` в смешанном режиме, а также per-account фолбэк Ozon в `operations()`.
+- **Маршрутизация, квоты и 3-площадочный паритет ретраев (`656a5e1`, `7855c26`, `93d469a`):**
+  - Разделены пространства ID (`businessId`, `partnerId`, `campaignId`, `saleCampaignId`, `orderId`, `sku` vs `product_id`) в парсерах ЯМ и `ozon_stocks_snapshot`; добавлена нормализация научной нотации (`E8`/`E10`) для `offer_id`, многомагазинных `shop_id` и Ozon `sku_ad_reports`.
+  - В `ym_collect.py` добавлены `ReportQuotaCoordinator` (атомарная Redis Lua-квота без токенов в ключах/логах), персистентный `ShowsSalesCheckpointStore`, полные учётные инварианты маршрутизации и статус `partial` без сдвига watermark для `united-netting` и `united-marketplace-services`; в `wb_collect.py` и `ozon_collect.py` учтены реальные `rejected` строки и статус `all_rows_rejected_or_filtered`.
+  - Унифицирован rate-limit retry на WB, Ozon и ЯМ: конечный бюджет попыток (`rate_limit_budget_exhausted`), вызов `reset_rate_limit_budget` на успехе, `date_from`/`date_to` во всех rate-limit задачах (устранены `TypeError`), `max_attempts=1` на `POST /generate` ЯМ и `fbo_stocks` Ozon, убрана блокирующая 65 с пауза, добавлена обработка 429 в `wb_ads_daily` и `ozon_sku_ad_reports_daily` (с побатчевой вставкой до пометки батча завершённым), парсинг `X-Ratelimit-Reset` и HTTP-date `Retry-After`.
+  - **Fail-safe защиты:** в `bidder.py` введён `BidderDataUnavailableError` (сбой ClickHouse безопасно пропускает правило без отключения A/B-hold, лимита расхода, оборачиваемости и маржи); в `ozon_cis_service.py` введён `OzonCisDataError` (исключён двойной учёт СНГ при сбое дедупликации).
+  - **Стабильность PK, форматы и `Europe/Moscow`:** унифицирован `transaction_id` бонусов ЯМ при смене статуса, убраны волатильные `source_row_num`/`act_date` из `service_row_id`, заменён позиционный `idx + 1` в `ozon_realization_monthly` на детерминированный `UInt32` ключ, агрегированы дубли `(day, campaign_id, sku)` в `ozon_sku_ad_reports` (плюс `ordersMoney` и пробельные числа), отсеян пустой `accrual_id=""`, digest `AtomicOzonReportImporter` стал order-independent, `doublequote=True` включён для всех CSV-отчётов ЯМ, поддержаны `\n`-заголовки XLSX, Excel serial dates и конвертация Ozon/YM дат в `Europe/Moscow`.
+  - **Паритет сервисов:** в `SyncService` добавлены per-account `finance_empty_with_orders`, `moscow_today()` и метаданные ретраев в `per_acc_runs`; в `AdsService` исправлен `services.applicable=False` при отсутствии ЯМ-аккаунтов; в `FreshnessService` сохранены бизнес-уровневые watermarks ЯМ.
 
 - **`CODE-01`:** добавлен потокобезопасный `ThreadLocalChClient` поверх общего `urllib3.PoolManager` в `backend/app/db/ch.py` и `backend/app/core/deps.py`.
 - **`CODE-02`:** исправлена TDZ-ошибка `ReferenceError: taxDisabled` в `frontend/src/pages/Economics.jsx`.
@@ -46,10 +67,13 @@
 - **`IMP-02`:** добавлена проверка `zero_finance_with_sales` в `workers/app/utils/data_quality.py`, алерт `ZeroFinanceWithSales` в `infra/monitoring/prometheus/alerts.yml` и юнит-тест правила в `alerts.test.yml`.
 - **`IMP-05`:** добавлен композитный эндпоинт `GET /api/v1/dashboard/summary` (`backend/app/api/v1/dashboard.py`) и подключён в `frontend/src/pages/Dashboard.jsx` с автоматическим fallback.
 - **`TECH-XLSX`:** вынесен общий stdlib XLSX-билдер `common/xlsx_writer.py` (удалено ~28 КБ дублирования в 6 сервисах).
+- **Контрактные тесты системных паттернов (`5eecabb`):** добавлены [INCIDENT_PATTERNS_AND_CHECKS.md](INCIDENT_PATTERNS_AND_CHECKS.md), `tests/unit/test_incident_patterns_contract.py` и `tests/worker_suite/test_incident_patterns_worker_contract.py` (включая AST-инспекцию всех `@shared_task` WB/Ozon/YM с rate-limit ретраями, тесты ID-разделения, тенантной изоляции `sys_task_runs`, fail-safe биддера/CIS, стабильности PK и границ суток МСК).
 
 ### Миграции
 
 - `0079_schema_hardening_and_ttl.sql` (+ rollback `rollbacks/0079_schema_hardening_and_ttl.sql`): добавлена колонка `mrt_sales_daily.returns_rub`, обновлён `v_kpi_sales_30d` (`returns_rub_30d`, `net_revenue_30d`), `mrt_profit_daily` переведён на `ReplacingMergeTree(updated_at)` через `EXCHANGE TABLES`, добавлены TTL на `raw_serp_positions` (90d), `raw_competitor_prices` (180d), `raw_competitor_search` (90d), `raw_competitor_price_tracker` (180d).
+- `0080_tax_settings.sql` (+ rollback `rollbacks/0080_tax_settings.sql`): добавлена таблица `dim_tax_settings` для хранения настроек систем налогообложения, ставок и НДС на уровне кабинета (`organization_id`, `marketplace`, `account_id`).
+- `0081_msk_finance_and_pk_hardening.sql` (+ rollback `rollbacks/0081_msk_finance_and_pk_hardening.sql`): колонка `stg_finance_ops.day` переведена на `MATERIALIZED toDate(operation_ts, 'Europe/Moscow')` для полного паритета с `stg_sales`, `stg_orders` и `stg_stocks`.
 
 ## [1.8.1] — 2026-12-20
 

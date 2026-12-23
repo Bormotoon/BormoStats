@@ -7,7 +7,14 @@ All notable changes to this project are documented here. The project follows
 
 ## [Unreleased]
 
+## [1.8.2] — 2026-12-23
+
+**Major reliability, security, taxation, and 3-platform parity release (WB / Ozon / Yandex Market): resolves all 6 systemic production error patterns, adds per-account tax settings (migration `0080`), hardens YM routing/quota/resume (`united-netting`, `shows-sales`, `united-marketplace-services`), enforces tenant-scoped `sys_task_runs`, fail-safe bidder & Ozon CIS guards, stable `ReplacingMergeTree` keys, and end-to-end `Europe/Moscow` boundaries (migration `0081`).**
+
 ### Security
+
+- **Tenant & account isolation for `sys_task_runs` (`93d469a`):** added shared `common/task_runs.py` (`run_matches_accounts`, `query_scoped_task_runs`) enforcing strict `(marketplace, account_id)` scoping across all 7 backend services (`pnl`, `daily_pnl`, `article_economics`, `finance_ym`, `ads`, `rnp`, `sync`), eliminating cross-tenant status leakage and `"default"` account collisions across marketplaces.
+- **Dependency & CVE updates (`608f906`, `027fa79`, `17869f7`):** bumped `es-toolkit` to `1.54.0` in `/frontend` (PR #139) and added `css-select`/`domutils` overrides in `docs/starlight` (fixing CVE-2026-145158..145168).
 
 - **`SEC-01`:** added tenant authorization check to `/api/v1/plugin/product/{marketplace}/{product_id}` (`wb`, `ozon`, `ym`) and added `FINAL` to `raw_competitor_prices` / `raw_competitor_search` queries.
 - **`SEC-02`:** changed `BORMO_BRIDGE_ALLOW_PRIVATE_TARGETS` default to `false`, rejected it in `prod`/`stage`, and added mandatory DNS validation plus IP-pinning blocking link-local / cloud metadata (`169.254.0.0/16`) and `0.0.0.0/8` across all outbound BormoBridge requests (`follow_redirects=False`).
@@ -16,6 +23,20 @@ All notable changes to this project are documented here. The project follows
 - **`CODE-05`:** extracted `sanitize_error_message()` into `collectors/common/redaction.py`, wired into `workers/app/utils/runtime.py:log_task_run()` and `SyncService`.
 
 ### Fixed
+
+- **PR #138 — YM CSV validation & bonus identity (`fae24f3`, `7383ec6`):** thanks to external contributor [@mightlorgan](https://github.com/mightlorgan) — `united-netting` CSV column validation with `doublequote=True`, bonus transaction identity preservation, and ad spend accuracy.
+- **Per-account tax settings & tax parity fixes (`476335b`, `6201e9f`):**
+  - Added `dim_tax_settings` (migration `0080`), API, and Taxes UI supporting per-account regimes (USN Income / Income-Expense / OSNO / VAT) across `wb`, `ozon`, and `ym`.
+  - In `ArticleEconomicsService`, moved open-month profit-based tax (`usn_income_expense`/`osno`) recalculation **after** COGS, ad, and expense resolution, forwarded actual `cogs_method` (`flat`/`fifo`/`weighted_avg`), stopped leaking Ozon CIS fields/notes into WB/YM, and deduplicated `LEFT JOIN raw_ym_offer_mappings` via `GROUP BY` (also in `RnpService`).
+  - In `DailyPnlService` and `PnlService`, added cascading daily tax allocation weights (`buyer → revenue → qty`) so zero `buyer_price` on YM never drops confirmed monthly tax, removed YM-only fabricated `stg_sales.payout` fallback, included `account_id` in `is_filtered_for_loans`, replayed Ozon CIS buyouts from `replay_start` for FIFO/WA, checked `stg_sales` even when `cogs_rub == 0`, and switched `today` to `moscow_today()`.
+  - In `FinanceYmService`, summed `opening`/`closing`/`for_withdraw` per account, required all active marketplaces to have known payouts before computing mixed-mode `debt_delta`, evaluated mixed-mode `finance_status` per marketplace, and fell back to `raw_ozon_finance_ops` per account in `operations()`.
+- **Routing, quota coordination & 3-platform retry parity (`656a5e1`, `7855c26`, `93d469a`):**
+  - Separated ID spaces (`businessId`, `partnerId`, `campaignId`, `saleCampaignId`, `orderId`, `sku` vs `product_id`) in YM parsers and `ozon_stocks_snapshot`; normalized scientific notation (`E8`/`E10`) for `offer_id`, multi-shop `shop_id`, and Ozon `sku_ad_reports`.
+  - Added atomic Redis Lua `ReportQuotaCoordinator` (zero tokens in keys/logs), persistent `ShowsSalesCheckpointStore`, reconciled routing counters, and `partial` status without watermark advance for YM `united-netting` and `united-marketplace-services`; tracked real `rejected` counts and `all_rows_rejected_or_filtered` in WB/Ozon finance collectors.
+  - Unified rate-limit retry handling across WB, Ozon, and YM: finite retry budget (`rate_limit_budget_exhausted`), `reset_rate_limit_budget` on success, `date_from`/`date_to` on all rate-limit tasks (fixing `TypeError`), `max_attempts=1` on YM `POST /generate` and Ozon `fbo_stocks`, removed 65s blocking sleep, added 429 handling to `wb_ads_daily` and `ozon_sku_ad_reports_daily` (with per-batch ClickHouse insert before marking completed), and added `X-Ratelimit-Reset` / HTTP-date `Retry-After` parsing.
+  - **Fail-safe guards:** added `BidderDataUnavailableError` in `bidder.py` (safely skips rules on ClickHouse outage instead of disabling A/B hold, spend, turnover, and margin guards) and `OzonCisDataError` in `ozon_cis_service.py` (prevents CIS double-counting on deduplication failure).
+  - **PK stability, multi-format & `Europe/Moscow`:** unified YM bonus `transaction_id` across parsers and status transitions, removed volatile `source_row_num`/`act_date` from `service_row_id`, replaced positional `idx + 1` in `ozon_realization_monthly` with deterministic `UInt32` key, aggregated duplicate `(day, campaign_id, sku)` in `ozon_sku_ad_reports` (plus `ordersMoney` and space-formatted ints), rejected empty `accrual_id=""`, made `AtomicOzonReportImporter` digest order-independent, enforced `doublequote=True` across all YM CSV reports, normalized XLSX `\n` headers & Excel serial dates, and converted Ozon/YM timestamps to `Europe/Moscow`.
+  - **Service parity:** per-account `finance_empty_with_orders`, `moscow_today()`, and per-account retry metadata in `SyncService`; `services.applicable=False` without YM accounts in `AdsService`; preserved YM business-level watermarks in `FreshnessService`.
 
 - **`CODE-01`:** added thread-safe `ThreadLocalChClient` sharing one `urllib3.PoolManager` in `backend/app/db/ch.py` and `backend/app/core/deps.py`.
 - **`CODE-02`:** fixed TDZ `ReferenceError: taxDisabled` in `frontend/src/pages/Economics.jsx`.
@@ -45,10 +66,13 @@ All notable changes to this project are documented here. The project follows
 - **`IMP-02`:** added `zero_finance_with_sales` check in `workers/app/utils/data_quality.py`, `ZeroFinanceWithSales` alert in `infra/monitoring/prometheus/alerts.yml`, and rule unit test in `alerts.test.yml`.
 - **`IMP-05`:** added composite `GET /api/v1/dashboard/summary` endpoint (`backend/app/api/v1/dashboard.py`) and wired it into `frontend/src/pages/Dashboard.jsx` with automatic fallback.
 - **`TECH-XLSX`:** extracted shared stdlib XLSX writer into `common/xlsx_writer.py` (removing ~28 KB of duplication across 6 services).
+- **Systemic incident-pattern contract tests (`5eecabb`):** added [INCIDENT_PATTERNS_AND_CHECKS.md](INCIDENT_PATTERNS_AND_CHECKS.md), `tests/unit/test_incident_patterns_contract.py`, and `tests/worker_suite/test_incident_patterns_worker_contract.py` (including AST inspection of every WB/Ozon/YM `@shared_task` with rate-limit retries, ID separation, tenant-scoped `sys_task_runs`, fail-safe bidder/CIS guards, PK stability, and Moscow day boundaries).
 
 ### Migrations
 
 - `0079_schema_hardening_and_ttl.sql` (+ rollback `rollbacks/0079_schema_hardening_and_ttl.sql`): added `mrt_sales_daily.returns_rub`, updated `v_kpi_sales_30d` (`returns_rub_30d`, `net_revenue_30d`), upgraded `mrt_profit_daily` to `ReplacingMergeTree(updated_at)` via `EXCHANGE TABLES`, and added TTL policies on `raw_serp_positions` (90d), `raw_competitor_prices` (180d), `raw_competitor_search` (90d), and `raw_competitor_price_tracker` (180d).
+- `0080_tax_settings.sql` (+ rollback `rollbacks/0080_tax_settings.sql`): added `dim_tax_settings` for per-account tax regimes, rates, and VAT configuration (`organization_id`, `marketplace`, `account_id`).
+- `0081_msk_finance_and_pk_hardening.sql` (+ rollback `rollbacks/0081_msk_finance_and_pk_hardening.sql`): migrated `stg_finance_ops.day` to `MATERIALIZED toDate(operation_ts, 'Europe/Moscow')` for full parity with `stg_sales`, `stg_orders`, and `stg_stocks`.
 
 ## [1.8.1] — 2026-12-20
 
