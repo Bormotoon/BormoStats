@@ -65,11 +65,21 @@ class FreshnessService:
             {"oid": self._org},
         )
         if active_set:
+            active_mps = {mp for mp, _ in active_set}
             watermarks = [
                 w
                 for w in watermarks
-                if (str(w.get("source") or "").split("_", 1)[0], str(w.get("account_id") or ""))
-                in active_set
+                if (
+                    (str(w.get("source") or "").split("_", 1)[0], str(w.get("account_id") or ""))
+                    in active_set
+                    or (
+                        str(w.get("source") or "").split("_", 1)[0] in active_mps
+                        and (
+                            str(w.get("account_id") or "") == ""
+                            or str(w.get("account_id") or "").startswith("business:")
+                        )
+                    )
+                )
             ]
         # Collector runs are shared infrastructure: expose only counts, no messages.
         failures = query_dicts(

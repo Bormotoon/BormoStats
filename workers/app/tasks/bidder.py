@@ -64,6 +64,11 @@ LOGGER = structlog.get_logger(__name__)
 TASK_NAME = "tasks.bidder.bidder_evaluate_rules"
 MIN_BID_DELTA = 0.01
 
+
+class BidderDataUnavailableError(RuntimeError):
+    """Raised when ClickHouse lookup required for bidder safety guards fails."""
+
+
 DECISION_COLUMNS: list[str] = [
     "decision_id",
     "run_id",
@@ -235,8 +240,10 @@ def current_campaign_state(
             status = str(row.get("status") or "active")
             daily_budget = None if raw_budget is None else float(raw_budget)
             break
-    except Exception:
-        pass
+    except Exception as exc:
+        raise BidderDataUnavailableError(
+            f"Failed to load campaign state for {rule.marketplace}/{rule.campaign_id}: {exc}"
+        ) from exc
 
     if rule.marketplace == "ym":
         return current_cpm_val, "boost_pct", status, daily_budget
@@ -584,8 +591,10 @@ def _load_funnel_observations(
         )
         if spend_rows:
             daily_spend = float(spend_rows[0].get("spend") or 0.0)
-    except Exception:
-        pass
+    except Exception as exc:
+        raise BidderDataUnavailableError(
+            f"Failed to load daily spend for {rule.marketplace}/{rule.campaign_id}: {exc}"
+        ) from exc
 
     return by_level, daily_spend
 
@@ -607,8 +616,10 @@ def _resolve_mart_product_id(client: Client, rule: BidRule) -> str:
             resolved = rows[0].get("product_id") or rows[0].get("pid")
             if resolved:
                 return str(resolved)
-    except Exception:
-        pass
+    except Exception as exc:
+        raise BidderDataUnavailableError(
+            f"Failed to resolve mart product_id for ym/{rule.account_id}/{rule.product_id}: {exc}"
+        ) from exc
     return rule.product_id
 
 
@@ -636,7 +647,7 @@ def _load_turnover_days(client: Client, rule: BidRule) -> float | None:
             client.query(
                 "SELECT sum(qty) AS sold_30d FROM mrt_sales_daily FINAL"
                 " WHERE marketplace = {mp:String} AND account_id = {aid:String}"
-                " AND product_id = {pid:String} AND day > today() - 30",
+                " AND product_id = {pid:String} AND day > toDate(now(), 'Europe/Moscow') - 30",
                 parameters={
                     "mp": rule.marketplace,
                     "aid": rule.account_id,
@@ -653,8 +664,12 @@ def _load_turnover_days(client: Client, rule: BidRule) -> float | None:
         if sold_30d <= 0.0:
             return None
         return round(stock / (sold_30d / 30.0), 2)
-    except Exception:
-        return None
+    except BidderDataUnavailableError:
+        raise
+    except Exception as exc:
+        raise BidderDataUnavailableError(
+            f"Failed to load turnover days for {rule.marketplace}/{rule.product_id}: {exc}"
+        ) from exc
 
 
 def _load_unit_margin_and_check(client: Client, rule: BidRule) -> tuple[float | None, float]:
@@ -682,8 +697,10 @@ def _load_unit_margin_and_check(client: Client, rule: BidRule) -> tuple[float | 
         if margin_rub is not None and cost_price is not None:
             return float(margin_rub), seller_price
         return None, seller_price
-    except Exception:
-        return None, 0.0
+    except Exception as exc:
+        raise BidderDataUnavailableError(
+            f"Failed to load unit margin for {rule.marketplace}/{rule.product_id}: {exc}"
+        ) from exc
 
 
 def _load_latest_serp(client: Client, rule: BidRule) -> SerpObservation | None:
@@ -777,8 +794,10 @@ def _is_ab_hold_active(client: Client, rule: BidRule, today: date) -> bool:
                 },
             ).result_rows
             return bool(rows and int(rows[0][0] or 0) > 0)
-    except Exception:
-        return False
+    except Exception as exc:
+        raise BidderDataUnavailableError(
+            f"Failed to check A/B hold state for {rule.marketplace}/{rule.rule_id}: {exc}"
+        ) from exc
     return False
 
 
@@ -1349,6 +1368,15 @@ def bidder_evaluate_rules() -> dict[str, object]:
                                 action_status=pause_status,
                                 now=now,
                             )
+                except BidderDataUnavailableError as db_exc:
+                    LOGGER.warning(
+                        "bidder_rule_skipped_db_unavailable",
+                        rule_id=rule.rule_id,
+                        marketplace=rule.marketplace,
+                        account_id=rule.account_id,
+                        error=str(db_exc),
+                    )
+                    stats["skipped_db_unavailable"] += 1
                 except Exception as rule_exc:
                     LOGGER.exception("bidder_rule_error", rule_id=rule.rule_id)
                     stats["errors"] += 1

@@ -9,8 +9,16 @@ from datetime import date
 from decimal import Decimal
 from typing import Any
 
+import structlog
+
 from common.article_economics import number
 from common.ozon_buyouts import parse_buyouts
+
+LOGGER = structlog.get_logger(__name__)
+
+
+class OzonCisDataError(RuntimeError):
+    """Raised when ClickHouse lookup required for safe CIS deduplication fails."""
 
 
 def cis_adjustments(ch: Any, account_id: str, start: date, stop: date) -> dict[str, dict[str, Any]]:
@@ -25,17 +33,26 @@ def cis_adjustments(ch: Any, account_id: str, start: date, stop: date) -> dict[s
         " FROM raw_ozon_cis_buyouts FINAL WHERE account_id={aid:String}"
         " AND day BETWEEN {start:Date} AND {stop:Date} ORDER BY day"
     )
-    with contextlib.suppress(Exception):
+    try:
         snapshots = list(ch.query(cis_sql, parameters=params).named_results())
-
-    if not snapshots:
+    except Exception as exc:
         cis_fallback_sql = (
             "SELECT day, payload FROM raw_ozon_cis_buyouts FINAL"
             " WHERE account_id={aid:String}"
             " AND day BETWEEN {start:Date} AND {stop:Date} ORDER BY day"
         )
-        with contextlib.suppress(Exception):
+        try:
             snapshots = list(ch.query(cis_fallback_sql, parameters=params).named_results())
+        except Exception as fallback_exc:
+            LOGGER.warning(
+                "ozon_cis_buyouts_query_failed",
+                account_id=account_id,
+                error=str(fallback_exc),
+                primary_error=str(exc),
+            )
+            raise OzonCisDataError(
+                f"Failed to load raw_ozon_cis_buyouts for {account_id}: {fallback_exc}"
+            ) from fallback_exc
 
     if not snapshots:
         return {}
@@ -90,8 +107,16 @@ def cis_adjustments(ch: Any, account_id: str, start: date, stop: date) -> dict[s
                 parameters={"aids": [account_id], "postings": cis_postings},
             ).result_rows
             already_accrued_postings = {str(row[0]) for row in found if row[0]}
-        except Exception:
-            pass
+        except Exception as exc:
+            LOGGER.warning(
+                "ozon_cis_dedup_query_failed",
+                account_id=account_id,
+                postings_count=len(cis_postings),
+                error=str(exc),
+            )
+            raise OzonCisDataError(
+                f"Failed to deduplicate CIS postings against raw_ozon_finance_ops: {exc}"
+            ) from exc
 
     # 2. Fetch product costs + historical cost series + confirmed zero flags for SKU
     costs: dict[str, Decimal] = {}

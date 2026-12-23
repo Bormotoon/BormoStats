@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import contextlib
-import json
 import uuid
 from collections import defaultdict
 from datetime import UTC, date, datetime
@@ -360,6 +359,9 @@ class SyncService:
                 "remaining_from": meta.get("remaining_from"),
                 "remaining_to": meta.get("remaining_to"),
                 "reason": meta.get("reason"),
+                "retry_attempts": meta.get("retry_attempts"),
+                "max_retry_attempts": meta.get("max_retry_attempts"),
+                "retry_scheduled": meta.get("retry_scheduled"),
                 "started_at": latest_for_dates["started_at"] if latest_for_dates else None,
                 "finished_at": latest_for_dates["finished_at"] if latest_for_dates else None,
                 "rows_ingested": rows_ingested,
@@ -376,6 +378,10 @@ class SyncService:
                         "status_label": STATUS_LABELS_RU.get(r["status"], r["status"]),
                         "rows_ingested": r["rows_ingested"],
                         "finished_at": r["finished_at"],
+                        "next_retry_at": (r.get("meta") or {}).get("next_retry_at"),
+                        "reason": (r.get("meta") or {}).get("reason"),
+                        "retry_attempts": (r.get("meta") or {}).get("retry_attempts"),
+                        "max_retry_attempts": (r.get("meta") or {}).get("max_retry_attempts"),
                         "error_message": r["message"]
                         if r["status"] in {"failed", "rate_limited", "partial"}
                         else "",
@@ -431,6 +437,16 @@ class SyncService:
         runs_by_task: dict[str, dict[str, Any]] = {}
         runs_by_task_account: dict[tuple[str, str], dict[str, Any]] = {}
         last_success_by_task: dict[str, str] = {}
+        org_mp_accounts: set[tuple[str, str]] = {
+            (mp_k, aid_v) for mp_k, aids_v in mp_accounts_map.items() for aid_v in aids_v
+        }
+        from common.task_runs import (
+            extract_meta_account_ids,
+            parse_task_meta,
+            run_matches_accounts,
+            task_marketplace,
+        )
+
         try:
             rows = self._ch.query(
                 "SELECT task_name, run_id, status, started_at, finished_at, rows_ingested,"
@@ -444,30 +460,24 @@ class SyncService:
                 " ORDER BY finished_at DESC LIMIT 300"
             ).result_rows
             for tname, rid, st, st_at, fin_at, r_cnt, msg, meta_raw in rows:
-                meta = {}
-                if meta_raw:
-                    try:
-                        meta = json.loads(str(meta_raw))
-                    except Exception:
-                        meta = {}
-                meta_aid = (
-                    str(meta.get("account_id") or "").strip() if isinstance(meta, dict) else ""
-                )
-                meta_aids: list[str] = []
-                if isinstance(meta, dict):
-                    if isinstance(meta.get("account_ids"), list):
-                        meta_aids.extend(
-                            str(a).strip() for a in meta["account_ids"] if str(a).strip()
-                        )
-                    if isinstance(meta.get("accounts"), dict):
-                        meta_aids.extend(str(a).strip() for a in meta["accounts"] if str(a).strip())
-                if meta_aid and meta_aid not in meta_aids:
-                    meta_aids.insert(0, meta_aid)
-                if meta_aids and not any(a in org_account_ids for a in meta_aids):
-                    continue
-                if account_id and meta_aids and account_id not in meta_aids:
-                    continue
                 tname_s = str(tname)
+                meta = parse_task_meta(meta_raw)
+                meta_aids = extract_meta_account_ids(meta)
+                t_mp = task_marketplace(tname_s)
+                if org_mp_accounts:
+                    if not run_matches_accounts(
+                        tname_s,
+                        meta,
+                        org_mp_accounts,
+                        account_id_filter=account_id,
+                        allow_unscoped=(t_mp is None),
+                    ):
+                        continue
+                else:
+                    if meta_aids and not any(a in org_account_ids for a in meta_aids):
+                        continue
+                    if account_id and meta_aids and account_id not in meta_aids:
+                        continue
                 entry = {
                     "run_id": str(rid),
                     "status": _map_task_status(str(st)),
@@ -492,10 +502,10 @@ class SyncService:
 
         finance_empty_by_mp: dict[str, bool] = {}
         try:
-            sales_mps = {
-                str(r[0])
+            sales_pairs = {
+                (str(r[0]), str(r[1]) if len(r) >= 2 else "")
                 for r in self._ch.query(
-                    "SELECT DISTINCT marketplace FROM stg_sales FINAL"
+                    "SELECT DISTINCT marketplace, account_id FROM stg_sales FINAL"
                     " WHERE day >= toDate(now(), 'Europe/Moscow') - 30"
                     " AND (marketplace, account_id) IN ("
                     "   SELECT marketplace, account_id FROM dim_account FINAL"
@@ -503,11 +513,12 @@ class SyncService:
                     " )",
                     parameters={"oid": self._org},
                 ).result_rows
+                if len(r) >= 1
             }
-            fin_mps = {
-                str(r[0])
+            fin_pairs = {
+                (str(r[0]), str(r[1]) if len(r) >= 2 else "")
                 for r in self._ch.query(
-                    "SELECT DISTINCT marketplace FROM mrt_finance_daily FINAL"
+                    "SELECT DISTINCT marketplace, account_id FROM mrt_finance_daily FINAL"
                     " WHERE day >= toDate(now(), 'Europe/Moscow') - 30"
                     " AND (marketplace, account_id) IN ("
                     "   SELECT marketplace, account_id FROM dim_account FINAL"
@@ -515,9 +526,18 @@ class SyncService:
                     " )",
                     parameters={"oid": self._org},
                 ).result_rows
+                if len(r) >= 1
             }
             for mp_code in DATASETS_BY_MARKETPLACE:
-                finance_empty_by_mp[mp_code] = mp_code in sales_mps and mp_code not in fin_mps
+                if account_id and mp_code == marketplace:
+                    finance_empty_by_mp[mp_code] = (mp_code, account_id) in sales_pairs and (
+                        mp_code,
+                        account_id,
+                    ) not in fin_pairs
+                else:
+                    mp_sales_aids = {a for m, a in sales_pairs if m == mp_code}
+                    mp_fin_aids = {a for m, a in fin_pairs if m == mp_code}
+                    finance_empty_by_mp[mp_code] = bool(mp_sales_aids - mp_fin_aids)
         except Exception:
             pass
 
@@ -585,7 +605,9 @@ class SyncService:
                 f"Неподдерживаемый маркетплейс для ручной синхронизации: {marketplace}"
             )
         target_mps = self._active_marketplaces() if marketplace == "all" else [marketplace]
-        today = date.today()
+        from common.dates_msk import moscow_today
+
+        today = moscow_today()
         if date_from and date_to and date_to >= date_from:
             resolved_days = max(
                 1,

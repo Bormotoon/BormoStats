@@ -992,12 +992,10 @@ class AdsService:
         fulfillment_model: str,
     ) -> tuple[dict[str, Any], dict[tuple[str, str, str], dict[str, Decimal]]]:
         empty_daily: dict[tuple[str, str, str], dict[str, Decimal]] = {}
-        if marketplace in {"wb", "ozon"}:
+        if marketplace in {"wb", "ozon"} or not ym_accounts:
             return self._empty_services_block(
                 applicable=False, reason=NON_YM_SERVICES_NA_REASON
             ), empty_daily
-        if not ym_accounts:
-            return self._empty_services_block(applicable=True, reason=None), empty_daily
 
         cols = self._table_columns("raw_ym_marketplace_services")
         if not cols:
@@ -1504,13 +1502,15 @@ class AdsService:
         last_success: dict[str, str] = {}
         last_error: dict[str, dict[str, Any]] = {}
         try:
+            from common.task_runs import query_scoped_task_runs
+
             task_names = [t for _, (_, _, ts) in relevant_sources for t in ts]
-            rows = self._query_named(
-                "SELECT task_name, status, started_at, finished_at, rows_ingested, message "
-                "FROM sys_task_runs "
-                "WHERE task_name IN {tasks:Array(String)} "
-                "ORDER BY finished_at DESC LIMIT 200",
-                {"tasks": task_names},
+            rows = query_scoped_task_runs(
+                self._ch,
+                allowed_accounts=accounts,
+                task_names=task_names,
+                limit=200,
+                allow_unscoped_legacy=True,
             )
             for r in rows:
                 tname = str(r.get("task_name") or "")
