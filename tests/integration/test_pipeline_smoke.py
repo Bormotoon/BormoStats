@@ -492,6 +492,7 @@ def test_pipeline_smoke_bootstrap_ingest_transform_marts_api(
             "qty": 2,
             "revenue": 200.0,
             "returns_qty": 0,
+            "returns_rub": 0.0,
             "payout": 80.0,
             "has_unconfirmed_payout": 0,
         }
@@ -510,10 +511,12 @@ def test_pipeline_smoke_bootstrap_ingest_transform_marts_api(
             "marketplace": "ozon",
             "account_id": "default",
             "revenue_30d": 200.0,
+            "returns_rub_30d": 200.0,
+            "net_revenue_30d": 0.0,
             "qty_30d": 1,
             "returns_30d": 1,
             "cost_30d": 25.0,
-            "acos_30d": pytest.approx(25.0 / 300.0),
+            "acos_30d": 0.0,
         }
     ]
     assert kpis_response.json()["pagination"] == {
