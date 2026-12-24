@@ -957,7 +957,7 @@ class RnpService:
             carts_expr = "sum(a.cart_additions)" if has_carts else "0"
             for r in self._safe_query_named(
                 "SELECT a.day AS day, a.account_id AS account_id,"
-                " toString(if(m.market_sku > 0, m.market_sku, a.product_id)) AS product_id,"
+                " toString(if(m.mapped_sku > 0, m.mapped_sku, a.product_id)) AS product_id,"
                 f" {cost_expr} AS cost_rub,"
                 " sum(a.impressions) AS impressions,"
                 " sum(a.clicks) AS clicks,"
@@ -965,7 +965,7 @@ class RnpService:
                 " sum(a.orders) AS orders"
                 " FROM raw_ym_ads AS a FINAL"
                 " LEFT JOIN ("
-                "   SELECT account_id, offer_id, max(market_sku) AS market_sku"
+                "   SELECT account_id, offer_id, max(market_sku) AS mapped_sku"
                 "   FROM raw_ym_offer_mappings FINAL WHERE market_sku > 0"
                 "   GROUP BY account_id, offer_id"
                 " ) AS m ON m.account_id = a.account_id AND m.offer_id = a.offer_id"

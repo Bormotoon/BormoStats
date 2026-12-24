@@ -7,6 +7,8 @@ All notable changes to this project are documented here. The project follows
 
 ## [Unreleased]
 
+- Fixed HTTP 500 in RNP monitoring when loading Yandex Market advertising data.
+
 ## [1.8.2] — 2026-12-23
 
 **Major reliability, security, taxation, and 3-platform parity release (WB / Ozon / Yandex Market): resolves all 6 systemic production error patterns, adds per-account tax settings (migration `0080`), hardens YM routing/quota/resume (`united-netting`, `shows-sales`, `united-marketplace-services`), enforces tenant-scoped `sys_task_runs`, fail-safe bidder & Ozon CIS guards, stable `ReplacingMergeTree` keys, and end-to-end `Europe/Moscow` boundaries (migration `0081`).**

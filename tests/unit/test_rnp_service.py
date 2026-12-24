@@ -707,6 +707,10 @@ class _FakeRnpClickHouse:
             )
 
         if "FROM raw_ym_ads AS a FINAL" in sql:
+            # ClickHouse substitutes a conflicting aggregate alias into WHERE (code 184).
+            assert "max(market_sku) AS market_sku" not in sql
+            assert "max(market_sku) AS mapped_sku" in sql
+            assert "if(m.mapped_sku > 0, m.mapped_sku, a.product_id)" in sql
             aids = set(params.get("aids") or [])
             df, dt = params["dfrom"], params["dto"]
             return _FakeResult(
