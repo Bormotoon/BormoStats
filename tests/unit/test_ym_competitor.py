@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import pytest
 
+from collectors.competitor.errors import CompetitorErrorCode, CompetitorFetchError
 from collectors.competitor.ym import parse_ym_page
 
 
@@ -17,5 +18,6 @@ def test_json_ld_search_preserves_sku_and_positions() -> None:
 
 
 def test_captcha_does_not_become_successful_empty_snapshot() -> None:
-    with pytest.raises(ValueError, match="CAPTCHA"):
+    with pytest.raises(CompetitorFetchError) as exc_info:
         parse_ym_page("<html>Verify you are human</html>", "run")
+    assert exc_info.value.code == CompetitorErrorCode.CHALLENGE_REQUIRED
