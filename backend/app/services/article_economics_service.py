@@ -2959,11 +2959,13 @@ class ArticleEconomicsService:
             try:
                 ym_perf_sql = (
                     "SELECT a.account_id AS account_id, "
-                    "toString(if(m.market_sku > 0, m.market_sku, a.product_id)) AS sku, "
+                    "toString(if(m.mapped_market_sku > 0, m.mapped_market_sku, a.product_id)) "
+                    "AS sku, "
                     "sum(if(a.cost_cash_rub > 0 OR a.cost_bonuses > 0, a.cost_cash_rub, a.cost)) "
                     "AS cost "
                     "FROM raw_ym_ads AS a FINAL "
-                    "LEFT JOIN (SELECT account_id, offer_id, max(market_sku) AS market_sku "
+                    "LEFT JOIN (SELECT account_id, offer_id, "
+                    "max(market_sku) AS mapped_market_sku "
                     "FROM raw_ym_offer_mappings FINAL WHERE market_sku > 0 "
                     "GROUP BY account_id, offer_id) AS m "
                     "ON m.account_id = a.account_id AND m.offer_id = a.offer_id "

@@ -1,5 +1,5 @@
 SELECT
-  formatDateTime(toStartOfMonth(s.day), '%Y-%m') AS month,
+  substring(toString(toStartOfMonth(s.day)), 1, 7) AS month,
   sum(s.qty) AS qty,
   sum(s.returns_qty) AS returns_qty,
   sum(s.qty) - sum(s.returns_qty) AS net_qty,

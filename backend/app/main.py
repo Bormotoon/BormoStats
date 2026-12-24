@@ -22,6 +22,7 @@ from app.api.v1 import (
     bidder,
     bridge,
     cashflow,
+    competitor_observability,
     costs,
     dashboard,
     economics,
@@ -62,7 +63,12 @@ from app.core.deps import (
     open_redis_client,
 )
 from app.core.logging import configure_logging
-from app.core.observability import ObservabilityMiddleware, apply_response_headers
+from app.core.observability import (
+    REQUEST_ID_HEADER,
+    ObservabilityMiddleware,
+    apply_response_headers,
+    resolve_request_id,
+)
 from app.core.ops_metrics import OperationalMetricsRefresher
 from app.core.ratelimit import setup_rate_limiter
 from app.core.security import constant_time_equals
@@ -97,6 +103,7 @@ API_ROUTERS = (
     costs,
     economics,
     plugin,
+    competitor_observability,
     ai,
     users,
     organizations,
@@ -365,12 +372,35 @@ async def secret_box_exception_handler(request: Request, exc: SecretBoxError) ->
     )
 
 
+_SENSITIVE_QUERY_KEYS = ("key", "token", "secret", "password", "auth")
+
+
+def _safe_query_params(request: Request) -> dict[str, str]:
+    sanitized: dict[str, str] = {}
+    for k, v in request.query_params.items():
+        lowered = k.lower()
+        if any(marker in lowered for marker in _SENSITIVE_QUERY_KEYS):
+            sanitized[k] = "[redacted]"
+        else:
+            sanitized[k] = v[:200]
+    return sanitized
+
+
 @app.exception_handler(Exception)
 async def unhandled_exception_handler(request: Request, exc: Exception) -> JSONResponse:
+    request_id = getattr(request.state, "request_id", None) or resolve_request_id(
+        request.headers.get(REQUEST_ID_HEADER)
+    )
+    route = request.scope.get("route")
+    route_path = str(getattr(route, "path", None) or "unmatched")
     LOGGER.exception(
         "api_unhandled_exception",
+        request_id=request_id,
         path=request.url.path,
+        route=route_path,
         method=request.method,
+        query_params=_safe_query_params(request),
+        exception_type=type(exc).__name__,
         error=str(exc),
     )
     response = JSONResponse(
