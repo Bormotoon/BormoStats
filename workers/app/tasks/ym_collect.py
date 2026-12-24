@@ -1861,6 +1861,38 @@ def _load_ym_partner_directory(
                 partner_to_aids.setdefault(pid, set()).add(aid_s)
                 accounts_with_explicit_partner.add(aid_s)
 
+    # 2.5. Best-effort verified partnerId -> account_id enrichment from raw_ym_finance FINAL.
+    #      Yandex Market's /v2/campaigns often omits partnerId while united-netting and
+    #      united-marketplace-services emit it; rows already verified into raw_ym_finance
+    #      (via order_id ownership) prove the exact partnerId for an allowed account.
+    if ch is not None and allowed_aids and hasattr(ch, "query"):
+        try:
+            fin_rows = ch.query(
+                "SELECT DISTINCT account_id,"
+                " JSONExtractString(payload, 'businessId') AS biz_id,"
+                " JSONExtractString(payload, 'partnerId') AS partner_id"
+                " FROM raw_ym_finance FINAL"
+                " WHERE account_id IN {aids:Array(String)}"
+                " AND JSONExtractString(payload, 'partnerId') != ''",
+                parameters={"aids": sorted(allowed_aids)},
+            ).result_rows
+        except Exception:
+            fin_rows = []
+        learned_partner_aids: dict[str, set[str]] = {}
+        for row_aid, row_biz, row_pid in fin_rows or ():
+            aid_s = str(row_aid or "")
+            if aid_s not in allowed_aids:
+                continue
+            row_biz_norm = _normalize_campaign_id(row_biz)
+            if norm_biz and row_biz_norm and row_biz_norm != norm_biz:
+                continue
+            npid = _normalize_campaign_id(row_pid)
+            if npid:
+                learned_partner_aids.setdefault(npid, set()).add(aid_s)
+        for npid, aids in learned_partner_aids.items():
+            if len(aids) == 1 and npid not in partner_to_aids:
+                partner_to_aids[npid] = set(aids)
+
     # 3. Standard YM identity (campaignId == partnerId) ONLY for accounts without a different
     #    explicit partnerId and ONLY if that ID is not claimed by an explicit partner mapping.
     for cid, aid in targets:

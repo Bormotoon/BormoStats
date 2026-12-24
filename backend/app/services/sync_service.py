@@ -188,6 +188,48 @@ STATUS_LABELS_RU = {
     "rate_limited": "ожидание лимита API",
 }
 
+SYNC_REASON_LABELS_RU: dict[str, str] = {
+    "all_rows_unmatched_or_conflicted": (
+        "Не удалось сопоставить ни одну строку отчёта с магазином "
+        "(неизвестный partnerId или конфликт). Проверьте YM_PARTNER_MAP и загрузку заказов."
+    ),
+    "partial_routing_unmatched_or_conflicted": (
+        "Часть строк отчёта не удалось сопоставить с магазином "
+        "(неизвестный заказ/partnerId или конфликт маршрутизации)."
+    ),
+    "routing_directory_unavailable": (
+        "Не удалось загрузить справочник магазинов/заказов для маршрутизации отчёта."
+    ),
+    "all_rows_other_shops_with_sales": (
+        "Все строки отчёта относятся к другим магазинам бизнеса, "
+        "хотя по текущему магазину есть продажи."
+    ),
+    "empty_netting_with_sales": (
+        "Финансовый отчёт за период пуст при наличии продаж — данные ещё не опубликованы площадкой."
+    ),
+    "empty_finance_with_sales": (
+        "Финансовый отчёт за период пуст при наличии продаж — данные ещё не опубликованы площадкой."
+    ),
+    "empty_report_with_sales": (
+        "Отчёт за период пуст при наличии продаж — данные ещё не опубликованы площадкой."
+    ),
+    "rate_limit_budget_exhausted": (
+        "Исчерпан лимит повторных попыток из-за ограничений API площадки; "
+        "синхронизация продолжится автоматически в следующем цикле."
+    ),
+    "rate_limited_420": "Превышен лимит запросов API площадки (HTTP 420), запланирован повтор.",
+    "rate_limited_429": "Превышен лимит запросов API площадки (HTTP 429), запланирован повтор.",
+}
+
+
+def _humanize_sync_error(raw_msg: str, reason: str | None = None) -> str:
+    cleaned = (raw_msg or "").strip()
+    if cleaned in SYNC_REASON_LABELS_RU:
+        return SYNC_REASON_LABELS_RU[cleaned]
+    if not cleaned and reason and reason in SYNC_REASON_LABELS_RU:
+        return SYNC_REASON_LABELS_RU[reason]
+    return cleaned
+
 
 def _map_task_status(raw_status: str) -> str:
     norm = (raw_status or "").strip().lower()
@@ -367,7 +409,7 @@ class SyncService:
                 "rows_ingested": rows_ingested,
                 "last_success_at": last_ok,
                 "next_retry_at": meta.get("next_retry_at"),
-                "error_message": err_msg,
+                "error_message": _humanize_sync_error(err_msg, meta.get("reason")),
                 "run_id": latest_for_dates["run_id"] if latest_for_dates else None,
             }
             if per_acc_runs:
@@ -382,7 +424,9 @@ class SyncService:
                         "reason": (r.get("meta") or {}).get("reason"),
                         "retry_attempts": (r.get("meta") or {}).get("retry_attempts"),
                         "max_retry_attempts": (r.get("meta") or {}).get("max_retry_attempts"),
-                        "error_message": r["message"]
+                        "error_message": _humanize_sync_error(
+                            r["message"], (r.get("meta") or {}).get("reason")
+                        )
                         if r["status"] in {"failed", "rate_limited", "partial"}
                         else "",
                     }
