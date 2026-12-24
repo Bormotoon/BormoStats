@@ -55,6 +55,11 @@ def atomic_replace_partitions(
         partitions.append(cur.strftime("%Y%m"))
         cur = date(cur.year + 1, 1, 1) if cur.month == 12 else date(cur.year, cur.month + 1, 1)
 
+    # ClickHouse 26.11 rejects an empty source. Preserve any existing partition.
+    if hasattr(client, "query"):
+        active = client.query(f"SELECT DISTINCT _partition_id FROM {staging}").result_rows
+        available = {str(row[0]) for row in active}
+        partitions = [part for part in partitions if part in available]
     for part in partitions:
         client.command(f"ALTER TABLE {table_name} REPLACE PARTITION '{part}' FROM {staging}")
     client.command(f"DROP TABLE IF EXISTS {staging}")

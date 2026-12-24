@@ -132,7 +132,7 @@ class _MockTz2Ch:
             return _Result([(k, v, 0) for k, v in self.costs.items()])
         if "FROM dim_offer_cost_history FINAL" in s:
             return _Result(self.cost_history)
-        if "SELECT account_id, order_id, status, substatus FROM raw_ym_orders FINAL" in s:
+        if "SELECT account_id, order_id, status, substatus, offer_id FROM raw_ym_orders FINAL" in s:
             return _Result(self.ym_orders)
         if "FROM raw_ym_marketplace_services FINAL" in s:
             return _Result(self.ym_services)
@@ -646,6 +646,13 @@ def test_tz2_synthetic_tre778_restoration_dedup_and_recognition_modes() -> None:
     assert nov_ops["recognition_mode"] == "operations"
     assert tre_nov_ops["commission"] == pytest.approx(780.75, abs=0.01)
 
+    # Acceptance on Nov 22 confirms coverage but stays out of Nov 24-30 expenses.
+    late = svc.build(date(2026, 11, 24), date(2026, 11, 30), "acc1", "ym")
+    assert late["ym_sources"]["finance"] == "complete"
+    assert late["ym_sources"]["ads"] == "loaded"
+    assert late["total"]["acquiring"] == pytest.approx(27.76)
+    assert late["total"]["profit"] == pytest.approx(nov_ops["total"]["profit"] + 0.12)
+
     # November in recognition_mode="delivery" INCLUDES Dec storno/restoration linked to Nov order
     nov_deliv = svc.build(
         date(2026, 11, 1),
@@ -1105,3 +1112,42 @@ def test_tz2_three_marketplace_and_mixed_operations_schema_parity() -> None:
         if mp in ("wb", "ym", None):
             assert unalloc_ops, f"Expected unallocated ops for marketplace={mp}"
             assert all(op["binding_basis"] == "Без привязки" for op in unalloc_ops)
+
+
+def test_non_sale_expense_offer_and_unique_order_fallback() -> None:
+    orders = [
+        {"account_id": "acc1", "order_id": oid, "offer_id": offer, "status": "CANCELLED"}
+        for oid, offer in [(1, "X"), (2, "X"), (2, "Y")]
+    ]
+    services = [
+        {
+            "account_id": "acc1",
+            "order_id": oid,
+            "offer_id": offer,
+            "event_date": date(2026, 12, 12),
+            "service_row_id": str(i),
+            "service_sheet": "returns_storage",
+            "service_category": "reverse_logistics",
+            "cost_after_netting": cost,
+        }
+        for i, (oid, offer, cost) in enumerate([(1, "", 25), (2, "Y", 50), (2, "", 10)])
+    ]
+    ch = _MockTz2Ch(accounts=[("ym", "acc1")], catalogue=[], ym_orders=orders, ym_services=services)
+    result = ArticleEconomicsService(ch, "org-1").build(
+        date(2026, 12, 1), date(2026, 12, 18), "acc1", "ym"
+    )
+    costs = {row["sku"]: row["reverse_logistics"] for row in result["items"]}
+    assert costs == {"X": 25, "Y": 50, "unallocated": 10}
+    assert result["total"]["revenue"] == 0
+
+
+def test_boost_shares_preserve_cents_and_reversals() -> None:
+    from backend.app.services.article_economics_service import _boost_shares
+
+    weights = {"B": Decimal(1), "A": Decimal(1), "C": Decimal(1)}
+    for amount in (Decimal("0.01"), Decimal("-37.94"), Decimal("300")):
+        parts = _boost_shares(amount, weights)
+        assert sum(parts.values()) == amount
+        assert all(x * amount >= 0 for x in parts.values())
+        assert parts == _boost_shares(amount, dict(reversed(list(weights.items()))))
+    assert _boost_shares(Decimal("51.5"), {}) == {}
