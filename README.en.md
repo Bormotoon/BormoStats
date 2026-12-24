@@ -117,7 +117,7 @@ starts in **dry-run**, and requires an explicit global switch (`MARKETPLACE_ACTI
 - **Zero-Host-Dependency Docker Appliance**: runs with Docker + Compose only (no host Python/Node.js), automatic `migrator` init-container, `make upgrade` with pre-upgrade backup, and TTL on system tables
 - **Two-Way BormoSklad Sync (`BormoBridge v1`)**: event-driven FIFO/AVCO COGS & OPEX sync, FBO mirror stocks, scheduled realization report push, PIM catalog, 1-click ERP replenishment drafts, and single-batch FBS stock delegation
 - **Integrations (`/#/integrations`)**: unified stock push endpoint (`POST /api/v1/integrations/stock/update`) for 1C / МойСклад (supporting YM `grouped` and `partner` warehouse modes) and HMAC-signed webhooks
-- **Browser Extension v1.4.0 & Competitor Intelligence**: client-side competitor price overlay with wallet/card price separation (`wb_wallet` / `ozon_card` / `yandex_pay`), fake-discount flags, and separate organic/ad SERP positions on WB, Ozon, and Yandex Market product pages, plus opt-in crawl observability and deterministic review-signal analytics
+- **Browser Extension v1.4.0 & Competitor Intelligence**: client-side competitor price overlay with wallet/card price separation (`wb_wallet` / `ozon_card` / `yandex_pay`), fake-discount flags, and separate organic/ad SERP positions on WB, Ozon, and Yandex Market product pages, plus opt-in crawl observability and deterministic review-signal analytics (price-parsing primitives, decoy coercion, and signal analyzers adapted from [Vladimir-Human/ru-marketplace-mcp](https://github.com/Vladimir-Human/ru-marketplace-mcp), MIT)
 - **Metabase**: ad-hoc SQL and custom BI dashboards under a read-only ClickHouse user
 
 </td>
@@ -531,10 +531,16 @@ business, consider supporting development:
 
 A ⭐ on GitHub helps too — it makes the project easier for other sellers to find.
 
-## 📜 License
+## 📜 License & Acknowledgments
 
 BormoStats is licensed under the [GNU General Public License v3.0](LICENSE). You may use, study, modify,
 and share it; distributed modified versions must be released under the same license.
+
+Public price-parsing primitives for WB / Ozon / Yandex Market, wallet/card price separation
+(`wb_wallet` / `ozon_card` / `yandex_pay`), decoy-guarded price coercion, crawl error taxonomy,
+and deterministic review-signal / fake-discount analyzers in `collectors/competitor/` are adapted
+from the open-source project **[Vladimir-Human/ru-marketplace-mcp](https://github.com/Vladimir-Human/ru-marketplace-mcp)**
+(MIT License).
 
 Wildberries, Ozon, and Yandex Market are trademarks of their respective owners. BormoStats is an independent
 project and is not affiliated with or endorsed by any marketplace.
