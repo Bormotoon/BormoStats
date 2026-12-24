@@ -1,0 +1,25 @@
+<clickhouse>
+    <!--
+      Memory-bounded defaults for containerized ClickHouse (2-4 GiB+ RAM).
+      Out-of-the-box ClickHouse assumes a 32-64 GiB server (5 GiB mark cache,
+      heavy diagnostic system.*_log tables), which causes idle RSS > 1 GiB and
+      Code 241 MEMORY_LIMIT_EXCEEDED on routine ETL/mart queries.
+    -->
+    <mark_cache_size>268435456</mark_cache_size>
+    <index_mark_cache_size>67108864</index_mark_cache_size>
+    <uncompressed_cache_size>67108864</uncompressed_cache_size>
+    <max_server_memory_usage_to_ram_ratio>0.85</max_server_memory_usage_to_ram_ratio>
+
+    <!-- Disable high-overhead diagnostic system logs not used by BormoStats -->
+    <trace_log remove="1"/>
+    <metric_log remove="1"/>
+    <asynchronous_metric_log remove="1"/>
+    <query_thread_log remove="1"/>
+    <opentelemetry_span_log remove="1"/>
+    <processors_profile_log remove="1"/>
+
+    <!-- Keep query_log for troubleshooting, but cap retention to 3 days -->
+    <query_log>
+        <ttl>event_date + INTERVAL 3 DAY DELETE</ttl>
+    </query_log>
+</clickhouse>
