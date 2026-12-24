@@ -105,6 +105,11 @@ async function handleCompetitorPrice(data) {
   const productId = toInt(data?.product_id);
   if (!productId || !Number.isFinite(price) || price <= 0) return { inserted: 0 };
   const discounted = Number(data?.price_with_discount_rub);
+  const wallet = Number(data?.price_wallet_rub);
+  const oldPrice = Number(data?.price_old_rub);
+  const walletKind = ["wb_wallet", "ozon_card", "yandex_pay"].includes(data?.price_wallet_kind)
+    ? data.price_wallet_kind
+    : "";
   return callApi("/api/v1/extension/competitor-price", {
     method: "POST",
     body: [
@@ -115,6 +120,9 @@ async function handleCompetitorPrice(data) {
         competitor_name: String(data.competitor_name || "").slice(0, 256),
         price_rub: price,
         price_with_discount_rub: Number.isFinite(discounted) && discounted > 0 ? discounted : null,
+        price_wallet_rub: Number.isFinite(wallet) && wallet > 0 ? wallet : null,
+        price_wallet_kind: Number.isFinite(wallet) && wallet > 0 ? walletKind : "",
+        price_old_rub: Number.isFinite(oldPrice) && oldPrice > 0 ? oldPrice : null,
         in_stock: data.in_stock !== false,
         snapshot_ts: data.snapshot_ts,
       },

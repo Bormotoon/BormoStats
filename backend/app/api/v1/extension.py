@@ -8,8 +8,11 @@ keyed by the natural observation key, so duplicates collapse on merge.
 
 from __future__ import annotations
 
+import contextlib
 import json
 import uuid
+from collections import defaultdict
+from datetime import UTC, datetime
 from typing import Annotated
 
 from app.api.errors import API_ERROR_RESPONSES
@@ -24,6 +27,8 @@ from app.models.extension import (
 from app.services.tenancy import ensure_account_access
 from clickhouse_connect.driver import Client
 from fastapi import APIRouter, Body, Header, status
+
+from collectors.competitor.pacing import is_competitor_crawl_logging_enabled
 
 router = APIRouter(prefix="/extension", tags=["extension"], responses=API_ERROR_RESPONSES)
 
@@ -123,4 +128,152 @@ def receive_competitor_price(
             "snapshot_ts",
         ],
     )
+
+    # Mirror numeric product prices into raw_competitor_prices with source_tier='browser_extension'
+    # and record crawl observability stats/logs (best-effort; never breaks tracker ingest).
+    now = datetime.now(UTC)
+    price_rows = []
+    by_mp: dict[str, list[CompetitorPrice]] = defaultdict(list)
+    for item in body:
+        by_mp[item.marketplace].append(item)
+        if item.competitor_product_id.isdigit():
+            wallet_rub = item.price_wallet_rub
+            wallet_kind = item.price_wallet_kind
+            if (
+                wallet_rub is None
+                and item.price_with_discount_rub is not None
+                and 0 < item.price_with_discount_rub < item.price_rub
+            ):
+                wallet_rub = item.price_with_discount_rub
+                wallet_kind = wallet_kind or {
+                    "wb": "wb_wallet",
+                    "ozon": "ozon_card",
+                    "ym": "yandex_pay",
+                }.get(item.marketplace, "")
+            old_rub = item.price_old_rub or 0.0
+            sale_pct = (
+                max(0, min(99, round((1.0 - item.price_rub / old_rub) * 100)))
+                if old_rub > item.price_rub > 0
+                else 0
+            )
+            price_rows.append(
+                [
+                    str(batch_id),
+                    item.marketplace,
+                    int(item.competitor_product_id),
+                    item.price_rub,
+                    wallet_rub,
+                    wallet_kind if wallet_rub is not None else "",
+                    old_rub,
+                    sale_pct,
+                    1 if item.in_stock else 0,
+                    "browser_extension",
+                    item.snapshot_ts or now,
+                    json.dumps(
+                        {
+                            "source": "browser_extension",
+                            "competitor_name": item.competitor_name,
+                        },
+                        ensure_ascii=False,
+                    ),
+                ]
+            )
+
+    if price_rows:
+        with contextlib.suppress(Exception):
+            ch.insert(
+                "raw_competitor_prices",
+                price_rows,
+                column_names=[
+                    "run_id",
+                    "marketplace",
+                    "product_id",
+                    "price_rub",
+                    "price_wallet_rub",
+                    "price_wallet_kind",
+                    "price_old_rub",
+                    "sale_percent",
+                    "in_stock",
+                    "source_tier",
+                    "snapshot_ts",
+                    "payload",
+                ],
+            )
+
+    run_rows = [
+        [
+            str(batch_id),
+            mp,
+            "extension.competitor_price",
+            "browser_extension",
+            now,
+            now,
+            0,
+            len(items),
+            len(items),
+            0,
+            "success",
+            "{}",
+            "[]",
+        ]
+        for mp, items in by_mp.items()
+    ]
+    if run_rows:
+        with contextlib.suppress(Exception):
+            ch.insert(
+                "raw_competitor_crawl_runs",
+                run_rows,
+                column_names=[
+                    "run_id",
+                    "marketplace",
+                    "task_name",
+                    "source_tier",
+                    "started_at",
+                    "finished_at",
+                    "duration_ms",
+                    "requested_count",
+                    "succeeded_count",
+                    "failed_count",
+                    "status",
+                    "error_counts_json",
+                    "warnings_json",
+                ],
+            )
+
+    if is_competitor_crawl_logging_enabled():
+        log_rows = [
+            [
+                item.snapshot_ts or now,
+                str(batch_id),
+                item.marketplace,
+                "browser_extension",
+                "product",
+                item.competitor_product_id,
+                200,
+                "ok",
+                0,
+                1,
+                "",
+            ]
+            for item in body
+        ]
+        with contextlib.suppress(Exception):
+            ch.insert(
+                "raw_competitor_crawl_logs",
+                log_rows,
+                column_names=[
+                    "ts",
+                    "run_id",
+                    "marketplace",
+                    "source_tier",
+                    "target_type",
+                    "target_id",
+                    "http_status",
+                    "outcome",
+                    "latency_ms",
+                    "items_extracted",
+                    "message",
+                ],
+            )
+
     return ExtensionIngestResult(inserted=len(body), batch_id=batch_id)

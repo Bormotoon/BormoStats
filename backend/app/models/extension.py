@@ -59,6 +59,9 @@ class CompetitorPrice(BaseModel):
     competitor_name: str = Field(default="", max_length=256)
     price_rub: float = Field(ge=0, le=100_000_000)
     price_with_discount_rub: float | None = Field(default=None, ge=0, le=100_000_000)
+    price_wallet_rub: float | None = Field(default=None, ge=0, le=100_000_000)
+    price_wallet_kind: str = Field(default="", pattern=r"^(|wb_wallet|ozon_card|yandex_pay)$")
+    price_old_rub: float | None = Field(default=None, ge=0, le=100_000_000)
     in_stock: bool = True
     tracked_product_id: str | None = Field(default=None, max_length=64)
     snapshot_ts: datetime | None = None

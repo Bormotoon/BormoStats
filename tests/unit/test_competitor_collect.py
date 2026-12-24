@@ -44,3 +44,73 @@ def test_build_marts_uses_mutations_sync(monkeypatch: pytest.MonkeyPatch) -> Non
     assert len(delete_calls) == 3
     for call in delete_calls:
         assert call.kwargs.get("settings") == {"mutations_sync": 2}
+
+
+def test_worker_tasks_skip_when_parsing_disabled(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("COMPETITOR_PARSING_ENABLED", raising=False)
+    assert competitor_collect.wb_product_cards()["reason"] == "competitor_parsing_disabled"
+    assert competitor_collect.wb_search_results()["reason"] == "competitor_parsing_disabled"
+    assert competitor_collect.ozon_product_cards()["reason"] == "competitor_parsing_disabled"
+    assert competitor_collect.ym_public_snapshot()["reason"] == "competitor_parsing_disabled"
+
+
+@pytest.mark.parametrize("mp", ["wb", "ozon", "ym"])
+def test_record_crawl_observability_respects_logging_flag(
+    monkeypatch: pytest.MonkeyPatch,
+    mp: str,
+) -> None:
+    from datetime import UTC, datetime
+
+    inserted: list[str] = []
+
+    def _fake_insert(table: str, data: object, column_names: object = None) -> None:
+        inserted.append(table)
+
+    ch = MagicMock()
+    ch.insert.side_effect = _fake_insert
+    events = [
+        {
+            "target_type": "product",
+            "target_id": "12345",
+            "http_status": 200,
+            "outcome": "ok",
+            "latency_ms": 120,
+            "items_extracted": 1,
+            "message": "",
+        }
+    ]
+
+    monkeypatch.setenv("COMPETITOR_CRAWL_LOGGING_ENABLED", "false")
+    competitor_collect._record_crawl_observability(
+        ch,
+        run_id="run-1",
+        marketplace=mp,
+        task_name=f"tasks.competitor_collect.{mp}",
+        source_tier="public_http",
+        started_at=datetime.now(UTC),
+        requested_count=1,
+        succeeded_count=1,
+        failed_count=0,
+        status="success",
+        error_counts={},
+        events=events,
+    )
+    assert inserted == ["raw_competitor_crawl_runs"]
+
+    inserted.clear()
+    monkeypatch.setenv("COMPETITOR_CRAWL_LOGGING_ENABLED", "true")
+    competitor_collect._record_crawl_observability(
+        ch,
+        run_id="run-2",
+        marketplace=mp,
+        task_name=f"tasks.competitor_collect.{mp}",
+        source_tier="public_http",
+        started_at=datetime.now(UTC),
+        requested_count=1,
+        succeeded_count=1,
+        failed_count=0,
+        status="success",
+        error_counts={},
+        events=events,
+    )
+    assert inserted == ["raw_competitor_crawl_runs", "raw_competitor_crawl_logs"]

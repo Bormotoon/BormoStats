@@ -151,34 +151,98 @@
     }));
   }
 
+  const PRICE_DECOY_RE = /мес|долями|сплит|частями|рассрочк|бонус|балл|к[эе]шбэк|выгод|скидк|%/i;
+
+  function parseCleanPrices(text) {
+    if (!text) return [];
+    const cleaned = String(text).replace(/[\u00a0\u2009\u202f]/g, " ");
+    const matches = cleaned.match(/\d{1,3}(?: \d{3})+|\d+/g);
+    if (!matches) return [];
+    return matches
+      .map((m) => parseInt(m.replace(/\s/g, ""), 10))
+      .filter((n) => Number.isFinite(n) && n > 0 && n < 100000000);
+  }
+
   function extractCompetitorPrice() {
     const info = extractProductId();
     if (!info) return null;
     let price = null;
-    let priceWithDiscount = null;
-    let name = "";
+    let priceWallet = null;
+    let priceWalletKind = "";
+    let priceOld = null;
+    const titleEl = document.querySelector("h1");
+    const name = titleEl ? titleEl.textContent.trim() : "";
+
     if (info.marketplace === "wb") {
-      const priceEl = document.querySelector("[class*='price-block']");
-      if (priceEl) {
-        const texts = priceEl.textContent.match(/[\d\s]+/g);
-        if (texts) {
-          const prices = texts.map((t) => parseInt(t.replace(/\s/g, ""), 10)).filter((n) => n > 0);
-          if (prices.length > 0) price = prices[0];
-          if (prices.length > 1) priceWithDiscount = prices[1];
+      const block = document.querySelector("[class*='price-block']");
+      if (block) {
+        const walletEl = block.querySelector("[class*='wallet']");
+        const finalEl = block.querySelector("[class*='final-price'], ins");
+        const oldEl = block.querySelector("del, [class*='old-price']");
+        const walletNums = walletEl && !PRICE_DECOY_RE.test(walletEl.textContent) ? parseCleanPrices(walletEl.textContent) : [];
+        const finalNums = finalEl && !PRICE_DECOY_RE.test(finalEl.textContent) ? parseCleanPrices(finalEl.textContent) : [];
+        const oldNums = oldEl ? parseCleanPrices(oldEl.textContent) : [];
+        if (finalNums.length) price = finalNums[0];
+        if (walletNums.length && (!price || walletNums[0] < price)) {
+          priceWallet = walletNums[0];
+          priceWalletKind = "wb_wallet";
+        }
+        if (oldNums.length && (!price || oldNums[0] > price)) priceOld = oldNums[0];
+        if (!price) {
+          const all = parseCleanPrices(block.textContent);
+          if (all.length) price = all[0];
         }
       }
-      const titleEl = document.querySelector("h1");
-      if (titleEl) name = titleEl.textContent.trim();
-    } else {
-      const priceEl = document.querySelector("[data-widget='webPrice'], [class*='price']");
+    } else if (info.marketplace === "ozon") {
+      const priceEl = document.querySelector("[data-widget='webPrice']");
       if (priceEl) {
-        const match = priceEl.textContent.match(/[\d\s]+/);
-        if (match) price = parseInt(match[0].replace(/\s/g, ""), 10);
+        const nums = [];
+        priceEl.querySelectorAll("span").forEach((sp) => {
+          const t = sp.textContent || "";
+          if (t.includes("₽") && !PRICE_DECOY_RE.test(t)) {
+            const p = parseCleanPrices(t);
+            if (p.length === 1) nums.push(p[0]);
+          }
+        });
+        const unique = [...new Set(nums)].sort((a, b) => a - b);
+        if (unique.length === 1) {
+          price = unique[0];
+        } else if (unique.length === 2) {
+          priceWallet = unique[0];
+          priceWalletKind = "ozon_card";
+          price = unique[1];
+        } else if (unique.length >= 3) {
+          priceWallet = unique[0];
+          priceWalletKind = "ozon_card";
+          price = unique[1];
+          priceOld = unique[unique.length - 1];
+        }
       }
-      const titleEl = document.querySelector("h1");
-      if (titleEl) name = titleEl.textContent.trim();
+    } else if (info.marketplace === "ym") {
+      const priceEl = document.querySelector("[data-auto='snippet-price-current'], [data-zone-name='price'], [class*='price']");
+      if (priceEl && !PRICE_DECOY_RE.test(priceEl.textContent)) {
+        const nums = [...new Set(parseCleanPrices(priceEl.textContent))].sort((a, b) => a - b);
+        if (nums.length === 1) {
+          price = nums[0];
+        } else if (nums.length >= 2) {
+          priceWallet = nums[0];
+          priceWalletKind = "yandex_pay";
+          price = nums[1];
+          if (nums.length >= 3) priceOld = nums[nums.length - 1];
+        }
+      }
     }
-    return { ...info, competitor_name: name, price_rub: price, price_with_discount_rub: priceWithDiscount, in_stock: true, snapshot_ts: new Date().toISOString() };
+    return {
+      ...info,
+      competitor_name: name,
+      price_rub: price,
+      price_with_discount_rub: priceWallet,
+      price_wallet_rub: priceWallet,
+      price_wallet_kind: priceWalletKind,
+      price_old_rub: priceOld,
+      in_stock: true,
+      snapshot_ts: new Date().toISOString(),
+    };
   }
 
   async function loadData() {
@@ -204,6 +268,23 @@
     if (latest) {
       const sale = latest.sale_percent ? ` -${latest.sale_percent}%` : "";
       rows.push(line(`Price: ${latest.price_rub} ₽${sale} | Stock: ${latest.in_stock}`));
+      if (latest.price_wallet_rub) {
+        const label =
+          latest.price_wallet_kind === "wb_wallet"
+            ? "WB Кошелёк"
+            : latest.price_wallet_kind === "ozon_card"
+              ? "Ozon Карта"
+              : latest.price_wallet_kind === "yandex_pay"
+                ? "Яндекс Пэй"
+                : "Wallet";
+        rows.push(line(`${label}: ${latest.price_wallet_rub} ₽`, "#a6e3a1"));
+      }
+      if (latest.source_tier) {
+        rows.push(line(`Source: ${latest.source_tier}`, "#6c7086"));
+      }
+    }
+    if (product.fake_discount && product.fake_discount.is_inflated_old_price) {
+      rows.push(line("⚠ Зачёркнутая цена выше исторического максимума", "#f9e2af"));
     }
     (product.search_positions || []).slice(0, 5).forEach((p) => {
       rows.push(line(`#${p.position} for "${p.query}"`));

@@ -8,6 +8,8 @@ from app.core.deps import ChClientDependency
 from app.services.tenancy import account_scope_sql
 from fastapi import APIRouter, HTTPException, Path
 
+from collectors.competitor.price_signals import evaluate_fake_discount
+
 router = APIRouter(prefix="/plugin", tags=["plugin"], responses=API_ERROR_RESPONSES)
 
 
@@ -81,10 +83,11 @@ def product_overlay(
     name, brand, category, supplier, rating, reviews = row
 
     prices = client.query(
-        "SELECT price_rub, price_old_rub, sale_percent, in_stock, snapshot_ts"
+        "SELECT price_rub, price_old_rub, sale_percent, in_stock, snapshot_ts,"
+        " price_wallet_rub, price_wallet_kind, source_tier"
         " FROM raw_competitor_prices FINAL"
         " WHERE marketplace = {marketplace:String} AND product_id = {product_id:UInt64}"
-        " ORDER BY snapshot_ts DESC LIMIT 10",
+        " ORDER BY snapshot_ts DESC LIMIT 30",
         parameters={"marketplace": marketplace, "product_id": product_id},
     )
 
@@ -95,9 +98,21 @@ def product_overlay(
             "sale_percent": r[2],
             "in_stock": r[3],
             "snapshot_ts": str(r[4]),
+            "price_wallet_rub": float(r[5]) if len(r) > 5 and r[5] is not None else None,
+            "price_wallet_kind": str(r[6]) if len(r) > 6 and r[6] is not None else "",
+            "source_tier": str(r[7]) if len(r) > 7 and r[7] is not None else "public_http",
         }
         for r in prices.result_rows
     ]
+
+    fake_discount = None
+    if price_history:
+        latest = price_history[0]
+        fake_discount = evaluate_fake_discount(
+            current_price_rub=float(latest["price_rub"]),
+            claimed_old_price_rub=float(latest["price_old_rub"]) or None,
+            historical_prices_rub=[float(p["price_rub"]) for p in price_history],
+        ).to_dict()
 
     positions = client.query(
         "SELECT query, position, price_rub, snapshot_ts"
@@ -126,6 +141,7 @@ def product_overlay(
         "supplier_name": supplier,
         "rating": float(rating or 0),
         "review_count": reviews or 0,
-        "price_history": price_history,
+        "price_history": price_history[:10],
+        "fake_discount": fake_discount,
         "search_positions": search_positions,
     }
