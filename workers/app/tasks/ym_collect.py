@@ -3,8 +3,11 @@
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import inspect
+import json
 import os
+from collections.abc import Iterator
 from contextvars import ContextVar
 from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal, InvalidOperation
@@ -24,6 +27,7 @@ from app.utils.report_quota import (
     ShowsSalesCheckpointStore,
     completed_bounds_for_job,
     remaining_windows_for_job,
+    resolve_ym_finance_interval_seconds,
     resolve_ym_shows_sales_interval_seconds,
 )
 from app.utils.runtime import get_ch_client, get_redis_client, log_task_run, new_run_context
@@ -245,6 +249,44 @@ def _enrich_product_ids(
     return _with_product_ids(client, records)
 
 
+class _FinanceQuotaWaitError(YmRateLimitError):
+    """No request was sent. Preserve the HTTP retry budget."""
+
+    bounds: tuple[date | None, date | None] = (None, None)
+
+
+@contextlib.contextmanager
+def _finance_slot(redis: Any, kind: str, business_id: str) -> Iterator[None]:
+    if (
+        kind not in {"united-netting", "united-marketplace-services"}
+        or os.getenv("YM_FINANCE_QUOTA") != "1"
+    ):
+        yield
+        return
+    if not business_id or business_id == "0":
+        raise ValueError("Missing YM business ID for report generation")
+    interval = resolve_ym_finance_interval_seconds()
+    scope = f"{credentials.organization_id('ym')}:{business_id}"
+    quota = ReportQuotaCoordinator(
+        redis, marketplace="ym", report_type=kind, scope_id=scope, now_fn=_utc_now, strict=True
+    )
+    reserved, wait, until = quota.try_reserve(interval)
+    if not reserved:
+        raise _FinanceQuotaWaitError(
+            "Ожидание квоты отчёта Яндекс Маркета",
+            endpoint=f"/v2/reports/{kind}/generate",
+            retry_after_seconds=wait,
+            next_retry_at=until,
+        )
+    try:
+        yield
+    except YmRateLimitError as exc:
+        exc.retry_after_seconds, exc.next_retry_at = quota.record_rate_limit(
+            interval_seconds=interval, retry_after_seconds=exc.retry_after_seconds
+        )
+        raise
+
+
 def _schedule_ym_retry(
     redis_client: Any,
     *,
@@ -347,7 +389,10 @@ def _handle_ym_rate_limit(
 
     attempts = 1
     attempts_key = f"ratelimit:attempts:ym:{source}:{account_id}"
-    if redis_client is not None:
+    waiting = isinstance(exc, _FinanceQuotaWaitError)
+    if waiting:
+        attempts = 0
+    elif redis_client is not None:
         with contextlib.suppress(Exception):
             if hasattr(redis_client, "incr"):
                 attempts = int(redis_client.incr(attempts_key))
@@ -361,6 +406,14 @@ def _handle_ym_rate_limit(
     safe_max_retries = max(1, int(max_retry_attempts))
     budget_exhausted = attempts > safe_max_retries
     retry_scheduled = False
+    suffix = ""
+    if (
+        source in {"ym_finance", "ym_netting_bonuses", "ym_marketplace_services"}
+        and os.getenv("YM_FINANCE_QUOTA") == "1"
+    ):
+        # Independent months must not suppress each other's continuation.
+        part = [_business_id(), credentials.organization_id("ym"), task_name, effective_kwargs]
+        suffix = hashlib.sha256(json.dumps(part, sort_keys=True).encode()).hexdigest()
     if not budget_exhausted:
         retry_scheduled = _schedule_ym_retry(
             redis_client,
@@ -369,10 +422,15 @@ def _handle_ym_rate_limit(
             task_name=task_name,
             retry_after_seconds=exc.retry_after_seconds,
             kwargs=effective_kwargs,
+            dedup_suffix=suffix,
         )
 
     reason = "rate_limit_budget_exhausted" if budget_exhausted else "rate_limited_420"
     next_retry_at_iso = None if budget_exhausted else exc.next_retry_at.isoformat()
+    if waiting:
+        reason = "quota_wait"
+    if suffix and not retry_scheduled:
+        next_retry_at_iso = None
     meta: dict[str, Any] = {
         "marketplace": "ym",
         "account_id": account_id,
@@ -633,6 +691,8 @@ def _collect(
         return {"status": "skipped", "reason": "lock_not_acquired", "account_id": resolved_account}
     except YmRateLimitError as exc:
         eff_retry_kwargs = dict(retry_kwargs or {})
+        if isinstance(exc, _FinanceQuotaWaitError) and state["requested_from"] is None:
+            state["requested_from"], state["requested_to"] = exc.bounds
         if bind_retry_account:
             eff_retry_kwargs.setdefault("account_id", resolved_account)
         return _handle_ym_rate_limit(
@@ -3000,9 +3060,15 @@ def _collect_business_report(
                 start = end + timedelta(days=1)
                 continue
 
-            report_rows = [
-                normalize_report_row(r) for r in client.generate_and_fetch_report(report_type, body)
-            ]
+            try:
+                with _finance_slot(get_redis_client(), report_type, biz_id):
+                    report_rows = [
+                        normalize_report_row(r)
+                        for r in client.generate_and_fetch_report(report_type, body)
+                    ]
+            except _FinanceQuotaWaitError as exc:
+                exc.bounds = (req_start, req_end)
+                raise
 
             nonlocal partner_directory_cache
             if partner_directory_cache is None:
@@ -3541,12 +3607,13 @@ def ym_netting_bonuses_month(
                 "businessId": int(_business_id()),
                 "monthOfYear": {"year": target_year, "month": target_month},
             }
-            raw_rows = [
-                normalize_report_row(r)
-                for r in client.generate_and_fetch_report(
-                    "united-netting", body, sheet_name="netting_bonuses"
-                )
-            ]
+            with _finance_slot(redis_client, "united-netting", str(body["businessId"])):
+                raw_rows = [
+                    normalize_report_row(r)
+                    for r in client.generate_and_fetch_report(
+                        "united-netting", body, sheet_name="netting_bonuses"
+                    )
+                ]
             lock.ensure_held()
             routed, bonus_routing_stats = _route_ym_business_rows_detailed(
                 raw_rows,
@@ -3683,9 +3750,12 @@ def ym_marketplace_services_collect(
                 "dateFrom": start_d.isoformat(),
                 "dateTo": end_d.isoformat(),
             }
-            sheets = client.generate_and_fetch_multisheet_report(
-                "united-marketplace-services", body
-            )
+            with _finance_slot(
+                redis_client, "united-marketplace-services", str(body["businessId"])
+            ):
+                sheets = client.generate_and_fetch_multisheet_report(
+                    "united-marketplace-services", body
+                )
             lock.ensure_held()
             routing_stats: dict[str, Any] = {
                 "file_rows": 0,
