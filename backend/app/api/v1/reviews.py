@@ -7,6 +7,8 @@ from app.core.auth import AdminAuth, AuthContext, ManagerAuth, MarketplaceExecut
 from app.core.config import Settings
 from app.core.deps import ChClientDependency, SettingsDependency
 from app.models.reviews import (
+    AiReplyHistoryPage,
+    DeleteReplyResult,
     DraftBody,
     DraftResult,
     ReplyBody,
@@ -21,6 +23,7 @@ from app.models.reviews import (
 )
 from app.services.review_service import (
     AiUnavailableError,
+    ReplyActionUnsupportedError,
     ReplyFailedError,
     ReviewNotFoundError,
     ReviewService,
@@ -78,6 +81,25 @@ def review_summary(
     return _svc(ch, auth, settings).summary()
 
 
+@router.get("/ai-history")
+def list_ai_reply_history(
+    ch: ChClientDependency,
+    auth: ManagerAuth,
+    settings: SettingsDependency,
+    marketplace: str | None = Query(default=None, pattern=r"^(wb|ozon|ym)$"),
+    account_id: str | None = Query(default=None, max_length=64),
+    limit: int = Query(default=5, ge=1, le=100),
+    offset: int = Query(default=0, ge=0, le=100_000),
+) -> AiReplyHistoryPage:
+    """Recently published AI replies with product, buyer review, and edit/delete capabilities."""
+    return _svc(ch, auth, settings).list_ai_reply_history(
+        marketplace=marketplace,
+        account_id=account_id,
+        limit=limit,
+        offset=offset,
+    )
+
+
 @router.post("/sync", status_code=status.HTTP_202_ACCEPTED)
 def sync_reviews(auth: ManagerAuth, settings: SettingsDependency) -> dict[str, str]:
     """Collect reviews now instead of waiting for the schedule (every 15 minutes)."""
@@ -98,6 +120,47 @@ def reply_to_review(
         return _svc(ch, auth, settings).reply(marketplace, review_id, body.text, auth.principal_id)
     except ReviewNotFoundError as exc:
         raise _not_found() from exc
+    except ReplyFailedError as exc:
+        raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail=str(exc)) from exc
+
+
+@router.put("/{marketplace}/{review_id}/reply")
+def edit_review_reply(
+    body: ReplyBody,
+    ch: ChClientDependency,
+    auth: MarketplaceExecuteAuth,
+    settings: SettingsDependency,
+    marketplace: str = MarketplacePath,
+    review_id: str = ReviewIdPath,
+) -> Review:
+    """Edit an already-published reply on WB, Ozon, or Yandex Market."""
+    try:
+        return _svc(ch, auth, settings).edit_reply(
+            marketplace, review_id, body.text, auth.principal_id
+        )
+    except ReviewNotFoundError as exc:
+        raise _not_found() from exc
+    except ReplyFailedError as exc:
+        raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail=str(exc)) from exc
+
+
+@router.delete("/{marketplace}/{review_id}/reply")
+def delete_review_reply(
+    ch: ChClientDependency,
+    auth: MarketplaceExecuteAuth,
+    settings: SettingsDependency,
+    marketplace: str = MarketplacePath,
+    review_id: str = ReviewIdPath,
+) -> DeleteReplyResult:
+    """Delete a published reply on Ozon or Yandex Market (WB API does not support deletion)."""
+    try:
+        return _svc(ch, auth, settings).delete_reply(marketplace, review_id, auth.principal_id)
+    except ReviewNotFoundError as exc:
+        raise _not_found() from exc
+    except ReplyActionUnsupportedError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT, detail=str(exc)
+        ) from exc
     except ReplyFailedError as exc:
         raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail=str(exc)) from exc
 

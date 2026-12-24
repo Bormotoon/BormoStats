@@ -14,6 +14,7 @@ const TABS = [
 ];
 const RATINGS = [5, 4, 3, 2, 1];
 const PAGE = 30;
+const AI_HISTORY_LIMITS = [5, 10, 20, 50];
 const MODE_LABELS = {
   off: "Не отвечать",
   template: "Шаблон из списка",
@@ -275,9 +276,350 @@ function ReviewList({ summary, onChanged }) {
   );
 }
 
+function AiReplyHistoryCard({ item, onUpdated, onDeleted }) {
+  const [editing, setEditing] = useState(false);
+  const [confirmDelete, setConfirmDelete] = useState(false);
+  const [text, setText] = useState(item.reply_text);
+  const [busy, setBusy] = useState("");
+  const [error, setError] = useState("");
+
+  useEffect(() => {
+    setText(item.reply_text);
+  }, [item.reply_text]);
+
+  const saveEdit = async () => {
+    setBusy("edit");
+    setError("");
+    const res = await safeCall(() =>
+      request(`/api/v1/reviews/${item.marketplace}/${encodeURIComponent(item.review_id)}/reply`, {
+        method: "PUT",
+        admin: true,
+        body: { text },
+      })
+    );
+    setBusy("");
+    if (!res.ok) return setError(`Не удалось обновить ответ: ${res.error}`);
+    setEditing(false);
+    onUpdated(item, res.data);
+  };
+
+  const removeReply = async () => {
+    setBusy("delete");
+    setError("");
+    const res = await safeCall(() =>
+      request(`/api/v1/reviews/${item.marketplace}/${encodeURIComponent(item.review_id)}/reply`, {
+        method: "DELETE",
+        admin: true,
+      })
+    );
+    setBusy("");
+    if (!res.ok) return setError(`Не удалось удалить ответ: ${res.error}`);
+    setConfirmDelete(false);
+    onDeleted(item);
+  };
+
+  return (
+    <article className="rounded-xl border border-[var(--color-outline-variant)] bg-[var(--color-surface)] p-3.5 space-y-3">
+      <header className="flex items-start gap-3">
+        {isSafeImageUrl(item.image_url) ? (
+          <img
+            src={item.image_url}
+            alt=""
+            loading="lazy"
+            referrerPolicy="no-referrer"
+            className="h-12 w-10 rounded object-cover shrink-0 border border-[var(--color-outline-variant)]/50"
+          />
+        ) : (
+          <div
+            className="h-12 w-10 rounded bg-[var(--color-surface-container)] shrink-0"
+            aria-hidden="true"
+          />
+        )}
+        <div className="min-w-0 flex-1">
+          <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1">
+            <Stars rating={item.rating} size={13} />
+            <span className="text-xs font-semibold px-2 py-0.5 rounded-full bg-[var(--color-surface-container)]">
+              {marketplaceName(item.marketplace)}
+            </span>
+            {item.replied_at && (
+              <span className="text-xs text-[var(--color-on-surface-variant)]">
+                Отправлено {formatAsOf(item.replied_at)}
+              </span>
+            )}
+            {item.user_name && (
+              <span className="text-xs text-[var(--color-on-surface-variant)]">{item.user_name}</span>
+            )}
+          </div>
+          <p className="text-sm font-medium mt-1 truncate" title={item.product_name || item.product_id}>
+            {item.product_name || item.product_id}
+          </p>
+          {item.offer_id && (
+            <p className="text-xs font-mono text-[var(--color-on-surface-variant)]">{item.offer_id}</p>
+          )}
+        </div>
+      </header>
+
+      <div className="rounded-lg bg-[var(--color-surface-container-low)]/60 px-3 py-2 text-sm space-y-1">
+        <p className="text-[11px] font-semibold uppercase tracking-wide text-[var(--color-on-surface-variant)]">
+          Отзыв клиента
+        </p>
+        {item.has_text ? (
+          <div className="space-y-1 whitespace-pre-line">
+            {item.text && <p>{item.text}</p>}
+            {item.pros && (
+              <p>
+                <span className="font-semibold">Достоинства: </span>
+                {item.pros}
+              </p>
+            )}
+            {item.cons && (
+              <p>
+                <span className="font-semibold">Недостатки: </span>
+                {item.cons}
+              </p>
+            )}
+          </div>
+        ) : (
+          <p className="italic text-[var(--color-on-surface-variant)]">Только оценка, без текста</p>
+        )}
+      </div>
+
+      <div className="rounded-lg bg-[var(--color-surface-container-low)] p-3 text-sm space-y-2">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <p className="text-xs font-semibold text-[var(--color-on-surface-variant)] flex items-center gap-1.5">
+            <MagicWand size={13} aria-hidden="true" />
+            Ответ ИИ ({SOURCE_LABELS[item.reply_source] || item.reply_source})
+            {item.edited_by && (
+              <span className="font-normal text-[11px] px-1.5 py-0.5 rounded bg-[var(--color-surface-container)]">
+                отредактирован
+              </span>
+            )}
+          </p>
+          {!editing && !confirmDelete && (
+            <div className="flex items-center gap-1.5">
+              <button
+                type="button"
+                className={buttonClass}
+                disabled={!!busy || !item.can_edit}
+                onClick={() => {
+                  setText(item.reply_text);
+                  setEditing(true);
+                  setError("");
+                }}
+              >
+                <PencilSimple size={14} aria-hidden="true" /> Редактировать
+              </button>
+              <button
+                type="button"
+                className={`${buttonClass} ${item.can_delete ? "text-red-700 hover:bg-red-50" : ""}`}
+                disabled={!!busy || !item.can_delete}
+                title={item.can_delete ? "Удалить ответ с площадки" : item.delete_unsupported_reason}
+                onClick={() => {
+                  setConfirmDelete(true);
+                  setError("");
+                }}
+              >
+                <Trash size={14} aria-hidden="true" /> Удалить
+              </button>
+            </div>
+          )}
+        </div>
+
+        {editing ? (
+          <div className="space-y-2">
+            <textarea
+              value={text}
+              onChange={(e) => setText(e.target.value)}
+              maxLength={3000}
+              rows={4}
+              aria-label="Редактировать ответ ИИ"
+              className="w-full px-3 py-2 rounded-lg border border-[var(--color-outline)] bg-[var(--color-surface)] text-sm"
+            />
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                className={primaryClass}
+                disabled={!!busy || text.trim().length < 2}
+                onClick={saveEdit}
+              >
+                <Check size={15} aria-hidden="true" />
+                {busy === "edit" ? "Сохраняю…" : `Сохранить на ${marketplaceName(item.marketplace)}`}
+              </button>
+              <button
+                type="button"
+                className={buttonClass}
+                disabled={!!busy}
+                onClick={() => {
+                  setEditing(false);
+                  setText(item.reply_text);
+                  setError("");
+                }}
+              >
+                <X size={15} aria-hidden="true" /> Отмена
+              </button>
+              <span className="text-xs text-[var(--color-on-surface-variant)]">{text.length} / 3000</span>
+            </div>
+          </div>
+        ) : (
+          <p className="whitespace-pre-line">{item.reply_text}</p>
+        )}
+
+        {confirmDelete && (
+          <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-[var(--color-outline-variant)]/50">
+            <span className="text-xs text-red-700 font-medium">
+              Удалить опубликованный ответ с {marketplaceName(item.marketplace)}?
+            </span>
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                className="inline-flex items-center gap-1 px-3 py-1.5 rounded-full bg-red-600 text-white text-xs font-medium hover:bg-red-700 disabled:opacity-50"
+                disabled={!!busy}
+                onClick={removeReply}
+              >
+                <Trash size={13} aria-hidden="true" /> {busy === "delete" ? "Удаляю…" : "Да, удалить"}
+              </button>
+              <button
+                type="button"
+                className={buttonClass}
+                disabled={!!busy}
+                onClick={() => setConfirmDelete(false)}
+              >
+                Отмена
+              </button>
+            </div>
+          </div>
+        )}
+      </div>
+
+      {error && (
+        <p role="alert" className="text-xs text-red-700 flex items-start gap-1">
+          <Warning size={14} className="shrink-0 mt-0.5" aria-hidden="true" /> {error}
+        </p>
+      )}
+    </article>
+  );
+}
+
+function AiReplyHistory({ onChanged }) {
+  const [searchParams] = useSearchParams();
+  const marketplace = searchParams.get("marketplace") || "";
+  const accountId = searchParams.get("accountId") || "";
+  const [limit, setLimit] = useState(5);
+  const [state, setState] = useState({ loading: true, items: [], total: 0, error: "" });
+
+  const load = useCallback(() => {
+    setState((s) => ({ ...s, loading: true, error: "" }));
+    const query = {
+      limit,
+      offset: 0,
+      marketplace: marketplace || undefined,
+      account_id: accountId || undefined,
+    };
+    safeCall(() => request("/api/v1/reviews/ai-history", { query, admin: true })).then((res) => {
+      setState(
+        res.ok
+          ? { loading: false, items: res.data.items || [], total: res.data.total || 0, error: "" }
+          : { loading: false, items: [], total: 0, error: res.error }
+      );
+    });
+  }, [limit, marketplace, accountId]);
+
+  useEffect(() => {
+    load();
+  }, [load]);
+
+  const handleUpdated = (oldItem, updatedReview) => {
+    setState((s) => ({
+      ...s,
+      items: s.items.map((x) =>
+        x.marketplace === oldItem.marketplace && x.review_id === oldItem.review_id
+          ? {
+              ...x,
+              reply_text: updatedReview.answer_text || x.reply_text,
+              replied_at: updatedReview.replied_at || x.replied_at,
+              edited_by: "manual",
+            }
+          : x
+      ),
+    }));
+    onChanged?.();
+  };
+
+  const handleDeleted = (removed) => {
+    setState((s) => ({
+      ...s,
+      items: s.items.filter(
+        (x) => !(x.marketplace === removed.marketplace && x.review_id === removed.review_id)
+      ),
+      total: Math.max(0, s.total - 1),
+    }));
+    onChanged?.();
+  };
+
+  return (
+    <section className="md3-card-elevated p-4 space-y-4">
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div>
+          <h3 className="text-sm font-semibold">История отправленных ответов ИИ</h3>
+          <p className="text-xs text-[var(--color-on-surface-variant)] mt-0.5">
+            Последние опубликованные ответы от ИИ ({numberFmt(state.total)} всего). Можно проверить текст, отредактировать или удалить с площадки.
+          </p>
+        </div>
+        <div className="flex flex-wrap items-center gap-2">
+          <label className="inline-flex items-center gap-2 text-xs font-medium text-[var(--color-on-surface-variant)]">
+            Показывать:
+            <select
+              aria-label="Количество ответов ИИ в истории"
+              value={limit}
+              onChange={(e) => setLimit(Number(e.target.value))}
+              className="select-compact"
+            >
+              {AI_HISTORY_LIMITS.map((n) => (
+                <option key={n} value={n}>
+                  {n} последних
+                </option>
+              ))}
+            </select>
+          </label>
+          <button type="button" className={buttonClass} onClick={load} disabled={state.loading}>
+            <ArrowClockwise size={14} aria-hidden="true" /> Обновить
+          </button>
+        </div>
+      </div>
+
+      {state.error && (
+        <div role="alert" className="rounded-lg border-l-4 border-red-500 bg-red-50/70 p-3 text-sm text-red-700">
+          {state.error}
+        </div>
+      )}
+
+      {state.loading && <Spinner />}
+
+      {!state.loading && !state.items.length && !state.error && (
+        <div className="rounded-xl border border-dashed border-[var(--color-outline-variant)] text-[var(--color-on-surface-variant)] text-center py-8 px-4 text-sm">
+          Отправленных ответов от ИИ пока нет. Как только автоответчик опубликует ответы, они появятся здесь.
+        </div>
+      )}
+
+      {!state.loading && state.items.length > 0 && (
+        <div className="space-y-3">
+          {state.items.map((item) => (
+            <AiReplyHistoryCard
+              key={`${item.marketplace}:${item.account_id}:${item.review_id}`}
+              item={item}
+              onUpdated={handleUpdated}
+              onDeleted={handleDeleted}
+            />
+          ))}
+        </div>
+      )}
+    </section>
+  );
+}
+
 // -- auto replies --
 
-function AutoReplies({ summary }) {
+function AutoReplies({ summary, onChanged }) {
   const [settings, setSettings] = useState(null);
   const [message, setMessage] = useState("");
   const [busy, setBusy] = useState(false);
@@ -465,6 +807,7 @@ function AutoReplies({ summary }) {
           «Отзывы» со статусом «С ответом».
         </p>
       </section>
+      <AiReplyHistory onChanged={onChanged} />
     </div>
   );
 }
@@ -646,7 +989,7 @@ export default function Reviews() {
         {TABS.map((t) => <TabButton key={t.id} active={tab === t.id} onClick={() => setTab(t.id)}>{t.label}</TabButton>)}
       </div>
       {tab === "reviews" && <ReviewList summary={summary} onChanged={loadSummary} />}
-      {tab === "auto" && <AutoReplies summary={summary} />}
+      {tab === "auto" && <AutoReplies summary={summary} onChanged={loadSummary} />}
       {tab === "templates" && <Templates />}
     </div>
   );

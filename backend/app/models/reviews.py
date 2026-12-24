@@ -108,3 +108,40 @@ class DraftBody(BaseModel):
 class DraftResult(BaseModel):
     text: str
     source: str
+
+
+class AiReplyHistoryItem(BaseModel):
+    """A published AI-generated reply paired with its product and buyer review."""
+
+    marketplace: str
+    account_id: str
+    review_id: str
+    product_id: str
+    offer_id: str = ""
+    product_name: str = ""
+    image_url: str | None = None
+    rating: int
+    text: str = ""
+    pros: str = ""
+    cons: str = ""
+    has_text: bool
+    user_name: str = ""
+    created_at: datetime
+    reply_text: str
+    reply_source: str
+    replied_at: datetime | None = None
+    edited_by: str = ""
+    can_edit: bool = True
+    can_delete: bool = True
+    delete_unsupported_reason: str = ""
+
+
+class AiReplyHistoryPage(BaseModel):
+    items: list[AiReplyHistoryItem]
+    total: int
+
+
+class DeleteReplyResult(BaseModel):
+    deleted: bool
+    marketplace: str
+    review_id: str

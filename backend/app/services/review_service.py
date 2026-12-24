@@ -9,6 +9,9 @@ from typing import Any
 from app.core.config import Settings
 from app.db.ch import query_dicts
 from app.models.reviews import (
+    AiReplyHistoryItem,
+    AiReplyHistoryPage,
+    DeleteReplyResult,
     DraftResult,
     Review,
     ReviewPage,
@@ -22,14 +25,27 @@ from app.services.marketplace_credentials import connections, scoped_settings
 from app.services.tenancy import account_scope_sql
 from clickhouse_connect.driver import Client
 
-from collectors.reviews import send_reply
+from collectors.reviews import (
+    WB_DELETE_UNSUPPORTED_REASON,
+    send_reply,
+)
+from collectors.reviews import (
+    delete_reply as mp_delete_reply,
+)
+from collectors.reviews import (
+    edit_reply as mp_edit_reply,
+)
 from common.review_store import (
+    AI_REPLY_SOURCES,
     SOURCE_MANUAL,
+    STATUS_DELETED,
+    STATUS_SENT,
     ReviewSettings,
     Template,
     load_settings,
     load_templates,
     new_template_id,
+    next_reply_timestamp,
     record_reply,
     save_settings,
     template_reply,
@@ -42,6 +58,7 @@ _REPLIES = (
     "SELECT marketplace, account_id, review_id,"
     " argMax(text, created_at) AS last_text, argMax(source, created_at) AS last_source,"
     " argMax(status, created_at) AS last_status, argMax(error, created_at) AS last_error,"
+    " argMax(created_by, created_at) AS last_created_by,"
     " max(created_at) AS last_at, countIf(status = 'sent') > 0 AS any_sent,"
     " argMaxIf(text, created_at, status = 'sent') AS sent_text"
     " FROM sys_review_reply WHERE organization_id = {oid:String}"
@@ -61,16 +78,22 @@ _FROM = (
     " ON i.marketplace = r.marketplace AND i.account_id = r.account_id"
     " AND i.product_id = r.product_id"
 )
-_ANSWERED = "(r.is_answered = 1 OR p.any_sent = 1)"
+_ANSWERED = (
+    "((p.last_status != 'deleted' AND (r.is_answered = 1 OR p.any_sent = 1))"
+    " OR (p.last_status = 'deleted' AND r.is_answered = 1 AND r.synced_at > p.last_at))"
+)
 _COLS = (
     "r.marketplace AS marketplace, r.account_id AS account_id, r.review_id AS review_id,"
     " r.product_id AS product_id, r.offer_id AS offer_id, r.product_name AS product_name,"
     " i.image AS image_url, r.rating AS rating, r.text AS text, r.pros AS pros, r.cons AS cons,"
     " r.has_text AS has_text, r.user_name AS user_name, r.photos AS photos,"
     f" r.created_at AS created_at, {_ANSWERED} AS answered,"
-    " if(r.answer_text != '', r.answer_text, p.sent_text) AS answer_text,"
+    " if(p.last_status = 'deleted' AND r.synced_at <= p.last_at, '',"
+    "   if(p.last_status = 'sent' AND p.last_text != '', p.last_text,"
+    "     if(r.answer_text != '', r.answer_text, p.sent_text))) AS answer_text,"
     " p.last_source AS reply_source, p.last_status AS reply_status,"
-    " p.last_error AS reply_error, p.last_at AS replied_at"
+    " p.last_error AS reply_error, p.last_created_by AS reply_created_by,"
+    " p.last_at AS replied_at"
 )
 # LEFT JOIN without join_use_nulls fills a missing reply with the epoch
 _EPOCH_YEAR = 1970
@@ -81,6 +104,10 @@ class ReviewNotFoundError(LookupError):
 
 
 class ReplyFailedError(RuntimeError):
+    pass
+
+
+class ReplyActionUnsupportedError(ValueError):
     pass
 
 
@@ -179,6 +206,47 @@ class ReviewService:
         )
         total = self._ch.query(f"SELECT count(){_FROM}{clause}", parameters=params).result_rows
         return ReviewPage(items=[_review(r) for r in rows], total=int(total[0][0]) if total else 0)
+
+    def list_ai_reply_history(
+        self,
+        *,
+        marketplace: str | None = None,
+        account_id: str | None = None,
+        limit: int = 5,
+        offset: int = 0,
+    ) -> AiReplyHistoryPage:
+        """Published AI replies (auto_ai / auto_llama_cpp), newest reply first."""
+        clause, params = self._where(
+            marketplace=marketplace,
+            account_id=account_id,
+            status="all",
+            has_text=None,
+            rating=None,
+            query=None,
+        )
+        ai_filter = (
+            f"{clause} AND p.last_status = {{sent_st:String}}"
+            " AND p.last_source IN {ai_sources:Array(String)}"
+        )
+        query_params: dict[str, object] = {
+            **params,
+            "sent_st": STATUS_SENT,
+            "ai_sources": list(AI_REPLY_SOURCES),
+        }
+        rows = query_dicts(
+            self._ch,
+            f"SELECT {_COLS}{_FROM}{ai_filter}"
+            " ORDER BY p.last_at DESC LIMIT {lim:UInt32} OFFSET {off:UInt32}",
+            {**query_params, "lim": limit, "off": offset},
+        )
+        total = self._ch.query(
+            f"SELECT count(){_FROM}{ai_filter}",
+            parameters=query_params,
+        ).result_rows
+        return AiReplyHistoryPage(
+            items=[_ai_history_item(r) for r in rows],
+            total=int(total[0][0]) if total else 0,
+        )
 
     def get_review(self, marketplace: str, review_id: str) -> Review:
         clause, params = self._where(
@@ -293,10 +361,99 @@ class ReviewService:
             source=SOURCE_MANUAL,
             error=error,
             created_by=author,
+            created_at=next_reply_timestamp(review.replied_at),
         )
         if error:
             raise ReplyFailedError(error)
         return self.get_review(marketplace, review_id)
+
+    def _actions_enabled(self) -> bool:
+        s = self._settings
+        override = getattr(s, "review_auto_reply_actions_enabled", None)
+        return s.marketplace_actions_enabled if override is None else bool(override)
+
+    def edit_reply(self, marketplace: str, review_id: str, text: str, author: str) -> Review:
+        review = self.get_review(marketplace, review_id)
+        s = self._settings
+        error: str | None = (
+            "Marketplace actions are disabled" if not self._actions_enabled() else None
+        )
+        if error is None:
+            s, snapshots = scoped_settings(self._ch, s, self._org)
+            if not snapshots[marketplace].permits(review.account_id, self._org):
+                error = "Marketplace account is not configured for this review"
+        if error is None:
+            error = mp_edit_reply(
+                marketplace,
+                review_id,
+                text,
+                wb_token=s.wb_feedbacks_token or s.wb_content_token,
+                ozon_client_id=s.ozon_client_id,
+                ozon_api_key=s.ozon_api_key,
+                ym_api_key=s.ym_api_key_reviews or s.ym_api_key,
+                ym_business_id=s.ym_business_id,
+            )
+        if error:
+            raise ReplyFailedError(error)
+        # Preserve AI source when editing an AI-published reply so it stays in AI history.
+        preserved_source = (
+            review.reply_source if review.reply_source in AI_REPLY_SOURCES else SOURCE_MANUAL
+        )
+        record_reply(
+            self._ch,
+            organization_id=self._org,
+            marketplace=marketplace,
+            account_id=review.account_id,
+            review_id=review_id,
+            text=text,
+            source=preserved_source,
+            error="",
+            created_by=author,
+            status=STATUS_SENT,
+            created_at=next_reply_timestamp(review.replied_at),
+        )
+        return self.get_review(marketplace, review_id)
+
+    def delete_reply(self, marketplace: str, review_id: str, author: str) -> DeleteReplyResult:
+        if marketplace == "wb":
+            raise ReplyActionUnsupportedError(WB_DELETE_UNSUPPORTED_REASON)
+        review = self.get_review(marketplace, review_id)
+        s = self._settings
+        error: str | None = (
+            "Marketplace actions are disabled" if not self._actions_enabled() else None
+        )
+        if error is None:
+            s, snapshots = scoped_settings(self._ch, s, self._org)
+            if not snapshots[marketplace].permits(review.account_id, self._org):
+                error = "Marketplace account is not configured for this review"
+        if error is None:
+            error = mp_delete_reply(
+                marketplace,
+                review_id,
+                ozon_client_id=s.ozon_client_id,
+                ozon_api_key=s.ozon_api_key,
+                ym_api_key=s.ym_api_key_reviews or s.ym_api_key,
+                ym_business_id=s.ym_business_id,
+            )
+        if error:
+            raise ReplyFailedError(error)
+        preserved_source = (
+            review.reply_source if review.reply_source in AI_REPLY_SOURCES else SOURCE_MANUAL
+        )
+        record_reply(
+            self._ch,
+            organization_id=self._org,
+            marketplace=marketplace,
+            account_id=review.account_id,
+            review_id=review_id,
+            text="",
+            source=preserved_source,
+            error="",
+            created_by=author,
+            status=STATUS_DELETED,
+            created_at=next_reply_timestamp(review.replied_at),
+        )
+        return DeleteReplyResult(deleted=True, marketplace=marketplace, review_id=review_id)
 
     def draft(self, marketplace: str, review_id: str, source: str) -> DraftResult:
         review = self.get_review(marketplace, review_id)
@@ -413,6 +570,34 @@ def _template_out(t: Template) -> ReviewTemplate:
 
 def _when(value: Any) -> datetime | None:
     return value if isinstance(value, datetime) and value.year > _EPOCH_YEAR else None
+
+
+def _ai_history_item(r: dict[str, Any]) -> AiReplyHistoryItem:
+    marketplace = str(r["marketplace"])
+    can_delete = marketplace != "wb"
+    return AiReplyHistoryItem(
+        marketplace=marketplace,
+        account_id=str(r["account_id"]),
+        review_id=str(r["review_id"]),
+        product_id=str(r["product_id"]),
+        offer_id=str(r.get("offer_id") or ""),
+        product_name=str(r.get("product_name") or ""),
+        image_url=r.get("image_url") or None,
+        rating=int(r["rating"]),
+        text=str(r.get("text") or ""),
+        pros=str(r.get("pros") or ""),
+        cons=str(r.get("cons") or ""),
+        has_text=bool(r["has_text"]),
+        user_name=str(r.get("user_name") or ""),
+        created_at=r["created_at"],
+        reply_text=str(r.get("answer_text") or ""),
+        reply_source=str(r.get("reply_source") or ""),
+        replied_at=_when(r.get("replied_at")),
+        edited_by=str(r.get("reply_created_by") or ""),
+        can_edit=True,
+        can_delete=can_delete,
+        delete_unsupported_reason="" if can_delete else WB_DELETE_UNSUPPORTED_REASON,
+    )
 
 
 def _review(r: dict[str, Any]) -> Review:

@@ -28,9 +28,15 @@ WB_FEEDBACKS_PAUSE_SECONDS = 0.35
 OZON_BASE_URL = "https://api-seller.ozon.ru"
 OZON_REVIEW_LIST_PATH = "/v1/review/list"
 OZON_REVIEW_COMMENT_PATH = "/v1/review/comment/create"
+OZON_REVIEW_COMMENT_LIST_PATH = "/v1/review/comment/list"
+OZON_REVIEW_COMMENT_DELETE_PATH = "/v1/review/comment/delete"
 OZON_REVIEW_PAGE = 100
 OZON_REVIEW_MAX_PAGES = 200
 YM_BASE_URL = "https://api.partner.market.yandex.ru"
+
+WB_DELETE_UNSUPPORTED_REASON = (
+    "Wildberries не позволяет удалять опубликованный ответ через API — можно только отредактировать"
+)
 
 
 def _ts(value: Any) -> datetime:
@@ -90,6 +96,12 @@ class WbFeedbacksClient:
         )
         time.sleep(WB_FEEDBACKS_PAUSE_SECONDS)
 
+    def edit_answer(self, feedback_id: str, text: str) -> None:
+        self._http.patch(
+            WB_FEEDBACK_ANSWER_PATH, headers=self._headers(), json={"id": feedback_id, "text": text}
+        )
+        time.sleep(WB_FEEDBACKS_PAUSE_SECONDS)
+
 
 class OzonReviewsClient:
     def __init__(self, client_id: str, api_key: str) -> None:
@@ -132,6 +144,35 @@ class OzonReviewsClient:
             json={"review_id": review_id, "text": text, "mark_review_as_processed": True},
         )
 
+    def list_comments(self, review_id: str, *, limit: int = 20) -> list[dict[str, Any]]:
+        payload = self._http.post(
+            OZON_REVIEW_COMMENT_LIST_PATH,
+            headers=self._headers(),
+            json={"review_id": review_id, "limit": limit, "sort_dir": "DESC"},
+        )
+        if not isinstance(payload, dict):
+            return []
+        return [c for c in payload.get("comments") or [] if isinstance(c, dict)]
+
+    def latest_owner_comment_id(self, review_id: str) -> str:
+        for item in self.list_comments(review_id):
+            if item.get("is_owner") and item.get("id"):
+                return str(item["id"])
+        return ""
+
+    def delete_comment(self, comment_id: str) -> None:
+        self._http.post(
+            OZON_REVIEW_COMMENT_DELETE_PATH,
+            headers=self._headers(),
+            json={"comment_id": comment_id},
+        )
+
+    def edit_comment(self, review_id: str, text: str) -> None:
+        old_id = self.latest_owner_comment_id(review_id)
+        if old_id:
+            self.delete_comment(old_id)
+        self.comment(review_id, text)
+
 
 class YmReviewsClient:
     def __init__(self, api_key: str, business_id: str) -> None:
@@ -162,6 +203,49 @@ class YmReviewsClient:
             f"/v2/businesses/{self._business_id}/goods-feedback/comments/update",
             headers=self._headers(),
             json={"feedbackId": int(feedback_id), "comment": {"text": text}},
+        )
+
+    def list_comments(self, feedback_id: str) -> list[dict[str, Any]]:
+        payload = self._http.post(
+            f"/v2/businesses/{self._business_id}/goods-feedback/comments",
+            headers=self._headers(),
+            json={"feedbackIds": [int(feedback_id)]},
+        )
+        if not isinstance(payload, dict):
+            return []
+        result = payload.get("result")
+        if not isinstance(result, dict):
+            return []
+        raw = result.get("comments") or []
+        return [c for c in raw if isinstance(c, dict)]
+
+    def latest_shop_comment_id(self, feedback_id: str) -> int | None:
+        for item in self.list_comments(feedback_id):
+            author = item.get("author") or {}
+            author_type = str(author.get("type") or "").upper() if isinstance(author, dict) else ""
+            if author_type == "SHOP" and item.get("id") is not None:
+                return int(item["id"])
+        return None
+
+    def edit_answer(self, feedback_id: str, text: str) -> None:
+        comment_body: dict[str, Any] = {"text": text}
+        comment_id = self.latest_shop_comment_id(feedback_id)
+        if comment_id is not None:
+            comment_body["id"] = comment_id
+        self._http.post(
+            f"/v2/businesses/{self._business_id}/goods-feedback/comments/update",
+            headers=self._headers(),
+            json={"feedbackId": int(feedback_id), "comment": comment_body},
+        )
+
+    def delete_answer(self, feedback_id: str) -> None:
+        comment_id = self.latest_shop_comment_id(feedback_id)
+        if comment_id is None:
+            raise ValueError("Ответ магазина не найден в Яндекс Маркете")
+        self._http.post(
+            f"/v2/businesses/{self._business_id}/goods-feedback/comments/delete",
+            headers=self._headers(),
+            json={"id": comment_id},
         )
 
 
@@ -314,6 +398,74 @@ def send_reply(
                 return "нет ключа Yandex Market Partner API (YM_API_KEY, YM_BUSINESS_ID)"
             with YmReviewsClient(ym_api_key, ym_business_id) as ym:
                 ym.answer(review_id, text)
+        else:
+            return f"площадка {marketplace} не поддерживается"
+    except Exception as exc:
+        return describe_error(exc)
+    return ""
+
+
+def edit_reply(
+    marketplace: str,
+    review_id: str,
+    text: str,
+    *,
+    wb_token: str = "",
+    ozon_client_id: str = "",
+    ozon_api_key: str = "",
+    ym_api_key: str = "",
+    ym_business_id: str = "",
+) -> str:
+    """Edit an already-published reply; returns "" on success or error text."""
+    try:
+        if marketplace == "wb":
+            if not wb_token:
+                return "нет токена WB с категорией «Вопросы и отзывы» (WB_TOKEN_FEEDBACKS)"
+            with WbFeedbacksClient(wb_token) as wb:
+                wb.edit_answer(review_id, text)
+        elif marketplace == "ozon":
+            if not (ozon_client_id and ozon_api_key):
+                return "нет ключа Ozon Seller API (OZON_CLIENT_ID, OZON_API_KEY)"
+            with OzonReviewsClient(ozon_client_id, ozon_api_key) as ozon:
+                ozon.edit_comment(review_id, text)
+        elif marketplace == "ym":
+            if not (ym_api_key and ym_business_id):
+                return "нет ключа Yandex Market Partner API (YM_API_KEY, YM_BUSINESS_ID)"
+            with YmReviewsClient(ym_api_key, ym_business_id) as ym:
+                ym.edit_answer(review_id, text)
+        else:
+            return f"площадка {marketplace} не поддерживается"
+    except Exception as exc:
+        return describe_error(exc)
+    return ""
+
+
+def delete_reply(
+    marketplace: str,
+    review_id: str,
+    *,
+    ozon_client_id: str = "",
+    ozon_api_key: str = "",
+    ym_api_key: str = "",
+    ym_business_id: str = "",
+) -> str:
+    """Delete a published reply on the marketplace; returns "" on success or error text."""
+    try:
+        if marketplace == "wb":
+            return WB_DELETE_UNSUPPORTED_REASON
+        if marketplace == "ozon":
+            if not (ozon_client_id and ozon_api_key):
+                return "нет ключа Ozon Seller API (OZON_CLIENT_ID, OZON_API_KEY)"
+            with OzonReviewsClient(ozon_client_id, ozon_api_key) as ozon:
+                comment_id = ozon.latest_owner_comment_id(review_id)
+                if not comment_id:
+                    return "Ответ продавца не найден на Ozon (возможно, уже удалён)"
+                ozon.delete_comment(comment_id)
+        elif marketplace == "ym":
+            if not (ym_api_key and ym_business_id):
+                return "нет ключа Yandex Market Partner API (YM_API_KEY, YM_BUSINESS_ID)"
+            with YmReviewsClient(ym_api_key, ym_business_id) as ym:
+                ym.delete_answer(review_id)
         else:
             return f"площадка {marketplace} не поддерживается"
     except Exception as exc:

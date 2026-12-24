@@ -5,7 +5,7 @@ from __future__ import annotations
 import random
 import uuid
 from dataclasses import dataclass, field
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from common.reviews import (
@@ -30,6 +30,8 @@ SOURCE_AUTO_LLAMA_CPP = "auto_llama_cpp"
 SOURCE_MANUAL = "manual"
 STATUS_SENT = "sent"
 STATUS_FAILED = "failed"
+STATUS_DELETED = "deleted"
+AI_REPLY_SOURCES = (SOURCE_AUTO_AI, SOURCE_AUTO_LLAMA_CPP)
 
 
 def _now() -> datetime:
@@ -257,7 +259,11 @@ def record_reply(
     source: str,
     error: str,
     created_by: str = "",
+    status: str | None = None,
+    created_at: datetime | None = None,
 ) -> None:
+    resolved_status = status or (STATUS_FAILED if error else STATUS_SENT)
+    ts = (created_at or _now()).replace(microsecond=0)
     ch.insert(
         "sys_review_reply",
         [
@@ -269,10 +275,10 @@ def record_reply(
                 review_id,
                 text,
                 source,
-                STATUS_FAILED if error else STATUS_SENT,
+                resolved_status,
                 error,
                 created_by,
-                _now(),
+                ts,
             ]
         ],
         column_names=[
@@ -289,3 +295,13 @@ def record_reply(
             "created_at",
         ],
     )
+
+
+def next_reply_timestamp(previous: datetime | None) -> datetime:
+    now = _now()
+    if previous is None:
+        return now
+    prev_utc = (
+        previous.astimezone(UTC) if previous.tzinfo is not None else previous.replace(tzinfo=UTC)
+    ).replace(microsecond=0)
+    return now if now > prev_utc else prev_utc + timedelta(seconds=1)
