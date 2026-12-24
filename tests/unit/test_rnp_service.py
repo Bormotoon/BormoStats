@@ -359,9 +359,14 @@ class _FakeRnpClickHouse:
             )
             self.plans[key] = rec
 
+    tax_queries = 0
+
     def query(
         self, sql: str, parameters: dict[str, Any] | None = None, settings: Any = None
     ) -> _FakeResult:
+        if "FROM dim_tax_settings" in sql:
+            self.tax_queries += 1
+            return _FakeResult([], [])
         params = parameters or {}
         if "FROM system.columns" in sql:
             tbl = params.get("tbl", "")
@@ -1012,6 +1017,7 @@ def test_monitoring_and_pulse_four_mode_parity(mode: str) -> None:
     _seed_october_plans(svc)
 
     mon = svc.get_monitoring(as_of_date=date(2026, 10, 10), marketplace=mode)
+    assert ch.tax_queries == 1
     assert mon["marketplace"] == mode
     assert mon["finance_status"] == "complete"
     assert mon["tax_status"] == "disabled"

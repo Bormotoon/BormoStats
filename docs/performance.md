@@ -103,3 +103,11 @@ The API client sends `max_execution_time = CH_QUERY_TIMEOUT_SECONDS` (default 30
 query and uses a slightly longer HTTP read timeout; slow queries fail fast with 5xx instead of
 tying up workers. Latency and errors are exported as
 `backend_clickhouse_query_duration_seconds` / `backend_clickhouse_query_errors_total`.
+
+## RNP monitoring
+
+Each request reuses one tax settings lookup for the organization. The daily
+order, sale, adjustment, advertising and profit rows are grouped once by
+marketplace, account and SKU for the three per-product windows. Account
+totals still use the full dataset. The indexes retain references to rows
+for the lifetime of the request.

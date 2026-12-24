@@ -117,6 +117,7 @@ class RnpService:
     def __init__(self, ch: clickhouse_connect.driver.Client, organization_id: str) -> None:
         self._ch = ch
         self._org = organization_id
+        self._tax_settings = TaxSettingsService(ch, organization_id)
         self._cols_cache: dict[str, set[str]] = {}
 
     # -- ClickHouse query helpers ---------------------------------------------------------
@@ -1409,7 +1410,7 @@ class RnpService:
                         if st == "partial" and finance_status == "missing":
                             finance_status = "partial"
 
-        tax_profiles = TaxSettingsService(self._ch, self._org).resolve_many(accounts)
+        tax_profiles = self._tax_settings.resolve_many(accounts)
         active_profiles = [p for p in tax_profiles.values() if p.is_active]
         tax_enabled = bool(active_profiles)
         tax_status = "estimated" if tax_enabled else "disabled"
@@ -1601,7 +1602,7 @@ class RnpService:
         drr_buyouts = drr_by_buyouts_pct(total_ad, organic_rev)
 
         # Tax calculation via unified TaxSettingsService
-        tax_profiles = TaxSettingsService(self._ch, self._org).resolve_many(accounts)
+        tax_profiles = self._tax_settings.resolve_many(accounts)
         tax_total = 0.0
         for mp, aid in accounts:
             if sku_filter is not None and (mp, aid) != (sku_filter[0], sku_filter[1]):
@@ -1944,24 +1945,36 @@ class RnpService:
             sku_keys.add(k)
 
         catalog = dataset["catalog"]
+        # Keep the original iteration order within each SKU for all three windows.
+        sku_indexes: dict[str, dict[tuple[str, str, str], dict[Any, Any]]] = {}
+        for name in ("orders_sku", "sales_sku", "adj_sku", "ads_sku", "profit_sku"):
+            index = sku_indexes[name] = {}
+            for key, row in dataset[name].items():
+                index.setdefault(key[1:], {})[key] = row
+
         by_sku: list[dict[str, Any]] = []
         for k in sorted(sku_keys):
             mp, aid, pid = k
             cat = catalog.get(k, {})
             sp = sku_plan_map.get(k)
             st_info = stocks_sku.get(k, {})
+            sku_dataset = dataset | {name: idx.get(k, {}) for name, idx in sku_indexes.items()}
             sku_y = self._aggregate_window(
-                dataset=dataset, accounts=accounts, win_from=ref_date, win_to=ref_date, sku_filter=k
+                dataset=sku_dataset,
+                accounts=accounts,
+                win_from=ref_date,
+                win_to=ref_date,
+                sku_filter=k,
             )
             sku_w = self._aggregate_window(
-                dataset=dataset,
+                dataset=sku_dataset,
                 accounts=accounts,
                 win_from=week_start,
                 win_to=ref_date,
                 sku_filter=k,
             )
             sku_m = self._aggregate_window(
-                dataset=dataset,
+                dataset=sku_dataset,
                 accounts=accounts,
                 win_from=month_start,
                 win_to=ref_date,
@@ -2154,7 +2167,7 @@ class RnpService:
             if nd in notes_by_day:
                 notes_by_day[nd].append(n)
 
-        tax_profiles = TaxSettingsService(self._ch, self._org).resolve_many(accounts)
+        tax_profiles = self._tax_settings.resolve_many(accounts)
         catalog = dataset["catalog"]
         stocks_sku = dataset["stocks_sku"]
         stocks_day_sku = dataset["stocks_day_sku"]
