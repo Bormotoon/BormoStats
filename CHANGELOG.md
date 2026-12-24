@@ -8,7 +8,36 @@
 
 ## [Не выпущено]
 
-- Исправлена ошибка HTTP 500 при открытии мониторинга РНП с данными рекламы Яндекс Маркета.
+## [1.8.5] — 2026-12-24
+
+**Релиз стабильности ClickHouse, истории AI-ответов на отзывы, конкурентной аналитики (миграция `0082`) и оптимизации РНП с полным паритетом WB / Ozon / Яндекс Маркет.**
+
+### Добавлено
+
+- **История опубликованных AI-ответов на отзывы с редактированием и удалением (`4e9b363`):**
+  - В раздел **«Отзывы → Автоответы»** (`frontend/src/pages/Reviews.jsx`) добавлена панель `AiReplyHistory` с выбором количества (`5/10/20/50`), миниатюрой и названием товара, отзывом покупателя, опубликованным AI-ответом, inline-редактированием и удалением с подтверждением (для WB кнопка удаления отключена с пояснением, т.к. API WB не поддерживает удаление ответов).
+  - Добавлены API-эндпоинты `GET /api/v1/reviews/ai-history`, `PUT /api/v1/reviews/{marketplace}/{review_id}/reply` и `DELETE /api/v1/reviews/{marketplace}/{review_id}/reply` (WB `PATCH /api/v1/feedbacks/answer`, Ozon delete+recreate / `/v1/review/comment/delete`, ЯМ `goods-feedback/comments` update / delete; `422` для удаления на WB).
+  - В `common/review_store.py` добавлены `STATUS_DELETED`, `AI_REPLY_SOURCES` и монотонный `next_reply_timestamp` для корректной победы правок/удалений в `argMax` внутри одной секунды. Покрыто тестами `tests/unit/test_reviews_ai_history_and_actions.py` (WB, Ozon, ЯМ, смешанный режим).
+- **Конкурентная аналитика, семантика цен, наблюдаемость обхода и паритет Chrome-расширения (`b5a816a`, `1359bb7`):**
+  - Перенесены примитивы публичного парсинга и детерминированной аналитики для `wb`, `ozon`, `ym` и смешанного режима: единая таксономия ошибок `CompetitorErrorCode` (`rate_limited`, `timeout`, `transport_down`, `parser_drift`, `challenge_required`, `empty_product_shell`, `not_found`, `bad_request`, вкл. WB 498), защита от цен-ловушек (`collectors/competitor/coercion.py`), `PolitePacer` с feature-флагами `COMPETITOR_PARSING_ENABLED` и `COMPETITOR_CRAWL_LOGGING_ENABLED`, опциональный `curl_cffi` (`requirements-competitor-parsing.txt`).
+  - Разделение цен кошельков и карт (`wb_wallet`, `ozon_card`, `yandex_pay`), обновлённые парсеры WB (`/cards/v4/detail`, `/exactmatch/ru/common/v9/search`, `basket_for_sku`, `decode_mojibake`), Ozon (`dweb_client`, zero-PII `parse_ozon_reviews`) и ЯМ (SSR `<noframes data-apiary='patch'>`, `OK_ZONE`, JSON-LD fallback, детектор SmartCaptcha), zero-PII классификатор сигналов отзывов (`review_signals.py`) и детектор фейковых скидок/выбросов цен (`price_signals.py`).
+  - Новые API-эндпоинты наблюдаемости: `GET /api/v1/competitors/crawl-stats`, `/api/v1/competitors/crawl-logs`, `/api/v1/competitors/review-signals`, а также расширение оверлея `/api/v1/plugin` полями `price_wallet_rub`, `price_wallet_kind`, `source_tier` и флагами `fake_discount`.
+  - В `browser_extension/{content,background}.js` и `/api/v1/extension` добавлен decoy-safe сбор цен с разделением `wb_wallet` / `ozon_card` / `yandex_pay`, отображение бейджей и зеркалирование в `raw_competitor_prices` (`source_tier='browser_extension'`) и таблицы наблюдаемости.
+
+### Улучшено
+
+- **PR #142 — оптимизация мониторинга РНП (`a61ecea`):** спасибо внешнему контрибьютору [@zap-ai-ru](https://github.com/zap-ai-ru) — в `RnpService` переиспользуется один `TaxSettingsService` в пределах запроса (вместо повторного чтения `dim_tax_settings` на каждый SKU и период), а дневные строки (`orders_sku`, `sales_sku`, `adj_sku`, `ads_sku`, `profit_sku`) индексируются один раз по `(marketplace, account_id, product_id)` с сохранением порядка и полным паритетом всех 4 режимов (`wb`, `ozon`, `ym`, `all`). Обновлена документация `docs/performance.md`.
+
+### Исправлено
+
+- **PR #141 — коллизия псевдонима агрегации ClickHouse в рекламе ЯМ в РНП (`244ea5e`):** спасибо внешнему контрибьютору [@zap-ai-ru](https://github.com/zap-ai-ru) — переименован псевдоним `max(market_sku) AS mapped_sku` в `RnpService`, устраняя `HTTP 500` / `ILLEGAL_AGGREGATION (184)` на ClickHouse 26.x при выборе Яндекс Маркета или всех площадок.
+- **Защита ClickHouse от OOM (`Code 241 MEMORY_LIMIT_EXCEEDED`, `293b16a`):** добавлены `infra/docker/clickhouse/config.d/memory.xml` (лимиты кэшей `mark_cache_size=256 MiB`, `index_mark_cache_size=64 MiB`, `uncompressed_cache_size=64 MiB`, `max_server_memory_usage_to_ram_ratio=0.85`, отключение тяжёлых диагностических `*_log` и TTL `query_log` 3 дня) и `infra/docker/clickhouse/users.d/memory.xml` (spill-to-disk `512 MiB`, `do_not_merge_across_partitions_select_final=1`, `join_algorithm=auto`); дефолт `CLICKHOUSE_MEMORY_LIMIT` увеличен с `2g` до `4g` (`reservation 1g`) в `docker-compose.yml` и `.env*.example`; добавлены тесты `tests/unit/test_clickhouse_memory_config.py`.
+- **HTTP 500 на `/api/v1/sales/monthly`, `ILLEGAL_AGGREGATION` в экономике и диагностика 500-ошибок (`c8c98bd`):** в `sales_monthly.sql` убрана коллизия `%Y-%m` с Python pyformat (`substring(toString(toStartOfMonth(s.day)), 1, 7)` для всех площадок); в `article_economics_service.py` переименован `max(market_sku) AS mapped_market_sku`; в `logging.py` добавлен `format_exc_info` для полных трейсбеков в JSON-логах, а `unhandled_exception_handler` обогащён `request_id`, `route`, `exception_type` и маскированными `query_params`; зарегистрирован роутер `competitor_observability`; добавлен сьют `tests/unit/test_http500_fixes_and_logging.py`.
+- **Автообучение `partnerId` ЯМ из финансов и человекочитаемые статусы синхронизации (`7eec6e2`):** `_load_ym_partner_directory` дообучает маппинг `partnerId → account_id` из однозначных верифицированных строк `raw_ym_finance FINAL` (не перезаписывая явный `YM_PARTNER_MAP` и `raw_ym_campaigns`); в `SyncService` добавлены `SYNC_REASON_LABELS_RU` и `_humanize_sync_error` для кодов ошибок WB, Ozon и ЯМ с сохранением машиночитаемых полей. Покрыто тестами `test_ym_partner_directory_learning.py` и `test_sync_error_humanization.py`.
+
+### Миграции
+
+- `0082_competitor_price_semantics_and_quality.sql` (+ rollback `rollbacks/0082_competitor_price_semantics_and_quality.sql`): добавлены колонки `price_wallet_rub`, `price_wallet_kind`, `source_tier` в `raw_competitor_prices` и `mrt_competitor_daily`; созданы таблицы `raw_competitor_crawl_runs` (TTL 90d) и `raw_competitor_crawl_logs` (TTL 30d).
 
 ## [1.8.2] — 2026-12-23
 

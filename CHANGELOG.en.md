@@ -7,7 +7,36 @@ All notable changes to this project are documented here. The project follows
 
 ## [Unreleased]
 
-- Fixed HTTP 500 in RNP monitoring when loading Yandex Market advertising data.
+## [1.8.5] — 2026-12-24
+
+**ClickHouse OOM hardening, published AI review reply history (edit/delete), competitor price semantics & crawl observability (migration `0082`), and RNP monitoring optimization with full WB / Ozon / Yandex Market parity.**
+
+### Added
+
+- **Published AI review reply history with edit & delete across WB, Ozon, and YM (`4e9b363`):**
+  - Added `AiReplyHistory` panel inside **Reviews → Auto-Replies** (`frontend/src/pages/Reviews.jsx`) with count selector (`5/10/20/50`), product thumbnail & title, buyer review, published AI reply, inline editing, and confirmation delete (disabled with explanatory tooltip on WB since WB API does not support deleting replies).
+  - Added backend endpoints `GET /api/v1/reviews/ai-history`, `PUT /api/v1/reviews/{marketplace}/{review_id}/reply`, and `DELETE /api/v1/reviews/{marketplace}/{review_id}/reply` (WB `PATCH /api/v1/feedbacks/answer`, Ozon delete+recreate / `/v1/review/comment/delete`, YM `goods-feedback/comments` update / delete; `422` for WB deletion).
+  - Extended `common/review_store.py` with `STATUS_DELETED`, `AI_REPLY_SOURCES`, and monotonic `next_reply_timestamp` so same-second edits/deletes win in `argMax`. Covered by `tests/unit/test_reviews_ai_history_and_actions.py` (WB, Ozon, YM, mixed).
+- **Competitor price semantics, error taxonomy, crawl observability & Chrome extension parity (`b5a816a`, `1359bb7`):**
+  - Ported public-parsing primitives and deterministic analytics with full `wb`, `ozon`, `ym`, and mixed parity: unified `CompetitorErrorCode` (`rate_limited`, `timeout`, `transport_down`, `parser_drift`, `challenge_required`, `empty_product_shell`, `not_found`, `bad_request`, incl. WB 498), decoy-guarded price coercion (`collectors/competitor/coercion.py`), `PolitePacer` with opt-in `COMPETITOR_PARSING_ENABLED` and `COMPETITOR_CRAWL_LOGGING_ENABLED` feature flags, and optional `curl_cffi` (`requirements-competitor-parsing.txt`).
+  - Added wallet/card price separation (`wb_wallet`, `ozon_card`, `yandex_pay`), updated WB (`/cards/v4/detail`, `/exactmatch/ru/common/v9/search`, `basket_for_sku`, `decode_mojibake`), Ozon (`dweb_client`, zero-PII `parse_ozon_reviews`), and YM (SSR `<noframes data-apiary='patch'>`, `OK_ZONE`, JSON-LD fallback, SmartCaptcha detection) parsers, zero-PII Russian review signal classifier (`review_signals.py`), and fake-discount / price-outlier detector (`price_signals.py`).
+  - Added crawl observability API endpoints (`GET /api/v1/competitors/crawl-stats`, `/api/v1/competitors/crawl-logs`, `/api/v1/competitors/review-signals`) and enriched `/api/v1/plugin` overlay with `price_wallet_rub`, `price_wallet_kind`, `source_tier`, and `fake_discount` flags.
+  - Updated `browser_extension/{content,background}.js` and `/api/v1/extension` with decoy-guarded DOM extraction (`wb_wallet` / `ozon_card` / `yandex_pay`), badge rendering, and mirroring into `raw_competitor_prices` (`source_tier='browser_extension'`) and crawl observability tables.
+
+### Improved
+
+- **PR #142 — RNP monitoring optimization (`a61ecea`):** thanks to external contributor [@zap-ai-ru](https://github.com/zap-ai-ru) — `RnpService` now reuses a single `TaxSettingsService` per request and indexes daily rows (`orders_sku`, `sales_sku`, `adj_sku`, `ads_sku`, `profit_sku`) once by `(marketplace, account_id, product_id)` while preserving iteration order, account totals, and 4-mode parity (`wb`, `ozon`, `ym`, `all`). Documented in `docs/performance.md`.
+
+### Fixed
+
+- **PR #141 — ClickHouse aggregate alias collision in YM ads for RNP (`244ea5e`):** thanks to external contributor [@zap-ai-ru](https://github.com/zap-ai-ru) — renamed `max(market_sku) AS mapped_sku` in `RnpService`, resolving `HTTP 500` / `ILLEGAL_AGGREGATION (184)` on ClickHouse 26.x when querying Yandex Market or all marketplaces.
+- **ClickHouse OOM protection (`Code 241 MEMORY_LIMIT_EXCEEDED`, `293b16a`):** added `infra/docker/clickhouse/config.d/memory.xml` (bounded caches `mark_cache_size=256 MiB`, `index_mark_cache_size=64 MiB`, `uncompressed_cache_size=64 MiB`, `max_server_memory_usage_to_ram_ratio=0.85`, disabled high-overhead diagnostic `*_log` tables, 3-day `query_log` TTL) and `infra/docker/clickhouse/users.d/memory.xml` (512 MiB spill-to-disk, `do_not_merge_across_partitions_select_final=1`, `join_algorithm=auto`); raised default `CLICKHOUSE_MEMORY_LIMIT` from `2g` to `4g` (`reservation 1g`) in `docker-compose.yml` and `.env*.example`; added `tests/unit/test_clickhouse_memory_config.py`.
+- **HTTP 500 on `/api/v1/sales/monthly`, `ILLEGAL_AGGREGATION` in economics & 500 log diagnostics (`c8c98bd`):** replaced bare `%Y-%m` in `sales_monthly.sql` with `substring(toString(toStartOfMonth(s.day)), 1, 7)` to avoid Python pyformat collision across all marketplaces; renamed `max(market_sku) AS mapped_market_sku` in `article_economics_service.py`; added `structlog.processors.format_exc_info` in `logging.py` and enriched `unhandled_exception_handler` with `request_id`, `route`, `exception_type`, and redacted `query_params`; registered `competitor_observability` router; added `tests/unit/test_http500_fixes_and_logging.py`.
+- **Auto-learn verified YM `partnerId` from finance & humanize sync status reasons (`7eec6e2`):** `_load_ym_partner_directory` enriches unambiguous `partnerId → account_id` mappings from verified `raw_ym_finance FINAL` rows (never overriding explicit `YM_PARTNER_MAP` or `raw_ym_campaigns`); added `SYNC_REASON_LABELS_RU` and `_humanize_sync_error` in `SyncService` across WB, Ozon, and YM while preserving machine-readable reason codes. Covered by `test_ym_partner_directory_learning.py` and `test_sync_error_humanization.py`.
+
+### Migrations
+
+- `0082_competitor_price_semantics_and_quality.sql` (+ rollback `rollbacks/0082_competitor_price_semantics_and_quality.sql`): added `price_wallet_rub`, `price_wallet_kind`, and `source_tier` columns to `raw_competitor_prices` and `mrt_competitor_daily`; created `raw_competitor_crawl_runs` (TTL 90d) and `raw_competitor_crawl_logs` (TTL 30d).
 
 ## [1.8.2] — 2026-12-23
 

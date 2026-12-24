@@ -79,7 +79,7 @@ REST API, BI-дашборды и уведомления в Telegram. А ещё �
 - **Экономика по артикулам v2 (`/#/economics`)**: потоковый $O(N + S)$ движок, до **95 раскрывающихся колонок**, детализация до операции (`operations` drilldown), режим признания (`По операциям` / `По доставке`), продажи РФ и выкупы ЕАЭС/СНГ, привязанная к SKU реклама, строка «Расходы без привязки», налог по реализации, операционная и чистая прибыль, ROI, ABC и многолистовой XLSX-экспорт с листом `Operations`
 - **Универсальная воронка и когорты SKU (`/#/funnel`)**: 50+ метрик трафика, авто/CPC рекламы, оборачиваемости, 90-дневной выкупаемости и прогноза юнит-экономики когорты заказа + ручной дозагруз отчётов воронки из `.xlsx`/`.csv`
 - **Финансы и историческая оценка остатков (`as_of`)**: балансы кабинетов и ежедневные начисления с точной разбивкой (комиссия, эквайринг, логистика, обратная логистика, хранение, приёмка, штрафы, выплаты); оценка себестоимости складских остатков на любую дату (`as_of`)
-- **Дневной и месячный P&L + Налоги (`/#/pnl`, `/#/taxes`, `/#/sales-monthly`)**: календарное распределение датированных и месячных косвенных расходов, учёт факторинга Ozon, расчёт налога по отчётам реализации (`Подтверждён` по закрытым актам / `Оценка` по открытым дням), калькулятор УСН 6% + 1% свыше 300 тыс. ₽ и сводка продаж по месяцам за период до 730 дней
+- **Дневной и месячный P&L + Налоги (`/#/pnl`, `/#/taxes`, `/#/sales-monthly`)**: календарное распределение датированных и месячных косвенных расходов, настройки налогообложения на уровне каждого кабинета (`dim_tax_settings`: УСН Доходы / Доходы − Расходы / ОСНО / НДС для WB, Ozon и ЯМ), учёт факторинга Ozon, расчёт налога по отчётам реализации (`Подтверждён` по закрытым актам / `Оценка` по открытым дням), калькулятор УСН 6% + 1% свыше 300 тыс. ₽ и сводка продаж по месяцам за период до 730 дней
 - **Операционный РНП и План-Факт (`/#/rnp`)**: месячные планы по марже, среднему чеку, выкупу и ДРР, мониторинг темпа выполнения месяца (Pacing) с динамическим пересчётом остатка, ежедневная матрица РНП по SKU (ДРР по заказам и по выкупам), журнал гипотез и заметок на графиках, внешняя реклама и самовыкупы по SKU, 4-листовой экспорт в Excel
 - **Двойной ABC/XYZ-анализ (`/#/abc-xyz`)**: матрица **Выручка × Маржа** (с маркером убыточности `D`), стоимость остатков, `ROI`, `GMROI`, оборачиваемость, экспорт в `.xlsx` и **KPI за 30 дней**
 - **Сравнение воронок «До / После» (`/#/funnel`)**: дельта по всем шагам воронки между двумя произвольными периодами с привязкой заметок и гипотез
@@ -100,7 +100,7 @@ REST API, BI-дашборды и уведомления в Telegram. А ещё �
   - **Поведение без продаж**: удержание желаемой цены как цены продавца (`seller_price`) или по медиане кабинета (`account_median`) до первой продажи
   - **Проверка документов WB**: предупреждает о карточках WB без галочки «Документы, подтверждающие безопасность, не требуются»
 - **Умный Автобиддер v2 (`/#/bidder`)**: алгоритмическое управление ставками для **WB** (CPM + поисковые кластеры/авто-минусация `FULL/PFO/GAP`), **Ozon** (Ozon Performance CPC/CPM и бюджет) и **Яндекс Маркета** (% буста) — контроллер `DRR → CPO` от фактического чека и юнит-экономики, адаптивные окна + байесовское сглаживание CTR/CR, связка с РНП-планом, расписание `7×24`, дежурная ставка, защита остатков, режим `A/B Hold`, позиционные стратегии на данных расширения и объяснимый журнал решений (`fct_bidder_decisions`)
-- **Работа с отзывами (`/#/reviews`)**: неотвеченные отзывы с WB, Ozon и Я.Маркета, черновики ответов от ИИ / локального `llama.cpp`, шаблоны по оценкам (`{имя}`, `{товар}`) и опциональные автоответы по оценке (1–5) и тексту комментария
+- **Работа с отзывами (`/#/reviews`)**: неотвеченные отзывы с WB, Ozon и Я.Маркета, черновики ответов от ИИ / локального `llama.cpp`, шаблоны по оценкам (`{имя}`, `{товар}`), опциональные автоответы по оценке (1–5) и тексту комментария, а также **история опубликованных AI-ответов** с inline-редактированием (WB, Ozon, ЯМ) и удалением (Ozon, ЯМ)
 - **Задачи дня и YAML-правила**: ежедневный поиск аномалий (низкая оборачиваемость, высокий ДРР, залежавшийся товар) → список задач на дашборде и утренний дайджест в Telegram (без `eval`)
 
 </td>
@@ -111,13 +111,13 @@ REST API, BI-дашборды и уведомления в Telegram. А ещё �
 ### 🗄️ Платформа данных и интеграции
 
 - **Инкрементальные коллекторы** с водяными знаками (`sys_watermarks`), экспоненциальными ретраями, circuit breaker, возобновляемым backfill при лимитах API (`HTTP 429`/`420`), настройками синхронизации по кабинетам и маскированием секретов в выделенных очередях Celery (`wb`, `ozon`, `ym`)
-- **Трёхслойное хранилище ClickHouse**: `raw_*` → `stg_*` → `mrt_*` (78 версионированных миграций с проверенными rollback-скриптами)
+- **Трёхслойное хранилище ClickHouse**: `raw_*` → `stg_*` → `mrt_*` (82 версионированных миграции с проверенными rollback-скриптами, ограниченными кэшами, spill-to-disk и дефолтным лимитом памяти `4g`)
 - **Git-подобное хранилище истории (`/#/history`)**: неизменяемый архив (`hist_objects`, `hist_commits`, `hist_refs`, `hist_changes`) каждого снимка карточки и каждой загруженной строки отчёта — можно посмотреть состояние любой карточки или таблицы на любую минуту по Москве
 - **PIM (`/#/pim`)**: единый каталог товаров, бренды, категории, inline-редактирование и ИИ-генератор SEO-описаний для WB, Ozon и Я.Маркета
 - **Самодостаточный Docker-appliance**: запуск без Python/Node.js на хосте, автоматический init-контейнер `migrator`, безопасное обновление `make upgrade` с предрелизным бэкапом и TTL системных таблиц
 - **Двусторонняя интеграция с BormoSklad (`BormoBridge v1`)**: событийная передача FIFO/AVCO-себестоимости и OPEX, зеркалирование FBO-остатков, автовыгрузка отчётов реализации по расписанию, PIM-каталог, 1-клик черновики закупок и пакетное FBS-делегирование
 - **Интеграции (`/#/integrations`)**: единый эндпоинт выгрузки остатков (`POST /api/v1/integrations/stock/update`) для 1С / МойСклад (с поддержкой режимов `grouped` и `partner` складов Я.Маркета) и вебхуки с HMAC-подписью
-- **Браузерное расширение v1.4.0**: клиентский оверлей цен конкурентов и раздельных органических/рекламных позиций в выдаче WB, Ozon и Яндекс Маркета (питает позиционные стратегии Автобиддера v2)
+- **Браузерное расширение v1.4.0 и аналитика конкурентов**: клиентский оверлей цен конкурентов с разделением кошельков/карт (`wb_wallet` / `ozon_card` / `yandex_pay`), флагами фейковых скидок и раздельных органических/рекламных позиций в выдаче WB, Ozon и Яндекс Маркета, плюс opt-in наблюдаемость обхода и детерминированный анализ сигналов отзывов
 - **Metabase**: произвольные SQL-запросы и собственные дашборды под read-only пользователем
 
 </td>
@@ -321,7 +321,7 @@ BormoStats/
 ├── workers/            Celery: расписание, задачи, SQL-трансформации и витрины
 ├── collectors/         Клиенты API WB, Ozon, Яндекс Маркета и конкурентов, парсеры, ретраи и circuit breaker
 ├── common/             Общие модули: движок юнит-экономики, расчёт налога P&L, классификация финансов, парсер XLSX
-├── warehouse/          Миграции ClickHouse (0001–0078 с откатами) и эталонный DDL
+├── warehouse/          Миграции ClickHouse (0001–0082 с откатами) и эталонный DDL
 ├── frontend/           React 19 SPA, E2E-тесты Playwright, модульные тесты, генератор скриншотов README
 ├── automation/         Движок правил на YAML и действия в Telegram
 ├── browser_extension/  Оверлей с аналитикой конкурентов и позиций на страницах WB, Ozon и Яндекс Маркета
@@ -373,19 +373,19 @@ curl -k -H "X-API-Key: $BORMOSTATS_KEY" \
 |---|---|
 | Юнит-экономика v2 | `GET /economics` *(до 95 показателей по WB, Ozon и Я.Маркету; роль Manager+)*, `/economics/operations` *(детализация операций)*, `/economics/export.xlsx` |
 | РНП, гипотезы и корректировки | `/rnp/plans`, `/rnp/copy-previous`, `/rnp/autofill`, `/rnp/monitoring`, `/rnp/pulse`, `/rnp/export.xlsx`; `/notes`, `/notes/timeline`; `/adjustments` *(внешняя реклама и самовыкупы)* |
-| Аналитика и реклама | `GET /sales/daily`, `/sales/monthly`, `/funnel/daily`, `/funnel/compare` *(До/После)*, `/ads/daily`, `/ads/overview`, `/ads/export.xlsx`, `/stocks/current` *(поддержка `as_of` и `fulfillment_model`)*, `/kpis`, `/abc-xyz`, `/abc-xyz/export.xlsx`, `/freshness` |
+| Аналитика и реклама | `GET /dashboard/summary`, `/sales/daily`, `/sales/monthly`, `/funnel/daily`, `/funnel/compare` *(До/После)*, `/ads/daily`, `/ads/overview`, `/ads/export.xlsx`, `/stocks/current` *(поддержка `as_of` и `fulfillment_model`)*, `/kpis`, `/abc-xyz`, `/abc-xyz/export.xlsx`, `/freshness` |
 | Когортная воронка и импорт | `GET /funnel/ozon`, `/funnel/ozon/related`, `/funnel/ozon/finance`; `POST /funnel/ozon/import` *(поддерживает `wb`, `ozon`, `ym`)* |
-| Финансы и P&L | `GET /finance/daily` *(с поддержкой `as_of`)*, `/finance/balance`, `/pnl`, `/pnl/daily`, `/pnl/expenses` (`GET`/`POST`/`DELETE`) |
+| Финансы, P&L и налоги | `GET /finance/daily` *(с поддержкой `as_of`)*, `/finance/balance`, `/pnl`, `/pnl/daily`, `/pnl/expenses` (`GET`/`POST`/`DELETE`), `/tax-settings` (`GET`/`PUT`/`DELETE`) |
 | Финдиректор *(Owner/Admin)* | `/supplies/settings`, `/supplies/batches`, `/supplies/export.xlsx`; `/cashflow/accounts`, `/cashflow/monthly`, `/cashflow/operations`, `/cashflow/calendar`, `/cashflow/loans`, `/cashflow/export.xlsx`; `/balance`, `/balance/snapshot`, `/balance/history`, `/balance/export.xlsx` |
 | Цены | `GET /pricing/breakdown`, `/pricing/compare`, `/pricing/status`, `/pricing/wb-documents`; `PUT /pricing/target/{mp}/{offer}`; `POST /pricing/targets/import`, `/pricing/targets/keep`, `/pricing/costs/import` |
 | Репрайсер и Биддер v2 | `/repricer/rules`, `/repricer/breakeven`, `/bidder/campaigns`, `/bidder/rules`, `/bidder/rules/{id}/simulate`, `/bidder/clusters`, `/bidder/decisions`, `/{bidder,repricer}/actions` |
-| Отзывы | `GET /reviews`, `/reviews/summary`; `POST /reviews/{mp}/{id}/draft`, `/reviews/{mp}/{id}/reply`; `/reviews/templates`, `/reviews/settings` |
+| Отзывы | `GET /reviews`, `/reviews/summary`, `/reviews/ai-history`; `POST /reviews/{mp}/{id}/draft`, `POST`/`PUT`/`DELETE /reviews/{mp}/{id}/reply`; `/reviews/templates`, `/reviews/settings` |
 | История | `GET /history/repos`, `/history/state`, `/history/commits`, `/history/snapshot`, `/history/changes` |
 | Инсайты | `GET /insights/tasks`, `PATCH /insights/tasks/{id}` |
 | PIM | `/pim/products`, `PATCH /pim/products/{mp}/{account}/{product}`, `/pim/brands`, `/pim/categories`, `POST /pim/products/generate-description` |
 | BormoBridge (BormoSklad) | `/bridge/status`, `/bridge/connect`, `/bridge/pairing-code`, `/bridge/ping`, `/bridge/sync-now`, `/bridge/unmatched-skus`, `/bridge/catalog-cards`, `/bridge/erp-drafts` |
 | Интеграции | `GET /integrations/stock/config`, `POST /integrations/stock/update`; `/integrations/subscriptions` (CRUD, ротация секрета, тест); `/integrations/logs` |
-| Браузерное расширение | `POST /extension/competitor-price`, `POST /extension/positions`, `GET /extension/keywords` |
+| Браузерное расширение и конкуренты | `POST /extension/competitor-price`, `POST /extension/positions`, `GET /extension/keywords`; `GET /competitors/crawl-stats`, `/competitors/crawl-logs`, `/competitors/review-signals` |
 | Выгрузки | `POST /exports`, `GET /exports/{id}`, `/exports/{id}/download` |
 | Пользователи и организации | `POST /auth/login`, `/auth/logout`, `/auth/password`; `GET /users/me`, `PUT /users/me/organization`; `/users`, `/users/{id}/rotate-key`, `/revoke-key`; `/organizations`, `/accounts` |
 | Админ *(мастер-ключ)* | `GET /admin/watermarks`, `/admin/task-runs`; `POST /admin/backfill`, `/admin/transforms/*`, `/admin/marts/*`, `/admin/maintenance/*` |
@@ -426,6 +426,7 @@ curl -k -H "X-API-Key: $BORMOSTATS_KEY" \
 | `AI_API_URL`, `AI_API_KEY`, `AI_MODEL` | Любой OpenAI-совместимый API для генерации SEO-описаний и ответов на отзывы |
 | `LLAMA_CPP_URL`, `LLAMA_CPP_API_KEY`, `LLAMA_CPP_MODEL`, `LLAMA_CPP_TIMEOUT_SECONDS` | Локальный или self-hosted сервер `llama.cpp` (`/v1/chat/completions`, ключ опционален) для автоответов на отзывы по оценке и комментарию |
 | `COMPETITOR_TRACKED_NM_IDS`, `COMPETITOR_TRACKED_OZON_IDS`, `COMPETITOR_TRACKED_KEYWORDS` | Необязательное отслеживание конкурентов |
+| `COMPETITOR_PARSING_ENABLED`, `COMPETITOR_CRAWL_LOGGING_ENABLED` | Opt-in включение публичного парсинга конкурентов и подробного логирования обхода (по умолчанию `false`) |
 | `MARKETPLACE_ACTIONS_ENABLED` | Глобальный выключатель боевых изменений ставок, цен и автоответов (по умолчанию `false`) |
 | `REVIEW_AUTO_REPLY_ACTIONS_ENABLED` | Отдельный выключатель автоответов на отзывы через `llama.cpp` (по умолчанию `false`) |
 | `HISTORY_ENABLED` | Архив всех изменений карточек и загруженных строк в `hist_*` (по умолчанию `true`) |
@@ -445,6 +446,7 @@ curl -k -H "X-API-Key: $BORMOSTATS_KEY" \
 | `QUERY_CACHE_TTL_SECONDS` | TTL кэша аналитических запросов в Redis (`0` отключает) | `300` |
 | `CH_RO_USER`, `CH_RO_PASSWORD` | Read-only пользователь ClickHouse для Metabase | — |
 | `CH_QUERY_TIMEOUT_SECONDS` | Серверный лимит времени запросов API | `30` |
+| `CLICKHOUSE_MEMORY_LIMIT` | Лимит RAM контейнера ClickHouse (с ограниченными кэшами и spill-to-disk) | `4g` |
 | `WORKER_CONCURRENCY`, `WORKER_QUEUES` | Размер воркера и его очереди (`etl,wb,ozon,ym,…`) | `4` / все |
 | `BACKUP_DIR`, `BACKUP_RETENTION_DAYS`, `BACKUP_GPG_RECIPIENT` | Настройки `make backup` | `./backups` / `14` / — |
 
@@ -486,7 +488,7 @@ make init ENV=dev
 make lint            # Ruff check
 make format-check    # Ruff format check
 make typecheck       # MyPy, строгий режим (backend, workers, collectors, automation, warehouse, scripts, common)
-make migrate-verify  # Проверка манифеста миграций и rollback-скриптов ClickHouse (0001–0078)
+make migrate-verify  # Проверка манифеста миграций и rollback-скриптов ClickHouse (0001–0082)
 make test            # pytest: 800+ модульных, воркерных и интеграционных тестов с ClickHouse/Redis
 make check-frontend  # npm ci + npm audit + продакшен-сборка интерфейса
 cd frontend && npm test           # Модульные тесты фронтенда (node --test)

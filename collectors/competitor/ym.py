@@ -150,9 +150,7 @@ def _parse_zone_snippets(
 
         raw_rating = payload.get("rating")
         if isinstance(raw_rating, dict):
-            rating_val = float(
-                raw_rating.get("value") or raw_rating.get("ratingValue") or 0.0
-            )
+            rating_val = float(raw_rating.get("value") or raw_rating.get("ratingValue") or 0.0)
             review_cnt = int(
                 raw_rating.get("count")
                 or raw_rating.get("ratingCount")
@@ -160,9 +158,15 @@ def _parse_zone_snippets(
                 or 0
             )
         else:
-            rating_val = float(raw_rating or 0.0) if isinstance(raw_rating, (int, float, str)) else 0.0
+            rating_val = (
+                float(raw_rating or 0.0) if isinstance(raw_rating, (int, float, str)) else 0.0
+            )
             raw_rev = payload.get("reviewsCount") or 0
-            review_cnt = int(raw_rev) if isinstance(raw_rev, (int, float, str)) and str(raw_rev).isdigit() else 0
+            review_cnt = (
+                int(raw_rev)
+                if isinstance(raw_rev, (int, float, str)) and str(raw_rev).isdigit()
+                else 0
+            )
 
         encoded = json.dumps(payload, ensure_ascii=False)
         products_out.append(

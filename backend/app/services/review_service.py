@@ -361,7 +361,7 @@ class ReviewService:
             source=SOURCE_MANUAL,
             error=error,
             created_by=author,
-            created_at=next_reply_timestamp(review.replied_at),
+            created_at=next_reply_timestamp(getattr(review, "replied_at", None)),
         )
         if error:
             raise ReplyFailedError(error)
@@ -410,7 +410,7 @@ class ReviewService:
             error="",
             created_by=author,
             status=STATUS_SENT,
-            created_at=next_reply_timestamp(review.replied_at),
+            created_at=next_reply_timestamp(getattr(review, "replied_at", None)),
         )
         return self.get_review(marketplace, review_id)
 
@@ -451,7 +451,7 @@ class ReviewService:
             error="",
             created_by=author,
             status=STATUS_DELETED,
-            created_at=next_reply_timestamp(review.replied_at),
+            created_at=next_reply_timestamp(getattr(review, "replied_at", None)),
         )
         return DeleteReplyResult(deleted=True, marketplace=marketplace, review_id=review_id)
 
