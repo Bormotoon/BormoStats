@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import contextlib
+import math
+import os
 import uuid
 from collections import defaultdict
 from datetime import UTC, date, datetime
@@ -258,6 +260,54 @@ class SyncService:
         self._settings = settings
         self._org = organization_id
         self._redis = redis_client
+
+    def _ym_quotas(self, account_id: str | None) -> dict[str, dict[str, int | None]]:
+        """Read existing generation deadlines. Never reserve a slot or contact Market."""
+        from app.services.marketplace_credentials import connections
+
+        try:
+            conn = connections(self._ch, self._settings)["ym"]
+            if not conn.account_ids or not conn.permits(
+                account_id or conn.account_ids[0], self._org
+            ):
+                return {}
+            business = conn.value("YM_BUSINESS_ID")
+            if not business or not business.isdigit():
+                return {}
+            tier = os.getenv("YM_TARIFF_TIER") or os.getenv("YM_SUBSCRIPTION_TIER") or ""
+            medium = tier.strip().lower() in {"medium", "медиум", "ym_medium"}
+            finance_gap = 60 if medium else 120
+            scope = f"{self._org}:{business}"
+            reports = {
+                "finance": ("united-netting", scope, finance_gap),
+                "marketplace_services": ("united-marketplace-services", scope, finance_gap),
+                "funnel": ("shows-sales", business, 360 if medium else 600),
+            }
+            result: dict[str, dict[str, int | None]] = {
+                ds: {"interval_seconds": gap, "wait_seconds": None}
+                for ds, (_, _, gap) in reports.items()
+            }
+            if self._redis is None:
+                return result
+            # A missing key cannot distinguish an idle worker from a worker
+            # that has never reported its quota. Only positive evidence is shown.
+            try:
+                values = self._redis.mget(
+                    [f"quota:ym:{kind}:scope:{owner}" for kind, owner, _ in reports.values()]
+                )
+            except Exception:
+                LOGGER.warning("ym_quota_read_failed")
+                return result
+            now = datetime.now(UTC).timestamp()
+            for ds, value in zip(reports, values, strict=True):
+                if value is None:
+                    continue
+                with contextlib.suppress(ValueError, TypeError, OverflowError):
+                    result[ds]["wait_seconds"] = max(0, math.ceil(float(value) - now))
+            return result
+        except Exception:
+            LOGGER.warning("ym_quota_scope_unavailable")
+            return {}
 
     _STATUS_SEVERITY: MappingProxyType[str, int] = MappingProxyType(
         {
@@ -595,6 +645,15 @@ class SyncService:
             account_id=account_id,
         )
         selected_status["accounts"] = mp_accounts_map.get(marketplace, [])
+        if marketplace == "ym":
+            accounts = selected_status["accounts"]
+            quotas = (
+                self._ym_quotas(account_id)
+                if accounts and (not account_id or account_id in accounts)
+                else {}
+            )
+            for dataset in selected_status["datasets"]:
+                dataset["quota"] = quotas.get(dataset["dataset"])
         summary = {}
         for mp_code in DATASETS_BY_MARKETPLACE:
             mp_res = (
