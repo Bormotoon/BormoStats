@@ -3,8 +3,11 @@
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import inspect
+import json
 import os
+from collections.abc import Iterator
 from contextvars import ContextVar
 from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal, InvalidOperation
@@ -14,6 +17,7 @@ from zoneinfo import ZoneInfo
 import structlog
 from app.celery_app import celery_app
 from app.utils import marketplace_credentials as credentials
+from app.utils import ym_dispatch
 from app.utils.celery_helpers import shared_task
 from app.utils.collection import insert_rows
 from app.utils.locking import LockNotAcquiredError, lock_scope
@@ -24,6 +28,7 @@ from app.utils.report_quota import (
     ShowsSalesCheckpointStore,
     completed_bounds_for_job,
     remaining_windows_for_job,
+    resolve_ym_finance_interval_seconds,
     resolve_ym_shows_sales_interval_seconds,
 )
 from app.utils.runtime import get_ch_client, get_redis_client, log_task_run, new_run_context
@@ -33,6 +38,7 @@ from app.utils.sync_control import (
     trigger_post_backfill_rebuild,
 )
 from app.utils.watermarks import get_watermark, set_watermark
+from app.utils.ym_finance_run import current_parent, tracked
 
 from collectors.common.retry import sleep_seconds
 from collectors.ym.client import YmClient
@@ -56,6 +62,7 @@ from collectors.ym.parsers import (
 )
 from common.dates_msk import moscow_today
 from common.marketplace_credentials import ensure_ym_account_registered
+from common.ym_finance_run import main_ready
 
 LOGGER = structlog.get_logger(__name__)
 
@@ -245,6 +252,44 @@ def _enrich_product_ids(
     return _with_product_ids(client, records)
 
 
+class _FinanceQuotaWaitError(YmRateLimitError):
+    """No request was sent. Preserve the HTTP retry budget."""
+
+    bounds: tuple[date | None, date | None] = (None, None)
+
+
+@contextlib.contextmanager
+def _finance_slot(redis: Any, kind: str, business_id: str) -> Iterator[None]:
+    if (
+        kind not in {"united-netting", "united-marketplace-services"}
+        or os.getenv("YM_FINANCE_QUOTA") != "1"
+    ):
+        yield
+        return
+    if not business_id or business_id == "0":
+        raise ValueError("Missing YM business ID for report generation")
+    interval = resolve_ym_finance_interval_seconds()
+    scope = f"{credentials.organization_id('ym')}:{business_id}"
+    quota = ReportQuotaCoordinator(
+        redis, marketplace="ym", report_type=kind, scope_id=scope, now_fn=_utc_now, strict=True
+    )
+    reserved, wait, until = quota.try_reserve(interval)
+    if not reserved:
+        raise _FinanceQuotaWaitError(
+            "Ожидание квоты отчёта Яндекс Маркета",
+            endpoint=f"/v2/reports/{kind}/generate",
+            retry_after_seconds=wait,
+            next_retry_at=until,
+        )
+    try:
+        yield
+    except YmRateLimitError as exc:
+        exc.retry_after_seconds, exc.next_retry_at = quota.record_rate_limit(
+            interval_seconds=interval, retry_after_seconds=exc.retry_after_seconds
+        )
+        raise
+
+
 def _schedule_ym_retry(
     redis_client: Any,
     *,
@@ -347,7 +392,15 @@ def _handle_ym_rate_limit(
 
     attempts = 1
     attempts_key = f"ratelimit:attempts:ym:{source}:{account_id}"
-    if redis_client is not None:
+    waiting = isinstance(exc, _FinanceQuotaWaitError)
+    delayed = exc if isinstance(exc, ym_dispatch.DeferredError) else None
+    if delayed:
+        attempts = delayed.attempts
+        if current_parent.get():
+            effective_kwargs["parent_id"] = current_parent.get()
+    elif waiting:
+        attempts = 0
+    elif redis_client is not None:
         with contextlib.suppress(Exception):
             if hasattr(redis_client, "incr"):
                 attempts = int(redis_client.incr(attempts_key))
@@ -361,7 +414,21 @@ def _handle_ym_rate_limit(
     safe_max_retries = max(1, int(max_retry_attempts))
     budget_exhausted = attempts > safe_max_retries
     retry_scheduled = False
-    if not budget_exhausted:
+    suffix = ""
+    if (
+        source in {"ym_finance", "ym_netting_bonuses", "ym_marketplace_services"}
+        and os.getenv("YM_FINANCE_QUOTA") == "1"
+    ):
+        # Independent months must not suppress each other's continuation.
+        part = [_business_id(), credentials.organization_id("ym"), task_name, effective_kwargs]
+        suffix = hashlib.sha256(json.dumps(part, sort_keys=True).encode()).hexdigest()
+    if delayed and not budget_exhausted:
+        retry_scheduled = ym_dispatch.defer(
+            task_name, effective_kwargs, exc.retry_after_seconds, delayed.ticket
+        )
+    elif delayed:
+        ym_dispatch.defer(task_name, effective_kwargs, 0, delayed.ticket, exhausted=True)
+    elif not budget_exhausted:
         retry_scheduled = _schedule_ym_retry(
             redis_client,
             source=source,
@@ -369,10 +436,19 @@ def _handle_ym_rate_limit(
             task_name=task_name,
             retry_after_seconds=exc.retry_after_seconds,
             kwargs=effective_kwargs,
+            dedup_suffix=suffix,
         )
 
     reason = "rate_limit_budget_exhausted" if budget_exhausted else "rate_limited_420"
     next_retry_at_iso = None if budget_exhausted else exc.next_retry_at.isoformat()
+    if waiting:
+        reason = "quota_wait"
+    if suffix and not retry_scheduled:
+        next_retry_at_iso = None
+    if delayed and not budget_exhausted:
+        reason = delayed.reason if retry_scheduled else "retry_dispatch_failed"
+        if not retry_scheduled:
+            next_retry_at_iso = None
     meta: dict[str, Any] = {
         "marketplace": "ym",
         "account_id": account_id,
@@ -390,6 +466,7 @@ def _handle_ym_rate_limit(
         "retry_attempts": attempts,
         "max_retry_attempts": safe_max_retries,
         "retry_scheduled": retry_scheduled,
+        "retry_pending": delayed is not None and not retry_scheduled and not budget_exhausted,
         "rows": total_inserted,
     }
     if extra_account_ids:
@@ -429,6 +506,7 @@ def _handle_ym_rate_limit(
         "retry_attempts": attempts,
         "max_retry_attempts": safe_max_retries,
         "retry_scheduled": retry_scheduled,
+        "retry_pending": delayed is not None and not retry_scheduled and not budget_exhausted,
         "run_id": run_id,
     }
 
@@ -633,6 +711,8 @@ def _collect(
         return {"status": "skipped", "reason": "lock_not_acquired", "account_id": resolved_account}
     except YmRateLimitError as exc:
         eff_retry_kwargs = dict(retry_kwargs or {})
+        if isinstance(exc, (ym_dispatch.DeferredError, _FinanceQuotaWaitError)):
+            state["requested_from"], state["requested_to"] = exc.bounds
         if bind_retry_account:
             eff_retry_kwargs.setdefault("account_id", resolved_account)
         return _handle_ym_rate_limit(
@@ -3000,9 +3080,14 @@ def _collect_business_report(
                 start = end + timedelta(days=1)
                 continue
 
-            report_rows = [
-                normalize_report_row(r) for r in client.generate_and_fetch_report(report_type, body)
-            ]
+            try:
+                raw_report = ym_dispatch.fetch_report(
+                    client, get_redis_client(), report_type, body, active_aids_list
+                )
+            except (ym_dispatch.DeferredError, _FinanceQuotaWaitError) as exc:
+                exc.bounds = (req_start, req_end)
+                raise
+            report_rows = [normalize_report_row(r) for r in raw_report]
 
             nonlocal partner_directory_cache
             if partner_directory_cache is None:
@@ -3065,6 +3150,7 @@ def _collect_business_report(
 
             if flush is not None:
                 flush(win_records, start, end, req_start, req_end)
+                ym_dispatch.commit_download()
             else:
                 result.extend(win_records)
             window_index += 1
@@ -3495,12 +3581,14 @@ def ym_backfill_pipeline(
 
 @shared_task(name="tasks.ym_collect.ym_netting_bonuses_month")
 @credentials.marketplace_task("ym")
+@tracked
 def ym_netting_bonuses_month(
     year: int | None = None,
     month: int | None = None,
     account_id: str | None = None,
     date_from: str | None = None,
     date_to: str | None = None,
+    parent_id: str | None = None,
 ) -> dict[str, Any]:
     """Monthly fallback request for united-netting `netting_bonuses` sheet (monthOfYear)."""
     now = datetime.now(UTC)
@@ -3543,8 +3631,13 @@ def ym_netting_bonuses_month(
             }
             raw_rows = [
                 normalize_report_row(r)
-                for r in client.generate_and_fetch_report(
-                    "united-netting", body, sheet_name="netting_bonuses"
+                for r in ym_dispatch.fetch_report(
+                    client,
+                    redis_client,
+                    "united-netting",
+                    body,
+                    active_aids_list,
+                    sheet_name="netting_bonuses",
                 )
             ]
             lock.ensure_held()
@@ -3567,6 +3660,7 @@ def ym_netting_bonuses_month(
                     )
             if total_inserted == 0:
                 observe_empty_payload("ym_netting_bonuses")
+        ym_dispatch.commit_download()
         bonus_incomplete = (
             bonus_routing_stats["unmatched_rows"] > 0
             or bonus_routing_stats["conflict_rows"] > 0
@@ -3695,11 +3789,13 @@ def _exclude_legacy_services(ch: Any, rows: list[dict[str, Any]]) -> list[dict[s
 
 @shared_task(name="tasks.ym_collect.ym_marketplace_services_collect")
 @credentials.marketplace_task("ym")
+@tracked
 def ym_marketplace_services_collect(
     days: int = 30,
     date_from: str | None = None,
     date_to: str | None = None,
     account_id: str | None = None,
+    parent_id: str | None = None,
 ) -> dict[str, Any]:
     """Collect multi-sheet united-marketplace-services XLSX into raw_ym_marketplace_services."""
     safe_days = max(1, min(days, 365))
@@ -3739,8 +3835,8 @@ def ym_marketplace_services_collect(
                 "dateFrom": start_d.isoformat(),
                 "dateTo": end_d.isoformat(),
             }
-            sheets = client.generate_and_fetch_multisheet_report(
-                "united-marketplace-services", body
+            sheets = ym_dispatch.fetch_report(
+                client, redis_client, "united-marketplace-services", body, active_aids_list
             )
             lock.ensure_held()
             routing_stats: dict[str, Any] = {
@@ -3857,6 +3953,7 @@ def ym_marketplace_services_collect(
                         )
             if total_inserted == 0 and not routing_stats["routed_rows"]:
                 observe_empty_payload("ym_marketplace_services")
+        ym_dispatch.commit_download()
         svc_meta: dict[str, Any] = {
             "account_id": lock_aid,
             "rows": total_inserted,
@@ -3952,12 +4049,14 @@ def ym_marketplace_services_collect(
 
 
 def _sync_bonuses_for_window(
-    start_d: date, end_d: date, *, account_id: str | None = None
+    start_d: date, end_d: date, *, account_id: str | None = None, parent_id: str | None = None
 ) -> list[dict[str, Any]]:
     results: list[dict[str, Any]] = []
     for yr, mo in _affected_year_months(start_d, end_d):
         try:
-            sub = ym_netting_bonuses_month(year=yr, month=mo, account_id=account_id)
+            sub = ym_netting_bonuses_month(
+                year=yr, month=mo, account_id=account_id, parent_id=parent_id
+            )
             results.append({"year": yr, "month": mo, **(sub if isinstance(sub, dict) else {})})
         except Exception as exc:
             LOGGER.warning(
@@ -3973,10 +4072,12 @@ def _sync_bonuses_for_window(
 
 @shared_task(name="tasks.ym_collect.ym_finance_recent")
 @credentials.marketplace_task("ym")
+@tracked
 def ym_finance_recent(
     account_id: str | None = None,
     date_from: str | None = None,
     date_to: str | None = None,
+    parent_id: str | None = None,
 ) -> dict[str, Any]:
     res = _collect_report(
         "ym_finance_recent",
@@ -3989,9 +4090,14 @@ def ym_finance_recent(
         date_to=date_to,
         account_id=account_id,
     )
-    if res.get("status") in {"success", "partial"}:
+    main_ready(parent_id, res)
+    if res.get("status") in {"success", "partial"} or (
+        parent_id and res.get("status") == "rate_limited"
+    ):
         try:
-            res["services_sync"] = ym_marketplace_services_collect(days=7, account_id=account_id)
+            res["services_sync"] = ym_marketplace_services_collect(
+                days=7, account_id=account_id, parent_id=parent_id
+            )
         except Exception:
             LOGGER.warning("ym_marketplace_services_recent_sync_failed", exc_info=True)
         today = moscow_today()
@@ -4000,7 +4106,7 @@ def ym_finance_recent(
         req_to = _parse_optional_date(res.get("requested_to")) or today
         win_start = min(req_from, min_ev) if min_ev is not None else req_from
         res["bonuses_months_sync"] = _sync_bonuses_for_window(
-            win_start, req_to, account_id=account_id
+            win_start, req_to, account_id=account_id, parent_id=parent_id
         )
         if min_ev is not None and (today - min_ev).days > 3:
             trigger_post_backfill_rebuild(3, get_redis_client(), start_day=min_ev)
@@ -4009,11 +4115,13 @@ def ym_finance_recent(
 
 @shared_task(name="tasks.ym_collect.ym_finance_backfill_days")
 @credentials.marketplace_task("ym")
+@tracked
 def ym_finance_backfill_days(
     days: int = 30,
     date_from: str | None = None,
     date_to: str | None = None,
     account_id: str | None = None,
+    parent_id: str | None = None,
 ) -> dict[str, Any]:
     res = _collect_report(
         "ym_finance_backfill_days",
@@ -4026,22 +4134,34 @@ def ym_finance_backfill_days(
         date_to=date_to,
         account_id=account_id,
     )
-    if res.get("status") in {"success", "partial"}:
+    main_ready(parent_id, res)
+    if res.get("status") in {"success", "partial"} or (
+        parent_id and res.get("status") == "rate_limited"
+    ):
         try:
             res["services_sync"] = ym_marketplace_services_collect(
-                days=days, date_from=date_from, date_to=date_to, account_id=account_id
+                days=days,
+                date_from=date_from,
+                date_to=date_to,
+                account_id=account_id,
+                parent_id=parent_id,
             )
         except Exception:
             LOGGER.warning("ym_marketplace_services_backfill_sync_failed", exc_info=True)
         start_day = _resolve_backfill_start_day(days, date_from, date_to)
+        if parent_id:
+            start_day = _parse_optional_date(res.get("requested_from")) or start_day
         min_ev = _parse_optional_date(res.get("min_event_date"))
         if min_ev is not None and min_ev < start_day:
             start_day = min_ev
         end_day = _parse_optional_date(date_to) or moscow_today()
+        if parent_id:
+            end_day = _parse_optional_date(res.get("requested_to")) or end_day
         res["bonuses_months_sync"] = _sync_bonuses_for_window(
-            start_day, end_day, account_id=account_id
+            start_day, end_day, account_id=account_id, parent_id=parent_id
         )
-        trigger_post_backfill_rebuild(days, get_redis_client(), start_day=start_day)
+        if res.get("status") != "rate_limited":
+            trigger_post_backfill_rebuild(days, get_redis_client(), start_day=start_day)
     return res
 
 

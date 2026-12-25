@@ -1,4 +1,5 @@
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
+import { localTime, quotaView, quotaWaitMs } from "../utils/syncQuota.mjs";
 import { useSearchParams } from "react-router-dom";
 import { request, safeCall } from "../utils/api.js";
 import { isoDay } from "../utils/formats.js";
@@ -36,26 +37,77 @@ export default function SyncPanel() {
   const [notice, setNotice] = useState("");
   const [error, setError] = useState("");
 
-  const load = async (mp = marketplace, resetSelection = false) => {
+  const isYm = marketplace === "ym";
+  const scope = JSON.stringify([marketplace, accountId]);
+  const active = useRef(null);
+  const [snapshot, setSnapshot] = useState(null);
+  const [elapsed, setElapsed] = useState(0);
+  const quotas = snapshot?.scope === scope ? snapshot.quotas : null;
+
+  const loadStatus = useCallback(async () => {
+    const session = active.current;
+    if (session?.scope !== scope) return;
+    const id = ++session.requestId;
     const acctQuery = accountId ? `&account_id=${encodeURIComponent(accountId)}` : "";
-    const [stRes, cfgRes] = await Promise.all([
-      safeCall(() => request(`/api/v1/sync/status?marketplace=${encodeURIComponent(mp)}${acctQuery}`)),
-      safeCall(() => request(`/api/v1/sync/settings?marketplace=${encodeURIComponent(mp)}`)),
-    ]);
-    if (stRes.ok) {
-      setStatusData(stRes.data);
-      if (resetSelection || selected.length === 0) {
-        setSelected((stRes.data?.datasets || []).map((d) => d.dataset));
-      }
+    const res = await safeCall(() => request(`/api/v1/sync/status?marketplace=${encodeURIComponent(marketplace)}${acctQuery}`));
+    if (active.current !== session || id !== session.requestId) return;
+    if (!res.ok) {
+      setSnapshot(null);
+      return;
     }
-    if (cfgRes.ok) setSettingsList(cfgRes.data?.items || []);
-  };
+    const datasets = res.data?.datasets || [];
+    setStatusData(res.data);
+    if (!session.initialized) {
+      setSelected(datasets.map(d => d.dataset));
+      session.initialized = true;
+    }
+    if (isYm) {
+      setElapsed(0);
+      setSnapshot({ scope, at: performance.now(), quotas: new Map(datasets.map(d => [d.dataset, d.quota])) });
+    }
+  }, [scope, marketplace, accountId, isYm]);
 
   useEffect(() => {
+    const session = { scope, requestId: 0 };
+    active.current = session;
+    setSnapshot(null);
+    setStatusData(null);
+    setSettingsList([]);
+    setSelected([]);
+    setBusy(false);
     setError("");
     setNotice("");
-    load(marketplace, true);
-  }, [marketplace, accountId]);
+    loadStatus();
+    safeCall(() => request(`/api/v1/sync/settings?marketplace=${encodeURIComponent(marketplace)}`))
+      .then(res => {
+        if (active.current === session && res.ok) setSettingsList(res.data?.items || []);
+      });
+    if (isYm) window.addEventListener("online", loadStatus);
+    const refresh = isYm && setInterval(() => {
+      if (!document.hidden) loadStatus();
+    }, 30000);
+    return () => {
+      if (refresh) clearInterval(refresh);
+      active.current = null;
+      if (isYm) window.removeEventListener("online", loadStatus);
+    };
+  }, [scope, marketplace, loadStatus, isYm]);
+
+  useEffect(() => {
+    if (!quotas) return;
+    const waits = [...quotas.values()].map(quotaWaitMs);
+    const first = Math.min(...waits.filter(ms => ms > 0));
+    if (!Number.isFinite(first)) return;
+    const tick = setInterval(() => {
+      const ms = performance.now() - snapshot.at;
+      setElapsed(ms);
+      if (ms >= first) {
+        clearInterval(tick);
+        loadStatus();
+      }
+    }, 1000);
+    return () => clearInterval(tick);
+  }, [snapshot, quotas, loadStatus]);
 
   const toggleDataset = (ds) => {
     setSelected((old) => (old.includes(ds) ? old.filter((k) => k !== ds) : [...old, ds]));
@@ -67,6 +119,7 @@ export default function SyncPanel() {
   };
 
   const handleRun = async () => {
+    const session = active.current;
     setBusy(true);
     setError("");
     setNotice("");
@@ -82,22 +135,56 @@ export default function SyncPanel() {
         },
       })
     );
+    if (active.current !== session) return;
     setBusy(false);
     if (!res.ok) {
       setError(`Не удалось запустить синхронизацию: ${res.error}`);
       return;
     }
     const runs = res.data?.runs || [];
-    const dedupCount = runs.filter((r) => r.deduplicated).length;
-    setNotice(
-      `Запущено задач: ${runs.length - dedupCount}` +
-        (dedupCount ? `, уже в очереди (без дублей): ${dedupCount}` : "") +
-        ". После загрузки витрины пересчитаются автоматически."
-    );
-    load();
+    const failedRuns = runs.filter((r) => r.status !== "queued");
+    const queuedRuns = runs.filter((r) => r.status === "queued");
+    const dedupCount = queuedRuns.filter((r) => r.deduplicated).length;
+    if (isYm) {
+      if (failedRuns.length || !runs.length) {
+        setError(
+          failedRuns[0]?.error_message ||
+            failedRuns[0]?.message ||
+            "Сервер не подтвердил постановку в очередь."
+        );
+      }
+      if (queuedRuns.length) {
+        const next = Math.min(
+          ...queuedRuns.map((r) => Date.parse(r.next_retry_at)).filter(Number.isFinite)
+        );
+        const dedupSuffix = dedupCount ? ` · уже в очереди: ${dedupCount}` : "";
+        setNotice(
+          (Number.isFinite(next) ? `В очереди · ближайшая попытка в ${localTime(next)}` : "В очереди") +
+            dedupSuffix
+        );
+      }
+      loadStatus();
+      return;
+    }
+    if (failedRuns.length) {
+      setError(
+        failedRuns[0]?.error_message ||
+          failedRuns[0]?.message ||
+          `Не удалось поставить в очередь задач: ${failedRuns.length}`
+      );
+    }
+    if (queuedRuns.length) {
+      setNotice(
+        `Запущено задач: ${queuedRuns.length - dedupCount}` +
+          (dedupCount ? `, уже в очереди (без дублей): ${dedupCount}` : "") +
+          ". После загрузки витрины пересчитаются автоматически."
+      );
+    }
+    loadStatus();
   };
 
   const handleSaveSettings = async () => {
+    const session = active.current;
     setError("");
     setNotice("");
     const res = await safeCall(() =>
@@ -106,6 +193,7 @@ export default function SyncPanel() {
         body: { marketplace, items: settingsList },
       })
     );
+    if (active.current !== session) return;
     if (!res.ok) {
       setError(`Не удалось сохранить настройки расписания: ${res.error}`);
       return;
@@ -282,7 +370,7 @@ export default function SyncPanel() {
       {settingsList.length > 0 && (
         <div className="border-t pt-3 space-y-2">
           <div data-tour="schedule" className="flex items-center justify-between">
-            <h4 className="text-sm font-semibold">Автоматический цикл синхронизации</h4>
+            <h4 className="text-sm font-semibold">Автоматический цикл синхронизации{isYm && " и лимиты API"}</h4>
             <button type="button" onClick={handleSaveSettings} className="rounded-lg border px-3 py-1.5 text-xs font-medium hover:bg-slate-50">
               Сохранить расписание
             </button>
@@ -296,10 +384,16 @@ export default function SyncPanel() {
                   <th className="py-1.5 pr-3">Частота (мин.)</th>
                   <th className="py-1.5 pr-3">Глубина (дн.)</th>
                   <th className="py-1.5">Перекрытие возвратов (дн.)</th>
+                  {isYm && <>
+                    <th className="py-1.5 px-3 whitespace-nowrap">Лимит API</th>
+                    <th className="py-1.5">Доступность</th>
+                  </>}
                 </tr>
               </thead>
               <tbody>
-                {settingsList.map((item) => (
+                {settingsList.map((item) => {
+                  const quota = isYm && quotaView(quotas?.get(item.dataset), elapsed);
+                  return (
                   <tr key={item.dataset} className="border-b border-slate-100">
                     <td className="py-1.5 pr-3">{item.label}</td>
                     <td className="py-1.5 pr-3">
@@ -314,11 +408,19 @@ export default function SyncPanel() {
                     <td className="py-1.5">
                       <input type="number" min={0} max={30} value={item.overlap_days} onChange={(e) => updateSetting(item.dataset, { overlap_days: Number(e.target.value) })} className="w-20 rounded border px-1.5 py-0.5" />
                     </td>
+                    {isYm && <>
+                      <td className="py-1.5 px-3 whitespace-nowrap tabular-nums">{quota.limit}</td>
+                      <td className={`py-1.5 whitespace-nowrap tabular-nums font-medium ${quota.color}`}>{quota.text}</td>
+                    </>}
                   </tr>
-                ))}
+                  );
+                })}
               </tbody>
             </table>
           </div>
+          {isYm && <p className="text-xs text-[var(--color-on-surface-variant)]">
+            Лимиты API действуют для ручных и автоматических загрузок. Финансовый отчёт и загрузка бонусов используют общую квоту. Доступность рассчитана по данным BormoStats. Если отметки о запросе нет, отображается «Нет данных».
+          </p>}
         </div>
       )}
     </section>

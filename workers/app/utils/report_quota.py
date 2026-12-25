@@ -52,15 +52,23 @@ return tostring(effective)
 """
 
 
-def resolve_ym_shows_sales_interval_seconds(tariff_tier: str | None = None) -> int:
-    """Return conservative 600s interval unless Yandex 'Medium' tier is explicitly confirmed."""
+def _medium(tariff_tier: str | None) -> bool:
+    """Use faster limits only when the Medium tier is explicitly confirmed."""
     raw = (
         tariff_tier
         if tariff_tier is not None
         else (os.getenv("YM_TARIFF_TIER") or os.getenv("YM_SUBSCRIPTION_TIER") or "")
     )
     normalized = str(raw).strip().lower()
-    if normalized in {"medium", "медиум", "ym_medium"}:
+    return normalized in {"medium", "медиум", "ym_medium"}
+
+
+def resolve_ym_finance_interval_seconds() -> int:
+    return 60 if _medium(None) else 120
+
+
+def resolve_ym_shows_sales_interval_seconds(tariff_tier: str | None = None) -> int:
+    if _medium(tariff_tier):
         return YM_SHOWS_SALES_MEDIUM_INTERVAL_SECONDS
     return YM_SHOWS_SALES_DEFAULT_INTERVAL_SECONDS
 
@@ -103,7 +111,9 @@ class ReportQuotaCoordinator:
         report_type: str,
         scope_id: str,
         now_fn: Callable[[], datetime] | None = None,
+        strict: bool = False,
     ) -> None:
+        self.strict = strict
         self.redis = redis_client
         self.marketplace = marketplace
         self.report_type = report_type
@@ -138,6 +148,8 @@ class ReportQuotaCoordinator:
             except Exception:
                 pass
 
+        if self.strict:
+            raise RuntimeError("YM report quota requires atomic Redis reservation")
         # Fallback for fake Redis or environments without Lua support
         with _IN_PROCESS_QUOTA_LOCK:
             cur_epoch = 0.0

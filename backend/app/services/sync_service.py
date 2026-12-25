@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import math
 import uuid
 from collections import defaultdict
 from datetime import UTC, date, datetime
@@ -17,6 +18,12 @@ from clickhouse_connect.driver import Client
 from redis import Redis
 
 LOGGER = structlog.get_logger(__name__)
+
+YM_REPORT_TYPES = {
+    "finance": "united-netting",
+    "marketplace_services": "united-marketplace-services",
+    "funnel": "shows-sales",
+}
 
 YM_DATASETS: dict[str, dict[str, Any]] = {
     "catalog": {
@@ -259,6 +266,123 @@ class SyncService:
         self._org = organization_id
         self._redis = redis_client
 
+    def _ym_business(self, account_id: str | None) -> str | None:
+        from app.services.marketplace_credentials import connections
+
+        try:
+            conn = connections(self._ch, self._settings)["ym"]
+            if not conn.account_ids or not conn.permits(
+                account_id or conn.account_ids[0], self._org
+            ):
+                return None
+            business = conn.value("YM_BUSINESS_ID")
+            return business if business and business.isdigit() else None
+        except Exception:
+            LOGGER.warning("ym_quota_connection_unavailable")
+            return None
+
+    def _ym_quotas(self, account_id: str | None) -> dict[str, dict[str, Any]]:
+        return self._business_quotas(self._ym_business(account_id))
+
+    def _business_quotas(
+        self, business: str | None, only: str | None = None
+    ) -> dict[str, dict[str, Any]]:
+        """Read deadlines without reserving quota. Only pilot data includes a queue."""
+        from common.ym_quota import enabled, interval, read_quota
+
+        if not business:
+            return {}
+        result: dict[str, dict[str, Any]] = {}
+        keys: dict[str, str] = {}
+        try:
+            pilot = enabled(business)
+            for dataset, kind in YM_REPORT_TYPES.items():
+                if only and dataset != only:
+                    continue
+                result[dataset] = {"interval_seconds": interval(kind), "wait_seconds": None}
+                if self._redis is None:
+                    continue
+                if pilot and kind != "shows-sales":
+                    snapshot = read_quota(self._redis, business, kind, organization_id=self._org)
+                    if snapshot is not None:
+                        result[dataset] = snapshot
+                    continue
+                scope = business if kind == "shows-sales" else f"{self._org}:{business}"
+                keys[dataset] = f"quota:ym:{kind}:scope:{scope}"
+            if self._redis is not None and keys:
+                values = self._redis.mget(list(keys.values()))
+                now = datetime.now(UTC).timestamp()
+                for dataset, value in zip(keys, values, strict=True):
+                    # An absent deadline does not prove that the worker is idle.
+                    if value is not None:
+                        with contextlib.suppress(ValueError, TypeError, OverflowError):
+                            result[dataset]["wait_seconds"] = max(0, math.ceil(float(value) - now))
+        except Exception:
+            LOGGER.warning("ym_quota_unavailable")
+        return result
+
+    def _finance_status(
+        self, entry: dict[str, Any], account_id: str | None, *, services: bool = False
+    ) -> None:
+        try:
+            from common.ym_finance_run import finance_run_for_main
+
+            run = finance_run_for_main(entry["run_id"])
+        except Exception:
+            LOGGER.warning("ym_finance_status_unavailable")
+            return
+        if not run or run.get("organization_id") != self._org:
+            return
+        if account_id and run.get("account_id") and run["account_id"] != account_id:
+            return
+        parts = run["parts"]
+        if not services and "main" not in parts:
+            return
+        if services:
+            if "services" not in parts:
+                return
+            parts = {"services": parts["services"]}
+            run = parts["services"]
+            if run.get("rows") is not None:
+                entry["rows_ingested"] = int(run["rows"])
+        status = "running" if run["status"] == "pending" else _map_task_status(run["status"])
+        if status == "not_run":
+            return
+        retry = run.get("next_retry_at")
+        entry["status"] = status
+        meta = entry["meta"]
+        meta.update(next_retry_at=retry, retry_scheduled=bool(retry))
+        if status == "completed":
+            entry["message"] = ""
+            meta.update(reason=None, remaining_from=None, remaining_to=None)
+            return
+        details: list[str] = []
+        for key, part in parts.items():
+            if _map_task_status(part["status"]) == "completed":
+                continue
+            if key == "main":
+                label = "Операции"
+            elif key == "services":
+                label = "Стоимость услуг"
+            else:
+                label = "Бонусы " + key.partition(":")[2]
+            reason = part.get("reason")
+            if not details:
+                meta["reason"] = reason
+                if key != "main":
+                    meta.update(
+                        remaining_from=part.get("date_from"), remaining_to=part.get("date_to")
+                    )
+            if reason == "rate_limit_budget_exhausted":
+                label += " — попытки исчерпаны"
+            elif reason in {"rate_limited_420", "quota_wait", "rate_limited"}:
+                label += " — ожидание лимита API"
+            elif part["status"] == "failed":
+                label += " — ошибка загрузки"
+            details.append(label)
+        if details and not (len(details) == 1 and details[0] == "Операции" and entry["message"]):
+            entry["message"] = ", ".join(details)
+
     _STATUS_SEVERITY: MappingProxyType[str, int] = MappingProxyType(
         {
             "failed": 5,
@@ -299,11 +423,18 @@ class SyncService:
                 task_name.replace("_backfill_days", ""),
             ]
             per_acc_runs: list[tuple[str, dict[str, Any]]] = []
+            # A scheduled finance run can finish after a manual backfill.
+            chronological = marketplace == "ym" and ds_key == "finance"
+
+            def latest_time(run: dict[str, Any], by_time: bool = chronological) -> str:
+                return (run.get("finished_at") or run.get("started_at") or "") if by_time else ""
+
             if len(accounts_list) > 1 and not account_id:
                 for aid in accounts_list:
-                    acc_latest = next(
+                    acc_latest = max(
                         (by_acc_map[(c, aid)] for c in candidates if (c, aid) in by_acc_map),
-                        None,
+                        key=latest_time,
+                        default=None,
                     )
                     if acc_latest is not None:
                         per_acc_runs.append((aid, acc_latest))
@@ -323,11 +454,13 @@ class SyncService:
                             )
                         )
 
-            latest = next((runs_by_task[c] for c in candidates if c in runs_by_task), None)
-            last_ok = next(
-                (last_success_by_task[c] for c in candidates if last_success_by_task.get(c)),
-                None,
+            latest = max(
+                (runs_by_task[c] for c in candidates if c in runs_by_task),
+                key=latest_time,
+                default=None,
             )
+            successes = [last_success_by_task[c] for c in candidates if last_success_by_task.get(c)]
+            last_ok = max(successes) if chronological and successes else next(iter(successes), None)
             latest_for_dates: dict[str, Any] | None
             if len(per_acc_runs) > 1:
                 worst_aid, worst_run = max(
@@ -531,6 +664,19 @@ class SyncService:
                     "message": _sanitize_error(str(msg or "")),
                     "meta": meta,
                 }
+                if tname_s in {
+                    YM_DATASETS["finance"]["task"],
+                    "tasks.ym_collect.ym_finance_recent",
+                    YM_DATASETS["marketplace_services"]["task"],
+                } and (
+                    tname_s not in last_success_by_task
+                    or any((tname_s, aid) not in runs_by_task_account for aid in meta_aids)
+                ):
+                    self._finance_status(
+                        entry,
+                        account_id,
+                        services=tname_s == YM_DATASETS["marketplace_services"]["task"],
+                    )
                 if tname_s not in runs_by_task:
                     runs_by_task[tname_s] = entry
                 for aid_key in meta_aids:
@@ -539,7 +685,7 @@ class SyncService:
                         and (tname_s, aid_key) not in runs_by_task_account
                     ):
                         runs_by_task_account[(tname_s, aid_key)] = entry
-                if str(st) in {"success", "completed"} and tname_s not in last_success_by_task:
+                if entry["status"] == "completed" and tname_s not in last_success_by_task:
                     last_success_by_task[tname_s] = str(fin_at) if fin_at else ""
         except Exception:
             LOGGER.exception("sync_status_query_failed", organization_id=self._org)
@@ -595,6 +741,15 @@ class SyncService:
             account_id=account_id,
         )
         selected_status["accounts"] = mp_accounts_map.get(marketplace, [])
+        if marketplace == "ym":
+            accounts = selected_status["accounts"]
+            quotas = (
+                self._ym_quotas(account_id)
+                if accounts and (not account_id or account_id in accounts)
+                else {}
+            )
+            for dataset in selected_status["datasets"]:
+                dataset["quota"] = quotas.get(dataset["dataset"])
         summary = {}
         for mp_code in DATASETS_BY_MARKETPLACE:
             mp_res = (
@@ -634,6 +789,67 @@ class SyncService:
             pass
         return ["ym", "wb", "ozon"]
 
+    def _enqueue_ym_report(
+        self,
+        celery: Any,
+        lock_key: str,
+        dataset: str,
+        kwargs: dict[str, Any],
+        business: str | None,
+    ) -> dict[str, Any]:
+        cfg = YM_DATASETS[dataset]
+        result = {
+            "marketplace": "ym",
+            "dataset": dataset,
+            "label": cfg["label"],
+            "status": "failed",
+            "run_id": None,
+            "deduplicated": False,
+            "message": "Очередь недоступна. Постановка не подтверждена.",
+        }
+        redis = self._redis
+        if redis is None:
+            return result
+        run_id = str(uuid.uuid4())
+        pending = "sending:" + run_id
+        try:
+            reserved = redis.set(lock_key, pending, nx=True, ex=30)
+            if not reserved:
+                existing = redis.get(lock_key)
+                if isinstance(existing, bytes):
+                    existing = existing.decode()
+                if not existing or existing.startswith("sending:"):
+                    result["message"] = "Постановка предыдущей задачи ещё не подтверждена."
+                    return result
+                run_id = str(existing)
+        except Exception:
+            return result
+        if reserved:
+            try:
+                celery.send_task(cfg["task"], kwargs=kwargs, task_id=run_id)
+            except Exception:
+                with contextlib.suppress(Exception):
+                    redis.eval(
+                        "if redis.call('GET',KEYS[1]) == ARGV[1] then "
+                        "return redis.call('DEL',KEYS[1]) end return 0",
+                        1,
+                        lock_key,
+                        pending,
+                    )
+                result["message"] = "Брокер задач не подтвердил постановку в очередь."
+                return result
+            with contextlib.suppress(Exception):
+                redis.set(lock_key, run_id, ex=600)
+        quota = self._business_quotas(business, dataset).get(dataset)
+        result.update(
+            status="queued",
+            run_id=run_id,
+            deduplicated=not reserved,
+            message="В очереди" if reserved else "Задача уже выполняется или находится в очереди.",
+            next_retry_at=quota.get("next_allowed_at") if quota and quota.get("reason") else None,
+        )
+        return result
+
     def run_sync(
         self,
         *,
@@ -670,8 +886,13 @@ class SyncService:
         for mp_code in target_mps:
             catalog = DATASETS_BY_MARKETPLACE[mp_code]
             selected = [d for d in datasets if d in catalog]
-            if not selected:
+            if not datasets:
                 selected = list(catalog.keys())
+            business = (
+                self._ym_business(account_id)
+                if mp_code == "ym" and YM_REPORT_TYPES.keys() & set(selected)
+                else None
+            )
 
             for ds in selected:
                 cfg = catalog[ds]
@@ -680,6 +901,33 @@ class SyncService:
                 lock_key = (
                     f"sync:run:{self._org}:{mp_code}:{account_id or 'all'}:{ds}:{resolved_days}"
                 )
+                task_kwargs: dict[str, Any] = {"days": resolved_days} if cfg["backfill"] else {}
+                if account_id:
+                    task_kwargs["account_id"] = account_id
+                if cfg["backfill"] and date_from is not None:
+                    task_kwargs["date_from"] = date_from.isoformat()
+                if cfg["backfill"] and date_to is not None:
+                    task_kwargs["date_to"] = date_to.isoformat()
+                if mp_code == "ym" and ds in YM_REPORT_TYPES:
+                    if account_id and not business:
+                        results.append(
+                            {
+                                "marketplace": mp_code,
+                                "dataset": ds,
+                                "label": cfg["label"],
+                                "status": "failed",
+                                "run_id": None,
+                                "deduplicated": False,
+                                "message": "Не подтверждён доступ к кабинету Яндекс Маркета.",
+                            }
+                        )
+                        continue
+                    if date_from or date_to:
+                        lock_key += f":{date_from}:{date_to}"
+                    results.append(
+                        self._enqueue_ym_report(celery, lock_key, ds, task_kwargs, business)
+                    )
+                    continue
                 existing_run_id = None
                 if self._redis is not None:
                     try:
@@ -707,13 +955,6 @@ class SyncService:
                     )
                     continue
 
-                task_kwargs: dict[str, Any] = {"days": resolved_days} if cfg["backfill"] else {}
-                if account_id:
-                    task_kwargs["account_id"] = account_id
-                if cfg["backfill"] and date_from is not None:
-                    task_kwargs["date_from"] = date_from.isoformat()
-                if cfg["backfill"] and date_to is not None:
-                    task_kwargs["date_to"] = date_to.isoformat()
                 run_id = str(uuid.uuid4())
                 if self._redis is not None:
                     with contextlib.suppress(Exception):

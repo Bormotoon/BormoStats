@@ -465,26 +465,15 @@ class YmClient:
         timeout_seconds: float = 900,
     ) -> dict[str, list[dict[str, Any]]]:
         """Request a multi-sheet FILE (XLSX) report such as united-marketplace-services."""
-        orig_max_attempts = getattr(self.http, "max_attempts", 5)
-        if hasattr(self.http, "max_attempts"):
-            self.http.max_attempts = 1
-        try:
-            payload = self._post(
-                endpoints.REPORT_GENERATE_PATH.format(report_type=report_type),
-                body,
-                params={"format": "FILE"},
-            )
-        finally:
-            if hasattr(self.http, "max_attempts"):
-                self.http.max_attempts = orig_max_attempts
-        if not isinstance(payload, dict) or payload.get("status") == "ERROR":
-            raise ValueError(f"Yandex Market {report_type} report creation response is malformed")
-        result = payload.get("result", payload)
-        if not isinstance(result, dict):
-            raise ValueError(f"Yandex Market {report_type} report creation result is malformed")
-        report_id = str(result.get("reportId") or result.get("id") or "")
-        if not report_id:
-            raise RuntimeError(f"Yandex Market {report_type} report response has no report id")
+        report_id = self.start_report(report_type, body, output_format="FILE")
+        return self.poll_multisheet_report(report_id, timeout_seconds=timeout_seconds)
+
+    def poll_multisheet_report(
+        self,
+        report_id: str,
+        *,
+        timeout_seconds: float = 900,
+    ) -> dict[str, list[dict[str, Any]]]:
         deadline = time.monotonic() + timeout_seconds
         while time.monotonic() < deadline:
             info = self.http.get(
