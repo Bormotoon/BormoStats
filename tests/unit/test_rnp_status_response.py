@@ -37,6 +37,7 @@ def test_ym_coverage_ignores_old_quota():
         patch("common.task_runs.query_scoped_task_runs", return_value=runs) as query,
     ):
         tax.return_value.resolve_many.return_value = {}
+        service._tax_settings = tax.return_value
         result = service._compute_coverage(
             dataset=dataset,
             accounts=[("ym", "a")],
@@ -79,6 +80,7 @@ def test_ym_uncovered_quota_is_reported():
         patch("common.task_runs.query_scoped_task_runs", return_value=runs),
     ):
         tax.return_value.resolve_many.return_value = {}
+        service._tax_settings = tax.return_value
         result = service._compute_coverage(
             dataset=dataset,
             accounts=[("ym", "a")],
