@@ -12,6 +12,13 @@ ROOT_DIR = Path(__file__).resolve().parents[1]
 
 
 @pytest.fixture(autouse=True)
+def isolate_ym_quota(tmp_path, monkeypatch):
+    """Tests must never inherit the operator's pilot or production journal."""
+    monkeypatch.setenv("YM_QUOTA_DB", str(tmp_path / "ym-test.sqlite3"))
+    monkeypatch.setenv("YM_QUOTA_BUSINESSES", "")
+
+
+@pytest.fixture(autouse=True)
 def clean_huge_env_vars():
     for k, v in list(os.environ.items()):
         if len(v) > 4096:

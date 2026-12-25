@@ -8,6 +8,7 @@ from app.services.sync_service import SyncService
 
 @pytest.fixture
 def service(monkeypatch):
+    monkeypatch.setenv("YM_QUOTA_BUSINESSES", "")
     conn = Mock(account_ids=("shop",))
     conn.value.return_value = "42"
     conn.permits.side_effect = lambda account, org: (account, org) == ("shop", "org")

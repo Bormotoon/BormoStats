@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { quotaView } from "../utils/syncQuota.mjs";
+import { localTime, quotaView, quotaWaitMs } from "../utils/syncQuota.mjs";
 import { useSearchParams } from "react-router-dom";
 import { request, safeCall } from "../utils/api.js";
 import { isoDay } from "../utils/formats.js";
@@ -95,7 +95,7 @@ export default function SyncPanel() {
 
   useEffect(() => {
     if (!quotas) return;
-    const waits = [...quotas.values()].map(q => q?.wait_seconds * 1000);
+    const waits = [...quotas.values()].map(quotaWaitMs);
     const first = Math.min(...waits.filter(ms => ms > 0));
     if (!Number.isFinite(first)) return;
     const tick = setInterval(() => {
@@ -103,7 +103,6 @@ export default function SyncPanel() {
       setElapsed(ms);
       if (ms >= first) {
         clearInterval(tick);
-        setSnapshot(null);
         loadStatus();
       }
     }, 1000);
@@ -143,12 +142,44 @@ export default function SyncPanel() {
       return;
     }
     const runs = res.data?.runs || [];
-    const dedupCount = runs.filter((r) => r.deduplicated).length;
-    setNotice(
-      `Запущено задач: ${runs.length - dedupCount}` +
-        (dedupCount ? `, уже в очереди (без дублей): ${dedupCount}` : "") +
-        ". После загрузки витрины пересчитаются автоматически."
-    );
+    const failedRuns = runs.filter((r) => r.status !== "queued");
+    const queuedRuns = runs.filter((r) => r.status === "queued");
+    const dedupCount = queuedRuns.filter((r) => r.deduplicated).length;
+    if (isYm) {
+      if (failedRuns.length || !runs.length) {
+        setError(
+          failedRuns[0]?.error_message ||
+            failedRuns[0]?.message ||
+            "Сервер не подтвердил постановку в очередь."
+        );
+      }
+      if (queuedRuns.length) {
+        const next = Math.min(
+          ...queuedRuns.map((r) => Date.parse(r.next_retry_at)).filter(Number.isFinite)
+        );
+        const dedupSuffix = dedupCount ? ` · уже в очереди: ${dedupCount}` : "";
+        setNotice(
+          (Number.isFinite(next) ? `В очереди · ближайшая попытка в ${localTime(next)}` : "В очереди") +
+            dedupSuffix
+        );
+      }
+      loadStatus();
+      return;
+    }
+    if (failedRuns.length) {
+      setError(
+        failedRuns[0]?.error_message ||
+          failedRuns[0]?.message ||
+          `Не удалось поставить в очередь задач: ${failedRuns.length}`
+      );
+    }
+    if (queuedRuns.length) {
+      setNotice(
+        `Запущено задач: ${queuedRuns.length - dedupCount}` +
+          (dedupCount ? `, уже в очереди (без дублей): ${dedupCount}` : "") +
+          ". После загрузки витрины пересчитаются автоматически."
+      );
+    }
     loadStatus();
   };
 

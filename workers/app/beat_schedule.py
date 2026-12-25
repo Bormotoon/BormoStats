@@ -5,6 +5,7 @@ from __future__ import annotations
 from celery.schedules import crontab
 
 beat_schedule = {
+    "ym_quota_recovery": {"task": "tasks.ym_collect.ym_recover", "schedule": 30.0},
     "ym_tariff_quotes_snapshot": {
         "task": "tasks.ym_collect.ym_tariff_quotes_snapshot",
         "schedule": crontab(minute="16", hour="*/6"),
