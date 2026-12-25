@@ -65,9 +65,8 @@ def reserve(
         saved = db.execute("SELECT until FROM limits WHERE scope=?", (quota.key,)).fetchone()
         until = saved[0] if saved else 0
         if until > now or (head and head[0] != ticket):
-            return quota, DeferredError(
-                kind, ticket, "quota_wait", max(5, math.ceil(until - now)), row["attempts"]
-            )
+            wait = max(5, math.ceil(until - now)) if until > now else max(15, min(gap, 30))
+            return quota, DeferredError(kind, ticket, "quota_wait", wait, row["attempts"])
         try:
             ok, wait, end = quota.try_reserve(gap)
         except Exception:
@@ -113,7 +112,9 @@ def fetch_report(
     scope = f"{_owner()}:{business}"
     ticket = hashlib.sha256(
         json.dumps(
-            [scope, kind, account, body, sheet_name, current_parent.get()], sort_keys=True
+            [scope, kind, account, body, sheet_name, current_parent.get()],
+            sort_keys=True,
+            default=str,
         ).encode()
     ).hexdigest()
     quota, report = reserve(redis, kind, scope, ticket)
@@ -154,8 +155,12 @@ def fetch_report(
         else:
             data = client.poll_and_fetch_report(report, report_type=kind, sheet_name=sheet_name)
     except (TimeoutError, YmRateLimitError) as exc:
+        with transaction() as db:
+            db.execute("UPDATE tickets SET attempts=attempts+1 WHERE id=?", (ticket,))
+            row_att = db.execute("SELECT attempts FROM tickets WHERE id=?", (ticket,)).fetchone()
+            attempts = int(row_att[0]) if row_att else 1
         raise DeferredError(
-            kind, ticket, "report_pending", getattr(exc, "retry_after_seconds", 60)
+            kind, ticket, "report_pending", getattr(exc, "retry_after_seconds", 60), attempts
         ) from exc
     except RuntimeError, ValueError:
         finish(ticket)
@@ -185,7 +190,7 @@ def defer(
     exhausted: bool = False,
 ) -> bool:
     business = credentials.value("YM_BUSINESS_ID", "")
-    args = json.dumps(kwargs, sort_keys=True)
+    args = json.dumps(kwargs, sort_keys=True, default=str)
     job = hashlib.sha256(json.dumps([business, _owner(), task, args]).encode()).hexdigest()
     due = time.time() + wait
     with transaction() as db:
@@ -258,16 +263,28 @@ def recover() -> None:
     if not db_path().exists():
         return
     now = time.time()
+    cutoff = now - 30 * 86400
     with transaction() as db:
-        jobs = db.execute(
-            "SELECT id FROM outbox WHERE lease<=? AND failures<7 LIMIT 40", (now,)
+        db.execute("DELETE FROM tickets WHERE expires<=?", (now,))
+        db.execute("DELETE FROM outbox WHERE failures>=7 AND due<?", (cutoff,))
+        if db.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='ym_finance_parts'"
+        ).fetchone():
+            db.execute("DELETE FROM ym_finance_parts WHERE active=0 AND touched<?", (cutoff,))
+            db.execute(
+                "DELETE FROM ym_finance_alias WHERE parent NOT IN "
+                "(SELECT DISTINCT parent FROM ym_finance_parts)"
+            )
+        rows = db.execute(
+            "SELECT id, business FROM outbox WHERE lease<=? AND failures<7 LIMIT 40", (now,)
         ).fetchall()
+        jobs = [row for row in rows if enabled(row["business"])]
         for row in jobs:
-            db.execute("UPDATE outbox SET lease=? WHERE id=?", (now + 60, row[0]))
+            db.execute("UPDATE outbox SET lease=? WHERE id=?", (now + 60, row["id"]))
     for row in jobs:
-        if not _publish(row[0], now):
+        if not _publish(row["id"], now):
             with transaction() as db:
-                db.execute("UPDATE outbox SET failures=failures+1 WHERE id=?", (row[0],))
+                db.execute("UPDATE outbox SET failures=failures+1 WHERE id=?", (row["id"],))
                 db.execute("""DELETE FROM tickets WHERE id IN
                     (SELECT ticket FROM outbox WHERE failures>=7)""")
 
@@ -278,20 +295,29 @@ def resume(job: str) -> dict[str, Any] | None:
     from app.tasks import ym_collect
 
     now = time.time()
+    republish_due: float | None = None
     with transaction() as db:
         row = db.execute("SELECT * FROM outbox WHERE id=?", (job,)).fetchone()
-        if not row or row["due"] > now or row["failures"] >= 7:
+        if not row or row["failures"] >= 7:
             return None
-        if (
-            row["business"] != credentials.value("YM_BUSINESS_ID", "")
-            or row["org"] != _owner()
-            or not enabled(row["business"])
-        ):
+        if not enabled(row["business"]):
             return None
-        db.execute(
-            "UPDATE outbox SET due=?,lease=?,failures=failures+1 WHERE id=?",
-            (now + 1800, now + 1800, job),
-        )
+        if row["business"] != credentials.value("YM_BUSINESS_ID", "") or row["org"] != _owner():
+            db.execute("UPDATE outbox SET failures=7 WHERE id=?", (job,))
+            if row["ticket"]:
+                db.execute("DELETE FROM tickets WHERE id=?", (row["ticket"],))
+            return None
+        if row["due"] > now:
+            db.execute("UPDATE outbox SET lease=? WHERE id=?", (row["due"] + 45, job))
+            republish_due = float(row["due"])
+        else:
+            db.execute(
+                "UPDATE outbox SET due=?,lease=?,failures=failures+1 WHERE id=?",
+                (now + 1800, now + 1800, job),
+            )
+    if republish_due is not None:
+        _publish(job, republish_due)
+        return None
     token = resume_id.set(job)
     try:
         allowed = {

@@ -813,7 +813,7 @@ class SyncService:
         run_id = str(uuid.uuid4())
         pending = "sending:" + run_id
         try:
-            reserved = redis.set(lock_key, pending, nx=True, ex=600)
+            reserved = redis.set(lock_key, pending, nx=True, ex=30)
             if not reserved:
                 existing = redis.get(lock_key)
                 if isinstance(existing, bytes):

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import os
 import sqlite3
 import time
@@ -22,11 +23,14 @@ def enabled(business_id: str) -> bool:
     if allow is None:
         path = db_path().with_name("ym-businesses")
         allow = path.read_text().strip() if path.exists() else ""
-    return bool(business_id) and (allow == "*" or str(business_id) in allow.split(","))
+    tokens = {item.strip() for item in allow.split(",") if item.strip()}
+    return bool(business_id) and ("*" in tokens or str(business_id).strip() in tokens)
 
 
 def db_path() -> Path:
-    return Path(os.getenv("YM_QUOTA_DB", str(Path.home() / ".local/state/bormostats/ym.sqlite3")))
+    return Path(
+        os.getenv("YM_QUOTA_DB", str(Path.home() / ".local/state/bormostats/ym.sqlite3"))
+    ).expanduser()
 
 
 @contextmanager
@@ -34,7 +38,12 @@ def transaction() -> Iterator[sqlite3.Connection]:
     path = db_path()
     path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     with closing(sqlite3.connect(path, timeout=10)) as db:
+        with contextlib.suppress(OSError):
+            os.chmod(path, 0o600)
         db.row_factory = sqlite3.Row
+        db.execute("PRAGMA journal_mode=WAL")
+        db.execute("PRAGMA synchronous=NORMAL")
+        db.execute("PRAGMA busy_timeout=10000")
         with db:
             db.execute("BEGIN IMMEDIATE")
             db.execute("""CREATE TABLE IF NOT EXISTS limits
@@ -77,7 +86,7 @@ def read_quota(
         now = time.time()
         if not shows and db_path().exists():
             with closing(
-                sqlite3.connect(db_path().as_uri() + "?mode=ro", uri=True, timeout=1)
+                sqlite3.connect(db_path().resolve().as_uri() + "?mode=ro", uri=True, timeout=2)
             ) as db:
                 row = db.execute(
                     "SELECT until,blocked FROM limits WHERE scope=?", (key,)

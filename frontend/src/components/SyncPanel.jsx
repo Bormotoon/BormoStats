@@ -103,7 +103,6 @@ export default function SyncPanel() {
       setElapsed(ms);
       if (ms >= first) {
         clearInterval(tick);
-        setSnapshot(null);
         loadStatus();
       }
     }, 1000);
@@ -143,23 +142,44 @@ export default function SyncPanel() {
       return;
     }
     const runs = res.data?.runs || [];
+    const failedRuns = runs.filter((r) => r.status !== "queued");
+    const queuedRuns = runs.filter((r) => r.status === "queued");
+    const dedupCount = queuedRuns.filter((r) => r.deduplicated).length;
     if (isYm) {
-      const failed = runs.find(r => r.status !== "queued");
-      if (failed || !runs.length) {
-        setError(failed?.error_message || failed?.message || "Сервер не подтвердил постановку в очередь.");
-      } else {
-        const next = Math.min(...runs.map(r => Date.parse(r.next_retry_at)).filter(Number.isFinite));
-        setNotice(Number.isFinite(next) ? `В очереди · ближайшая попытка в ${localTime(next)}` : "В очереди");
+      if (failedRuns.length || !runs.length) {
+        setError(
+          failedRuns[0]?.error_message ||
+            failedRuns[0]?.message ||
+            "Сервер не подтвердил постановку в очередь."
+        );
+      }
+      if (queuedRuns.length) {
+        const next = Math.min(
+          ...queuedRuns.map((r) => Date.parse(r.next_retry_at)).filter(Number.isFinite)
+        );
+        const dedupSuffix = dedupCount ? ` · уже в очереди: ${dedupCount}` : "";
+        setNotice(
+          (Number.isFinite(next) ? `В очереди · ближайшая попытка в ${localTime(next)}` : "В очереди") +
+            dedupSuffix
+        );
       }
       loadStatus();
       return;
     }
-    const dedupCount = runs.filter((r) => r.deduplicated).length;
-    setNotice(
-      `Запущено задач: ${runs.length - dedupCount}` +
-        (dedupCount ? `, уже в очереди (без дублей): ${dedupCount}` : "") +
-        ". После загрузки витрины пересчитаются автоматически."
-    );
+    if (failedRuns.length) {
+      setError(
+        failedRuns[0]?.error_message ||
+          failedRuns[0]?.message ||
+          `Не удалось поставить в очередь задач: ${failedRuns.length}`
+      );
+    }
+    if (queuedRuns.length) {
+      setNotice(
+        `Запущено задач: ${queuedRuns.length - dedupCount}` +
+          (dedupCount ? `, уже в очереди (без дублей): ${dedupCount}` : "") +
+          ". После загрузки витрины пересчитаются автоматически."
+      );
+    }
     loadStatus();
   };
 

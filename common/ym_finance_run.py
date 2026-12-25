@@ -102,8 +102,8 @@ def finish(parent: str, part: str, result: dict[str, Any]) -> None:
     }
     if not summary.get("retry_scheduled", True):
         summary.pop("next_retry_at", None)
-    if summary["status"] != "success" and not summary.get("reason"):
-        summary["reason"] = summary["status"]
+    if summary.get("status") != "success" and not summary.get("reason"):
+        summary["reason"] = summary.get("status") or "unknown"
     active = bool(summary.get("next_retry_at") or result.get("retry_pending"))
     with transaction() as db:
         db.execute(
@@ -171,7 +171,9 @@ def finance_run(parent_id: str) -> dict[str, Any] | None:
 def finance_run_for_main(run_id: str) -> dict[str, Any] | None:
     if not db_path().exists():
         return None
-    with closing(sqlite3.connect(db_path().as_uri() + "?mode=ro", uri=True, timeout=1)) as db:
+    with closing(
+        sqlite3.connect(db_path().resolve().as_uri() + "?mode=ro", uri=True, timeout=2)
+    ) as db:
         db.row_factory = sqlite3.Row
         if not db.execute("SELECT 1 FROM sqlite_master WHERE name='ym_finance_alias'").fetchone():
             return None

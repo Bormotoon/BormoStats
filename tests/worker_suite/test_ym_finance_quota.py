@@ -231,3 +231,41 @@ def test_stopped_month_can_only_be_rearmed_once_for_its_business(isolated, monke
     with pytest.raises(ValueError):
         jobs.retry_stopped(job, "500", "default")
     sent.assert_called_once()
+
+
+def test_recover_skips_disabled_business_and_resume_stops_mismatch(isolated, monkeypatch):
+    monkeypatch.setenv("YM_BUSINESS_ID", "500")
+    sent = Mock(return_value=True)
+    monkeypatch.setattr(jobs, "_publish", sent)
+    jobs.defer("tasks.ym_collect.ym_finance_recent", {"days": 3}, 0)
+    with q.transaction() as db:
+        job = db.execute("SELECT id FROM outbox").fetchone()[0]
+        db.execute("UPDATE outbox SET due=0, lease=0 WHERE id=?", (job,))
+
+    # Rollback: business disabled -> recover must not churn Celery tasks.
+    sent.reset_mock()
+    monkeypatch.setenv("YM_QUOTA_BUSINESSES", "")
+    jobs.recover()
+    sent.assert_not_called()
+
+    # Re-enabled with whitespace around IDs, but credentials switched to another business.
+    monkeypatch.setenv("YM_QUOTA_BUSINESSES", " 499 , 500 ")
+    assert q.enabled("500") is True
+    monkeypatch.setenv("YM_BUSINESS_ID", "999")
+    assert jobs.resume(job) is None
+    with q.transaction() as db:
+        failures = db.execute("SELECT failures FROM outbox WHERE id=?", (job,)).fetchone()[0]
+    assert failures >= 7
+
+
+def test_relative_db_path_and_wal_mode(isolated, monkeypatch, tmp_path):
+    r, _ = isolated
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("YM_QUOTA_DB", "rel/ym.sqlite3")
+    monkeypatch.setenv("YM_QUOTA_BUSINESSES", "500")
+    with q.transaction() as db:
+        mode = db.execute("PRAGMA journal_mode").fetchone()[0]
+    assert str(mode).lower() == "wal"
+    data = q.read_quota(r, "500", q.NET, "default")
+    assert data is not None
+    assert data["queue_size"] == 0
