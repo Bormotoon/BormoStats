@@ -1649,9 +1649,9 @@ truststore==0.10.5 \
     # via
     #   httpcore2
     #   httpx2
-types-python-dateutil==2.9.0.20261122 \
-    --hash=sha256:1db0012e9e63028891e36fd8a9f685dc4e8cf89353fbefcf6b1eb55538e9f7ed \
-    --hash=sha256:c2c257d7ce04f8ede622bb2452223461ee3016872f59d2351522723073e226ff
+types-python-dateutil==2.9.0.20261218 \
+    --hash=sha256:0f2e3c95d47b7dec3071c0426ab80db2a4f9ddda1e4ce84169a01782bff497ec \
+    --hash=sha256:3fb5733ef1a632cbd01c478d7e73c545acc5e4734a877525c7c7f6178e28c6e9
     # via -r requirements-dev.in
 types-pyyaml==6.0.12.20261220 \
     --hash=sha256:3b04312cb013424b07765f8ab386cd26b5e2b7f22026afe2ea74e3992726067e \
