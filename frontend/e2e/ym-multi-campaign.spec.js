@@ -112,7 +112,7 @@ test("multi-campaign YM UI: AccountSwitcher, Settings, Pricing, and Economics dr
 
   // 2. Settings -> MarketplaceConnections: YM_BUSINESS_ID locked, YM_CAMPAIGN_ID editable
   await page.goto("#/settings");
-  await page.getByRole("button", { name: "Яндекс Маркет — все (2)", exact: true }).click();
+  await page.locator("summary").filter({ hasText: "Яндекс Маркет —" }).click();
   const bizInput = page.getByLabel("Business ID");
   await expect(bizInput).toBeDisabled();
   const campInput = page.getByLabel("Campaign ID");
