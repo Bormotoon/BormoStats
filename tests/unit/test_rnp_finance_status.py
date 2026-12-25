@@ -59,3 +59,29 @@ def test_success_confirms_empty_report_dates():
             run("success", "2026-12-09", "2026-12-24"),
         ],
     ) == {"2026-12-19", "2026-12-23"}
+
+
+def test_newer_rate_limited_not_overridden_by_older_success():
+    runs = [
+        run("rate_limited", "2026-12-24", "2026-12-24", "quota_wait"),
+        run("success", "2026-12-20", "2026-12-24"),
+    ]
+    covered = covered_days({"2026-12-23", "2026-12-24"}, runs)
+    assert covered == {"2026-12-23"}
+    assert has_pending_quota({"2026-12-24"} - covered, runs)
+
+
+def test_wb_ozon_from_day_to_day_and_429_parity():
+    wb_runs = [
+        {"status": "success", "meta": {"from_day": "2026-12-20", "to_day": "2026-12-23"}},
+        run("rate_limited", "2026-12-20", "2026-12-23", "rate_limited_429"),
+    ]
+    assert covered_days({"2026-12-23"}, wb_runs) == {"2026-12-23"}
+    assert not has_pending_quota({"2026-12-23"}, wb_runs)
+
+    ozon_runs = [run("rate_limited", "2026-12-24", "2026-12-24", "rate_limited_429")]
+    assert covered_days({"2026-12-24"}, ozon_runs) == set()
+    assert has_pending_quota({"2026-12-24"}, ozon_runs)
+
+    ym_unavailable = [run("rate_limited", "2026-12-24", "2026-12-24", "quota_unavailable")]
+    assert has_pending_quota({"2026-12-24"}, ym_unavailable)

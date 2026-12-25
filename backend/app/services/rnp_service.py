@@ -1385,8 +1385,9 @@ class RnpService:
             finance_status = "partial"
 
         active_mps = sorted({mp for mp, _ in accounts})
-        # YM quota diagnostics must follow the missing dates of each account.
-        if finance_status != "complete" and "ym" in active_mps:
+        # Finance coverage and quota diagnostics follow the missing dates of each
+        # account across all marketplaces (wb, ozon, ym) and mixed mode.
+        if finance_status != "complete" and any(mp in _VALID_MPS for mp in active_mps):
             from app.services.rnp_finance_status import covered_days, has_pending_quota
 
             from common.task_runs import query_scoped_task_runs
@@ -1394,7 +1395,7 @@ class RnpService:
             uncovered_keys = set(in_range_sales_keys - fin_keys)
             missing_keys = set(uncovered_keys)
             for mp, aid in accounts:
-                if mp != "ym":
+                if mp not in _VALID_MPS:
                     continue
                 missing_days = {
                     day for day, market, account in missing_keys if market == mp and account == aid
@@ -1405,7 +1406,7 @@ class RnpService:
                     runs = query_scoped_task_runs(
                         self._ch,
                         allowed_accounts=[(mp, aid)],
-                        task_prefix="tasks.ym_collect.ym_finance",
+                        task_prefix=f"tasks.{mp}_collect.{mp}_finance",
                         limit=100,
                         allow_unscoped_legacy=False,
                     )
@@ -1413,38 +1414,60 @@ class RnpService:
                     runs = []
                 covered = covered_days(missing_days, runs)
                 uncovered_keys.difference_update((day, mp, aid) for day in covered)
-                if has_pending_quota(missing_days - covered, runs):
+                remaining_days = missing_days - covered
+                if remaining_days and has_pending_quota(remaining_days, runs):
                     finance_status = "rate_limited"
+                elif (
+                    finance_status == "missing"
+                    and covered
+                    and any(str(r.get("status") or "").lower() == "partial" for r in runs)
+                ):
+                    finance_status = "partial"
             if (
                 not uncovered_keys
+                and finance_status != "rate_limited"
                 and in_range_fin_days
                 and (total_fin_rev != 0.0 or total_fin_net != 0.0)
             ):
                 finance_status = "complete"
-
-        if finance_status not in ("complete", "rate_limited") and any(
-            mp != "ym" for mp in active_mps
-        ):
-            from common.task_runs import query_scoped_task_runs
-
-            prefixes = [
-                f"tasks.{mp}_collect.{mp}_finance"
-                for mp in active_mps
-                if mp in _VALID_MPS and mp != "ym"
-            ]
-            if prefixes:
-                try:
-                    scoped_runs = query_scoped_task_runs(
-                        self._ch,
-                        allowed_accounts=accounts,
-                        limit=100,
-                        allow_unscoped_legacy=True,
-                    )
-                except Exception:
-                    scoped_runs = []
-                for r in scoped_runs:
-                    tname = str(r.get("task_name") or "")
-                    if any(tname.startswith(p) for p in prefixes):
+            elif finance_status not in ("complete", "rate_limited"):
+                legacy_accounts = sorted(
+                    {
+                        (market, account)
+                        for _day, market, account in uncovered_keys
+                        if market in _VALID_MPS and market != "ym"
+                    }
+                )
+                if legacy_accounts:
+                    legacy_prefixes = [
+                        f"tasks.{mp}_collect.{mp}_finance"
+                        for mp in sorted({m for m, _a in legacy_accounts})
+                    ]
+                    try:
+                        legacy_runs = query_scoped_task_runs(
+                            self._ch,
+                            allowed_accounts=legacy_accounts,
+                            limit=100,
+                            allow_unscoped_legacy=True,
+                        )
+                    except Exception:
+                        legacy_runs = []
+                    for r in legacy_runs:
+                        tname = str(r.get("task_name") or "")
+                        if not any(tname.startswith(p) for p in legacy_prefixes):
+                            continue
+                        meta = r.get("meta") or {}
+                        # Only fall back for legacy rows that lack date window metadata.
+                        if any(
+                            meta.get(k)
+                            for k in (
+                                "requested_from",
+                                "from_day",
+                                "remaining_from",
+                                "completed_from",
+                            )
+                        ):
+                            continue
                         st = str(r.get("status") or "").lower()
                         if st == "rate_limited":
                             finance_status = "rate_limited"
