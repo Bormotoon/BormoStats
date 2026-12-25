@@ -113,7 +113,7 @@ class QueryCache:
 
         QUERY_CACHE_REQUESTS.labels(query=query_name, result="miss").inc()
         # Encode before storing so a hit and a miss return identical values.
-        rows = jsonable_encoder(compute())
+        rows = cast(Rows, jsonable_encoder(compute()))
         payload = json.dumps({"generation": generation, "rows": rows}, separators=(",", ":"))
         if len(payload) > self._max_entry_bytes:
             QUERY_CACHE_REQUESTS.labels(query=query_name, result="oversize").inc()
