@@ -1,4 +1,4 @@
 # Optional dependencies for the public competitor parsing module.
 # Install ONLY when COMPETITOR_PARSING_ENABLED=true is enabled in settings:
 #   pip install -r requirements-competitor-parsing.txt
-curl-cffi>=0.10.0,<1.0.0
+curl-cffi>=0.17.1,<1.0.0
