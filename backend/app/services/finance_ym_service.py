@@ -32,6 +32,7 @@ from clickhouse_connect.driver import Client
 from common.decimal_utils import CENT, ZERO, round_half_away_from_zero, safe_decimal
 from common.finance import FINANCE_CATEGORIES, classify_ym_finance, classify_ym_netting_contour
 from common.fulfillment import expand_fulfillment_filter
+from common.ym_bonus_overlap import distinct_bonus_rows
 
 LOGGER = structlog.get_logger(__name__)
 
@@ -966,7 +967,7 @@ class FinanceSummaryService:
                 bonus_rows = self._query_dicts(
                     "SELECT account_id, transaction_id, event_date, order_id, offer_id,"
                     " transaction_type, transaction_source, payment_status, bonus_status,"
-                    " bonus_account_year_month, service_name, amount"
+                    " bonus_account_year_month, service_name, amount, payload"
                     " FROM raw_ym_netting_bonuses FINAL"
                     " WHERE account_id IN {accounts:Array(String)}"
                     " AND event_date BETWEEN {date_from:Date} AND {date_to:Date}",
@@ -1005,6 +1006,7 @@ class FinanceSummaryService:
         by_status_totals: dict[str, Decimal] = defaultdict(lambda: ZERO)
         by_status_counts: dict[str, int] = defaultdict(int)
 
+        bonus_rows = distinct_bonus_rows(bonus_rows)
         for r in bonus_rows:
             bucket = _classify_bonus_bucket(r)
             amt = _to_decimal_opt(r.get("amount")) or ZERO
@@ -1815,7 +1817,7 @@ class FinanceSummaryService:
                     b_rows = self._query_dicts(
                         "SELECT account_id, transaction_id, event_date, order_id, offer_id,"
                         " transaction_type, transaction_source, payment_status, bonus_status,"
-                        " service_name, amount"
+                        " service_name, amount, payload, bonus_account_year_month"
                         " FROM raw_ym_netting_bonuses FINAL"
                         " WHERE account_id IN {accounts:Array(String)}"
                         " AND event_date BETWEEN {date_from:Date} AND {date_to:Date}",
@@ -1825,7 +1827,7 @@ class FinanceSummaryService:
                             "date_to": date_to,
                         },
                     )
-                    for r in b_rows:
+                    for r in distinct_bonus_rows(b_rows):
                         ev_date = _parse_date(r.get("event_date"))
                         amt = _to_decimal_opt(r.get("amount"))
                         bucket = _classify_bonus_bucket(r)

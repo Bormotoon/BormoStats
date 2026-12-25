@@ -54,6 +54,10 @@ class _FakeResult:
     def __init__(self, rows: list[tuple[Any, ...]] | None = None) -> None:
         self.result_rows = rows or []
 
+    def named_results(self):
+        assert not self.result_rows, "Expected empty legacy service lookup"
+        return iter(())
+
 
 def _ym_two_campaigns_conn() -> dict[str, Connection]:
     return {

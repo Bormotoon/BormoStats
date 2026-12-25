@@ -534,7 +534,7 @@ class _ParityEconomicsCh:
             )
 
         # ---- YM orders, sales, services, bonuses, finance ----
-        if "SELECT account_id, order_id, status, substatus FROM raw_ym_orders FINAL" in s:
+        if "SELECT account_id, order_id, status, substatus, offer_id FROM raw_ym_orders FINAL" in s:
             return _Result(
                 [
                     {

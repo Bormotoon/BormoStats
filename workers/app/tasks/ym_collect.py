@@ -3731,6 +3731,82 @@ def ym_netting_bonuses_month(
         client.close()
 
 
+def _exclude_legacy_services(ch: Any, rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Match legacy lines one-for-one; current rows use stable service_row_id."""
+    from collections import Counter
+
+    if not rows or not hasattr(ch, "query"):
+        return rows
+    money = (
+        "cost_before_netting",
+        "cost_after_netting",
+        "netted_bonuses",
+        "promo_bonuses",
+        "loyalty_discount",
+    )
+
+    def key(row: dict[str, Any]) -> tuple[Any, ...]:
+        return (
+            row["account_id"],
+            str(row["event_date"])[:10],
+            row["service_sheet"],
+            str(row.get("order_id") or ""),
+            row.get("offer_id") or "",
+            row.get("record_type") or "",
+            *[round(Decimal(str(row.get(k) or 0)), 2) for k in money],
+        )
+
+    def _positive_int(val: Any) -> int | None:
+        try:
+            parsed = int(val)
+        except ValueError, TypeError:
+            return None
+        return parsed if parsed > 0 else None
+
+    # Old exports have no business ID or reliable shop/campaign metadata.
+    # Only match identifiable order lines, never combine campaign-level fees.
+    candidates = [
+        r for r in rows if r.get("business_id") and _positive_int(r.get("order_id")) is not None
+    ]
+    if not candidates:
+        return rows
+    aids = sorted({r["account_id"] for r in candidates})
+    oids = sorted(
+        {oid for r in candidates if (oid := _positive_int(r.get("order_id"))) is not None}
+    )
+    dates = sorted({str(r["event_date"])[:10] for r in candidates if r.get("event_date")})
+    date_filter = " AND event_date BETWEEN {min_d:Date} AND {max_d:Date}" if dates else ""
+    remaining: Counter[tuple[Any, ...]] = Counter()
+    chunk_size = 2000
+    for idx in range(0, len(oids), chunk_size):
+        params: dict[str, Any] = {"aids": aids, "oids": oids[idx : idx + chunk_size]}
+        if dates:
+            params["min_d"] = dates[0]
+            params["max_d"] = dates[-1]
+        legacy = ch.query(
+            "SELECT account_id,event_date,service_sheet,order_id,offer_id,record_type,"
+            " cost_before_netting,cost_after_netting,netted_bonuses,promo_bonuses,loyalty_discount"
+            " FROM raw_ym_marketplace_services FINAL WHERE business_id='' AND shop_id=''"
+            f" AND account_id IN {{aids:Array(String)}} AND order_id IN {{oids:Array(UInt64)}}"
+            f"{date_filter}",
+            parameters=params,
+        )
+        remaining.update(key(r) for r in legacy.named_results())
+    if not remaining:
+        return rows
+    pending = []
+    for row in rows:
+        if not row.get("business_id") or not row.get("order_id"):
+            pending.append(row)
+            continue
+        identity = key(row)
+        if remaining[identity]:
+            remaining[identity] -= 1
+        else:
+            pending.append(row)
+    return pending
+
+
 @shared_task(name="tasks.ym_collect.ym_marketplace_services_collect")
 @credentials.marketplace_task("ym")
 @tracked
@@ -3888,10 +3964,14 @@ def ym_marketplace_services_collect(
                     else:
                         routing_stats["other_shop_rows"] += 1
                 if routed_rows:
-                    total_inserted = insert_rows(
-                        ch, "raw_ym_marketplace_services", MARKETPLACE_SERVICES_COLUMNS, routed_rows
-                    )
-            if total_inserted == 0:
+                    pending = _exclude_legacy_services(ch, routed_rows)
+                    if len(pending) != len(routed_rows):
+                        routing_stats["legacy_matches"] = len(routed_rows) - len(pending)
+                    if pending:
+                        total_inserted = insert_rows(
+                            ch, "raw_ym_marketplace_services", MARKETPLACE_SERVICES_COLUMNS, pending
+                        )
+            if total_inserted == 0 and not routing_stats["routed_rows"]:
                 observe_empty_payload("ym_marketplace_services")
         ym_dispatch.commit_download()
         svc_meta: dict[str, Any] = {
