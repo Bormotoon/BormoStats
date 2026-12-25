@@ -2140,7 +2140,11 @@ class ArticleEconomicsService:
                             str(weight_row["business_id"]),
                             campaign,
                         )
-                        window = (weight_row["date_from"], weight_row["date_to"])
+                        w_from = _parse_event_date(weight_row["date_from"])
+                        w_to = _parse_event_date(weight_row["date_to"])
+                        if w_from is None or w_to is None:
+                            continue
+                        window = (w_from, w_to)
                         boost_windows[group][window][str(weight_row["offer_id"])] = number(
                             weight_row["calculated_cost"]
                         )
@@ -2190,7 +2194,7 @@ class ArticleEconomicsService:
                             and (aid_val, oid_str) in ym_sale_orders
                         ):
                             for sku_k, part in _bind_order_skus(
-                                aid_val, oid_str, off_str, cost_after
+                                aid_val, oid_str, off_str, cost_after + netted
                             ):
                                 prior_acceptance[(aid_val, oid_str, sku_k)] += part
                             continue
@@ -2497,25 +2501,10 @@ class ArticleEconomicsService:
             # 4. Load raw_ym_finance (money contour; skip Premia & covered order services)
             ym_finance_days: dict[str, set[date]] = defaultdict(set)
             ym_finance_rows_by_acc: dict[str, int] = defaultdict(int)
-            # Verified act settlements remain in cash reconciliation. Their service
-            # lines have already been recognized on the dates they were provided.
-            settlements = set()
-            try:
-                settlements = set(
-                    self.ch.query(
-                        "SELECT account_id,transaction_id,event_date,act_id,amount"
-                        " FROM ym_verified_service_settlements"
-                        " WHERE account_id IN {ym_accounts:Array(String)}"
-                        " AND event_date BETWEEN {start:Date} AND {stop:Date}",
-                        parameters=ym_params,
-                    ).result_rows
-                )
-            except Exception:
-                LOGGER.debug("ym_settlements_unavailable", exc_info=True)
             ym_fin_ops_sql = (
                 "SELECT account_id, transaction_id, event_date, order_id, offer_id,"
                 " transaction_type, service_type, transaction_source, payment_status,"
-                " service_name, amount, payout, JSONExtractString(payload,'actId') AS act_id"
+                " service_name, amount, payout"
                 " FROM raw_ym_finance FINAL"
                 " WHERE account_id IN {ym_accounts:Array(String)}"
                 " AND (event_date BETWEEN {start:Date} AND {stop:Date}"
@@ -2575,13 +2564,6 @@ class ArticleEconomicsService:
                     if cat in {"sales", "returns"}:
                         continue
 
-                    if (
-                        not oid_str
-                        and not r.get("offer_id")
-                        and (aid_val, r.get("transaction_id"), ev_d, r.get("act_id"), amt)
-                        in settlements
-                    ):
-                        continue
                     exp_field = ym_fin_cat_map.get(cat)
                     if exp_field is None:
                         lower_txt = f"{svc_full} {tx_type}".lower()
@@ -3164,7 +3146,12 @@ class ArticleEconomicsService:
                                 event_pk=f"ym_ad:{sku_ad}",
                                 binding_basis="Только SKU",
                             )
-                    elif amt and ad_mode == "disabled":
+                    elif (
+                        amt
+                        and ad_mode == "disabled"
+                        and aid_val not in ym_boost_impressions_from_services
+                        and ym_fin_unalloc_marketing[aid_val] == ZERO
+                    ):
                         eng_ym = engines[("ym", aid_val)]
                         eng_ym.rows["unallocated"]["marketing"] += amt
                         eng_ym.raw_total -= amt

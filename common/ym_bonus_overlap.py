@@ -4,7 +4,7 @@ import json
 import re
 from collections import defaultdict
 from collections.abc import Iterable
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation
 from typing import Any
 
 MONTHS = [
@@ -58,15 +58,19 @@ def distinct_bonus_rows(rows: Iterable[dict[str, Any]]) -> list[dict[str, Any]]:
             source = 1
         else:
             continue
+        try:
+            amount = Decimal(str(row.get("amount") or 0))
+        except InvalidOperation, ValueError, TypeError:
+            continue
         key = (
             month,
-            Decimal(str(row["amount"])),
+            amount,
+            str(row.get("account_id") or ""),
+            str(row.get("event_date") or "")[:10],
+            str(row.get("order_id") or ""),
             *(
                 row.get(k)
                 for k in (
-                    "account_id",
-                    "event_date",
-                    "order_id",
                     "offer_id",
                     "transaction_type",
                     "transaction_source",

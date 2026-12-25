@@ -3748,7 +3748,7 @@ def _exclude_legacy_services(ch: Any, rows: list[dict[str, Any]]) -> list[dict[s
     def key(row: dict[str, Any]) -> tuple[Any, ...]:
         return (
             row["account_id"],
-            str(row["event_date"]),
+            str(row["event_date"])[:10],
             row["service_sheet"],
             str(row.get("order_id") or ""),
             row.get("offer_id") or "",
@@ -3756,22 +3756,42 @@ def _exclude_legacy_services(ch: Any, rows: list[dict[str, Any]]) -> list[dict[s
             *[round(Decimal(str(row.get(k) or 0)), 2) for k in money],
         )
 
+    def _positive_int(val: Any) -> int | None:
+        try:
+            parsed = int(val)
+        except ValueError, TypeError:
+            return None
+        return parsed if parsed > 0 else None
+
     # Old exports have no business ID or reliable shop/campaign metadata.
     # Only match identifiable order lines, never combine campaign-level fees.
-    candidates = [r for r in rows if r.get("order_id") and r.get("business_id")]
+    candidates = [
+        r for r in rows if r.get("business_id") and _positive_int(r.get("order_id")) is not None
+    ]
     if not candidates:
         return rows
-    legacy = ch.query(
-        "SELECT account_id,event_date,service_sheet,order_id,offer_id,record_type,"
-        " cost_before_netting,cost_after_netting,netted_bonuses,promo_bonuses,loyalty_discount"
-        " FROM raw_ym_marketplace_services FINAL WHERE business_id='' AND shop_id=''"
-        " AND account_id IN {aids:Array(String)} AND order_id IN {oids:Array(UInt64)}",
-        parameters={
-            "aids": sorted({r["account_id"] for r in candidates}),
-            "oids": sorted({int(r["order_id"]) for r in candidates}),
-        },
+    aids = sorted({r["account_id"] for r in candidates})
+    oids = sorted(
+        {oid for r in candidates if (oid := _positive_int(r.get("order_id"))) is not None}
     )
-    remaining = Counter(key(r) for r in legacy.named_results())
+    dates = sorted({str(r["event_date"])[:10] for r in candidates if r.get("event_date")})
+    date_filter = " AND event_date BETWEEN {min_d:Date} AND {max_d:Date}" if dates else ""
+    remaining: Counter[tuple[Any, ...]] = Counter()
+    chunk_size = 2000
+    for idx in range(0, len(oids), chunk_size):
+        params: dict[str, Any] = {"aids": aids, "oids": oids[idx : idx + chunk_size]}
+        if dates:
+            params["min_d"] = dates[0]
+            params["max_d"] = dates[-1]
+        legacy = ch.query(
+            "SELECT account_id,event_date,service_sheet,order_id,offer_id,record_type,"
+            " cost_before_netting,cost_after_netting,netted_bonuses,promo_bonuses,loyalty_discount"
+            " FROM raw_ym_marketplace_services FINAL WHERE business_id='' AND shop_id=''"
+            f" AND account_id IN {{aids:Array(String)}} AND order_id IN {{oids:Array(UInt64)}}"
+            f"{date_filter}",
+            parameters=params,
+        )
+        remaining.update(key(r) for r in legacy.named_results())
     if not remaining:
         return rows
     pending = []

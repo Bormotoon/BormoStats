@@ -43,27 +43,36 @@ def atomic_replace_partitions(
     client.command(f"DROP TABLE IF EXISTS {staging}")
     client.command(f"CREATE TABLE {staging} AS {table_name}")
 
-    insert_re = re.compile(rf"\bINSERT\s+INTO\s+{re.escape(table_name)}\b", re.IGNORECASE)
-    for sql in sql_scripts:
-        rewritten = insert_re.sub(f"INSERT INTO {staging}", sql, count=1)
-        client.command(rewritten, parameters={"days": full_days})
+    try:
+        insert_re = re.compile(rf"\bINSERT\s+INTO\s+{re.escape(table_name)}\b", re.IGNORECASE)
+        for sql in sql_scripts:
+            rewritten = insert_re.sub(f"INSERT INTO {staging}", sql, count=1)
+            client.command(rewritten, parameters={"days": full_days})
 
-    partitions: list[str] = []
-    cur = month_start
-    end_month = ref_day.replace(day=1)
-    while cur <= end_month:
-        partitions.append(cur.strftime("%Y%m"))
-        cur = date(cur.year + 1, 1, 1) if cur.month == 12 else date(cur.year, cur.month + 1, 1)
+        partitions: list[str] = []
+        cur = month_start
+        end_month = ref_day.replace(day=1)
+        while cur <= end_month:
+            partitions.append(cur.strftime("%Y%m"))
+            cur = date(cur.year + 1, 1, 1) if cur.month == 12 else date(cur.year, cur.month + 1, 1)
 
-    # ClickHouse 26.11 rejects an empty source. Preserve any existing partition.
-    if hasattr(client, "query"):
-        active = client.query(f"SELECT DISTINCT _partition_id FROM {staging}").result_rows
-        available = {str(row[0]) for row in active}
-        partitions = [part for part in partitions if part in available]
-    for part in partitions:
-        client.command(f"ALTER TABLE {table_name} REPLACE PARTITION '{part}' FROM {staging}")
-    client.command(f"DROP TABLE IF EXISTS {staging}")
-    return partitions
+        # ClickHouse 26.11 rejects an empty source. Preserve any existing partition.
+        if hasattr(client, "query"):
+            active = client.query(f"SELECT DISTINCT _partition_id FROM {staging}").result_rows
+            available = {str(row[0]) for row in active}
+            skipped = [part for part in partitions if part not in available]
+            if skipped:
+                LOGGER.warning(
+                    "rebuild_empty_staging_partitions_preserved table=%s skipped=%s",
+                    table_name,
+                    skipped,
+                )
+            partitions = [part for part in partitions if part in available]
+        for part in partitions:
+            client.command(f"ALTER TABLE {table_name} REPLACE PARTITION '{part}' FROM {staging}")
+        return partitions
+    finally:
+        client.command(f"DROP TABLE IF EXISTS {staging}")
 
 
 @contextmanager
