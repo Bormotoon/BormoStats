@@ -22,9 +22,7 @@ def covered_days(days: set[str], runs: Iterable[dict[str, Any]]) -> set[str]:
     return covered
 
 
-def has_pending_quota(
-    missing_days: set[str], runs: Iterable[dict[str, Any]]
-) -> bool:
+def has_pending_quota(missing_days: set[str], runs: Iterable[dict[str, Any]]) -> bool:
     """Runs must be scoped to one account and ordered by completion descending."""
     unresolved = set(missing_days)
     for run in runs:
@@ -41,18 +39,23 @@ def has_pending_quota(
         completed_from, completed_to = meta.get("completed_from"), meta.get("completed_to")
         if completed_from and completed_to:
             unresolved = {
-                day for day in unresolved
+                day
+                for day in unresolved
                 if not str(completed_from)[:10] <= day <= str(completed_to)[:10]
             }
         reason = str(meta.get("reason") or run.get("message") or "").lower()
         if status not in {"rate_limited", "partial"} or reason not in {
-            "quota_wait", "rate_limited_420", "rate_limit_budget_exhausted"
+            "quota_wait",
+            "rate_limited_420",
+            "rate_limit_budget_exhausted",
         }:
             continue
         remaining_from = meta.get("remaining_from") or start
         remaining_to = meta.get("remaining_to") or end
-        if remaining_from and remaining_to and any(
-            str(remaining_from)[:10] <= day <= str(remaining_to)[:10] for day in unresolved
+        if (
+            remaining_from
+            and remaining_to
+            and any(str(remaining_from)[:10] <= day <= str(remaining_to)[:10] for day in unresolved)
         ):
             return True
     return False

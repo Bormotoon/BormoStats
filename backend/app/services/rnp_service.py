@@ -1388,6 +1388,7 @@ class RnpService:
         # YM quota diagnostics must follow the missing dates of each account.
         if finance_status != "complete" and "ym" in active_mps:
             from app.services.rnp_finance_status import covered_days, has_pending_quota
+
             from common.task_runs import query_scoped_task_runs
 
             uncovered_keys = set(in_range_sales_keys - fin_keys)
@@ -1395,15 +1396,18 @@ class RnpService:
             for mp, aid in accounts:
                 if mp != "ym":
                     continue
-                missing_days = {day for day, market, account in missing_keys
-                                if market == mp and account == aid}
+                missing_days = {
+                    day for day, market, account in missing_keys if market == mp and account == aid
+                }
                 if not missing_days:
                     continue
                 try:
                     runs = query_scoped_task_runs(
-                        self._ch, allowed_accounts=[(mp, aid)],
+                        self._ch,
+                        allowed_accounts=[(mp, aid)],
                         task_prefix="tasks.ym_collect.ym_finance",
-                        limit=100, allow_unscoped_legacy=False,
+                        limit=100,
+                        allow_unscoped_legacy=False,
                     )
                 except Exception:
                     runs = []
@@ -1411,8 +1415,11 @@ class RnpService:
                 uncovered_keys.difference_update((day, mp, aid) for day in covered)
                 if has_pending_quota(missing_days - covered, runs):
                     finance_status = "rate_limited"
-            if (not uncovered_keys and in_range_fin_days
-                    and (total_fin_rev != 0.0 or total_fin_net != 0.0)):
+            if (
+                not uncovered_keys
+                and in_range_fin_days
+                and (total_fin_rev != 0.0 or total_fin_net != 0.0)
+            ):
                 finance_status = "complete"
 
         if finance_status not in ("complete", "rate_limited") and any(
@@ -1420,7 +1427,11 @@ class RnpService:
         ):
             from common.task_runs import query_scoped_task_runs
 
-            prefixes = [f"tasks.{mp}_collect.{mp}_finance" for mp in active_mps if mp in _VALID_MPS and mp != "ym"]
+            prefixes = [
+                f"tasks.{mp}_collect.{mp}_finance"
+                for mp in active_mps
+                if mp in _VALID_MPS and mp != "ym"
+            ]
             if prefixes:
                 try:
                     scoped_runs = query_scoped_task_runs(
