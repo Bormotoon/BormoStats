@@ -918,8 +918,9 @@ def ozon_stocks_snapshot(account_id: str = OZON_ACCOUNT_ID) -> dict[str, Any]:
             ):
                 from common import ozon_jobs as jobs
 
-                if jobs.managed():
-                    jobs._current.get()["fallback"] = True
+                current_job = jobs._current.get()
+                if current_job is not None:
+                    current_job["fallback"] = True
                 LOGGER.warning("ozon_fbo_analytics_fallback_v4 status=%s", exc.response.status_code)
                 if v4_items is None:
                     v4_items = ozon.stocks()
@@ -1642,7 +1643,7 @@ def ozon_sku_ad_reports_daily(
 
 
 @shared_task(name="tasks.ozon_collect.recover")
-def ozon_recover():
+def ozon_recover() -> None:
     from app.celery_app import celery_app
     from app.utils.ozon_dispatch import recover
 
@@ -1650,7 +1651,7 @@ def ozon_recover():
 
 
 @shared_task(name="tasks.ozon_collect.rebuild")
-def ozon_rebuild(jid):
+def ozon_rebuild(jid: str) -> None:
     from app.utils.ozon_dispatch import rebuild
 
     from common import ozon_jobs as jobs
