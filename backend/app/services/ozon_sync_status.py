@@ -40,7 +40,7 @@ REASONS = {
 
 
 def read_jobs(org: str, accounts: list[str], selected: str | None) -> dict[str, dict[str, Any]]:
-    result = {}
+    result: dict[str, dict[str, Any]] = {}
     for aid in accounts:
         if selected and selected != aid:
             continue
@@ -95,7 +95,10 @@ def enrich(ds: dict[str, Any], jobs: dict[str, Any]) -> None:
     if key == "stocks":
         from common.ozon_policy import lookup
 
-        interval = lookup("seller", "POST", "/v1/analytics/stocks").interval_ms // 1000
+        policy = lookup("seller", "POST", "/v1/analytics/stocks")
+        if policy is None:
+            return
+        interval = policy.interval_ms // 1000
         ds["ozon_quota"] = {
             "interval_seconds": interval,
             "next_attempt_at": job.get("next_attempt_at"),

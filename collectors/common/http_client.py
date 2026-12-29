@@ -26,6 +26,8 @@ class CircuitOpenError(RuntimeError):
 
 
 class JsonHttpClient:
+    quota_owner: str | None = None
+
     def __init__(
         self,
         base_url: str,

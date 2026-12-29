@@ -13,14 +13,16 @@ from collectors.ozon import sku_ad_reports as reports
 CENT = Decimal("0.01")
 
 
-def _dimension(row):
+def _dimension(row: dict[str, Any]) -> tuple[str, str]:
     return (
         row.get("currency") or row.get("currencyCode") or "RUB",
         row.get("expenseType") or "moneySpent",
     )
 
 
-def reconcile(day, expected, data, account_id, run_id):
+def reconcile(
+    day: date, expected: dict[str, Any], data: dict[str, Any], account_id: str, run_id: str
+) -> tuple[dict[str, Any], list[Any]]:
     """Use daily spend as the sole total. Reject conflicting replacements per campaign."""
     coverage = {}
     publish = []
@@ -57,7 +59,15 @@ def reconcile(day, expected, data, account_id, run_id):
     return coverage, publish
 
 
-def _publish(ch, account_id, day, run_id, values, coverage, columns):
+def _publish(
+    ch: Any,
+    account_id: str,
+    day: date,
+    run_id: str,
+    values: list[Any],
+    coverage: dict[str, Any],
+    columns: list[str],
+) -> int:
     if not values:
         return 0
     existing = ch.query(
@@ -66,13 +76,13 @@ def _publish(ch, account_id, day, run_id, values, coverage, columns):
         " AND campaign_id IN {ids:Array(String)}",
         parameters={"account": account_id, "day": day, "ids": sorted({t[3] for t in values})},
     ).result_rows
-    previous = defaultdict(dict)
+    previous: dict[str, dict[str, Any]] = defaultdict(dict)
     for cid, sku, cost in existing:
         previous[cid][sku] = reports.decimal_value(cost)
     new = defaultdict(set)
     for t in values:
         new[t[3]].add(t[4])
-    output = []
+    output: list[Any] = []
     for cid, skus in new.items():
         # A partial response must not erase a better publication or mix two versions.
         if coverage[cid]["state"] == "gap" and sum(previous[cid].values()) > Decimal(
@@ -98,10 +108,10 @@ def collect(
     columns: list[str],
     lock: Any,
     rebuild: Any,
-):
+) -> dict[str, Any]:
     from common.ozon_jobs import Defer, job_id
 
-    days = defaultdict(dict)
+    days: dict[date, dict[str, Any]] = defaultdict(dict)
     for day, cid, cost, payload in ch.query(
         "SELECT day,campaign_id,cost,payload FROM raw_ozon_ads_daily FINAL"
         " WHERE account_id={account:String} AND day BETWEEN {start:Date} AND {stop:Date}"
@@ -116,7 +126,7 @@ def collect(
     done = inserted = 0
     reasons = set()
 
-    def wait(reason, seconds=5):
+    def wait(reason: str, seconds: int = 5) -> None:
         raise Defer(
             seconds, reason, partial=bool(done or inserted), completed_units=done, total_units=total
         )
@@ -152,8 +162,14 @@ def collect(
                     )
 
                     def save(
-                        status, uuid, kind=kind, key=key, day=day, signature=signature, **extra
-                    ):
+                        status: str,
+                        uuid: str,
+                        kind: str = kind,
+                        key: str = key,
+                        day: date = day,
+                        signature: dict[str, Any] = signature,
+                        **extra: Any,
+                    ) -> None:
                         reports.save_job_state(
                             ch,
                             account_id=account_id,
@@ -178,7 +194,7 @@ def collect(
                         wait("report_pending")
                     status = (
                         {"state": "OK"}
-                        if active["status"] == "ready"
+                        if active and active["status"] == "ready"
                         else reports.check_sku_report_status(client, uuid)
                     )
                     state = str(status.get("state", "")).upper()
@@ -188,7 +204,7 @@ def collect(
                         break
                     if state != "OK":
                         wait("report_pending")
-                    if active["status"] != "ready":
+                    if not active or active["status"] != "ready":
                         save("ready", uuid)
                     data = reports.download_sku_report(client, uuid)
                     coverage, values = reconcile(

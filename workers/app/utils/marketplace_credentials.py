@@ -157,7 +157,9 @@ def marketplace_task(provider: str | None = None) -> Callable[[Callable[P, R]], 
                         if provider == "ozon":
                             from app.utils.ozon_dispatch import dispatch
 
-                            return dispatch(fn, dict(bound.arguments), connection, get_ch_client)
+                            return cast(
+                                R, dispatch(fn, dict(bound.arguments), connection, get_ch_client)
+                            )
                         return fn(*bound.args, **bound.kwargs)
                 return fn(*args, **kwargs)
             finally:

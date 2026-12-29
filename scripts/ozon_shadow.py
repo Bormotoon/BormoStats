@@ -14,10 +14,12 @@ import signal
 import subprocess
 import time
 from collections import Counter
+from collections.abc import Iterator
 from contextlib import contextmanager
 from datetime import UTC, datetime
 from pathlib import Path
 from tempfile import NamedTemporaryFile, TemporaryDirectory
+from typing import Any
 
 from redis import Redis
 
@@ -44,12 +46,12 @@ JOURNAL = [
 ]
 
 
-def timestamp():
+def timestamp() -> str:
     return datetime.now(UTC).isoformat(timespec="seconds")
 
 
 @contextmanager
-def private_gate():
+def private_gate() -> Iterator[Gate]:
     with TemporaryDirectory(prefix="oz-shadow-") as directory:
         sock = Path(directory) / "redis.sock"
         cmd = [
@@ -83,9 +85,9 @@ def private_gate():
 
 
 class Observer:
-    def __init__(self, gate):
+    def __init__(self, gate: Gate) -> None:
         self.gate = gate
-        self.result = dict(
+        self.result: dict[str, Any] = dict(
             started_at=timestamp(),
             first_at=None,
             last_at=None,
@@ -97,7 +99,7 @@ class Observer:
             state="observing",
         )
 
-    def record(self, line):
+    def record(self, line: str) -> bool:
         match = HTTP.search(line)
         if not match:
             return False
@@ -127,14 +129,14 @@ class Observer:
             self.gate.cooldown(api, policy.operation, 60000)
         return True
 
-    def save(self, output):
+    def save(self, output: Path) -> None:
         self.result["heartbeat_at"] = timestamp()
         with NamedTemporaryFile("w", dir=output.parent, delete=False) as tmp:
             json.dump(self.result, tmp, indent=2, sort_keys=True)
         os.replace(tmp.name, output)
 
 
-def observe(output, seconds, journal=JOURNAL):
+def observe(output: Path, seconds: float, journal: list[str] = JOURNAL) -> None:
     output.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     # Never overwrite a previous experiment's aggregate.
     output.touch(mode=0o600, exist_ok=False)
@@ -151,7 +153,7 @@ def observe(output, seconds, journal=JOURNAL):
         observer.result["duration_seconds"] = seconds
         stopped = False
 
-        def stop(*_):
+        def stop(*_: Any) -> None:
             nonlocal stopped
             stopped = True
 

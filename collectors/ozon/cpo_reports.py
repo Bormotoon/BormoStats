@@ -46,7 +46,7 @@ def fetch_cpo_report(
             and isinstance(cached.get("report"), dict)
         ):
             parse_cpo_orders(cached["report"], scope, start, stop)
-            return cached["report"]
+            return dict(cached["report"])
         uuid = ""
     if not uuid:
         d1 = f"{start.isoformat()}T00:00:00+03:00"

@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import time
 from datetime import date
+from typing import Any
 from uuid import uuid4
 
 from celery import current_task
@@ -14,7 +15,7 @@ from common.dates_msk import moscow_today
 from common.ozon_policy import mode, owner_key
 
 
-def settings(ch, org, ds):
+def settings(ch: Any, org: str, ds: str) -> tuple[bool, int]:
     defaults = {"stocks": 60, "orders": 30, "ads": 180, "finance": 180, "cis_buyouts": 180}
     if ds not in defaults:
         return True, 3600
@@ -26,7 +27,7 @@ def settings(ch, org, ds):
     return (bool(rows[0][0]), max(1, int(rows[0][1])) * 60) if rows else (True, defaults[ds] * 60)
 
 
-def dispatch(fn, args, conn, ch):
+def dispatch(fn: Any, args: dict[str, Any], conn: Any, ch: Any) -> Any:
     ds = jobs.dataset_for(fn.__name__)
     if not ds or jobs.managed():
         return fn(**args)
@@ -100,7 +101,7 @@ def dispatch(fn, args, conn, ch):
     return perform(job, lambda: fn(**args))
 
 
-def perform(job, fn):
+def perform(job: dict[str, Any], fn: Any) -> Any:
     try:
         with jobs.context(job):
             if mode(jobs.group_for(job["dataset"]), scope=job["scope"]) != "enforce":
@@ -144,7 +145,7 @@ def perform(job, fn):
         raise
 
 
-def recover(app):
+def recover(app: Any) -> None:
     for jid in jobs.due_jobs():
         with jobs.transaction() as db:
             j = db.execute(
@@ -164,7 +165,7 @@ def recover(app):
             app.send_task(j["task"], kwargs=json.loads(j["args"]), headers={"ozon_resume": jid})
 
 
-def rebuild(job):
+def rebuild(job: dict[str, Any]) -> None:
     from app.tasks.marts import build_marts_backfill_days
     from app.tasks.transforms import transform_backfill_days
 

@@ -25,9 +25,10 @@ def insert_rows(client: Any, table: str, columns: list[str], rows: list[dict[str
         return 0
     from common import ozon_jobs as jobs
 
-    if jobs.managed():
+    job = jobs._current.get()
+    if job is not None:
         with jobs.transaction() as db:
-            jobs.check_owner(db, jobs._current.get())
+            jobs.check_owner(db, job)
     data = _extract_columns(columns, rows)
     client.insert(table=table, data=data, column_names=columns)
     observe_rows(table=table, rows=len(rows))

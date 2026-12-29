@@ -228,7 +228,7 @@ def execute(
             gate().release(scope, token)
 
 
-def route(client, method, path, headers, params, body):
+def route(client: Any, method: str, path: str, headers: Any, params: Any, body: Any) -> Any:
     api = "performance" if client.marketplace == "ozon_performance" else "seller"
     p = lookup(api, method, path)
     if p is None:
