@@ -35,6 +35,7 @@ def test_cpo_missing_scope_unknown_expense_duplicate_and_explicit_empty():
         parse_cpo_day({"selected": {"rows": [], "overExpenses": 1}, "all": {"rows": []}}, DAY)
     assert parse_cpo_day(payload([]), DAY) == []
 
+
 def test_cpo_signed_refund():
     rows = parse_cpo_day(payload([order(amount="-100")]), DAY)
     assert rows[0]["cost"] == D(-100)
