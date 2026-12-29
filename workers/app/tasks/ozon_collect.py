@@ -7,6 +7,7 @@ import json
 import logging
 import os
 from datetime import UTC, date, datetime, timedelta
+from decimal import Decimal
 from typing import Any
 from zoneinfo import ZoneInfo
 
@@ -1663,3 +1664,128 @@ def ozon_rebuild(jid: str) -> None:
     job = jobs.claim(jid, rebuilding=True)
     if job:
         rebuild(job)
+
+
+@shared_task(name="tasks.ozon_collect.ozon_cpo_orders_daily")
+@credentials.marketplace_task("ozon")
+def ozon_cpo_orders_daily(
+    account_id: str = OZON_ACCOUNT_ID,
+    date_from: str | None = None,
+    date_to: str | None = None,
+) -> dict[str, Any]:
+    """Refresh both CPO order reports; store only complete paired daily snapshots."""
+    from collectors.ozon.cpo_reports import fetch_cpo_report
+    from common.ozon_cpo import cpo_daily_payloads, parse_cpo_day
+    from common.ozon_jobs import Defer
+
+    task_name = "tasks.ozon_collect.ozon_cpo_orders_daily"
+    run_id, started_at = new_run_context()
+    performance = _ozon_performance_client()
+    if performance is None:
+        return {"status": "skipped", "reason": "missing_performance_credentials"}
+    ch_client = get_ch_client()
+    redis_client = get_redis_client()
+    stop = parse_optional_date(date_to) or (_ozon_today() - timedelta(days=1))
+    start = parse_optional_date(date_from) or (stop - timedelta(days=2))
+    if start > stop:
+        raise ValueError("Invalid CPO collection period")
+    inserted = 0
+    completed_to: date | None = None
+    try:
+        # Same account lock as CPC reports: Ozon allows one generation at a time.
+        with (
+            lock_scope(
+                redis_client=redis_client,
+                source="ozon_sku_ad_reports_daily",
+                account_id=account_id,
+                ttl_seconds=1800,
+                auto_renew=True,
+            ) as lock,
+            performance,
+        ):
+            window_start = start
+            while window_start <= stop:
+                window_end = min(stop, window_start + timedelta(days=29))
+                reports = {}
+                for scope in ("selected", "all"):
+                    lock.ensure_held()
+                    reports[scope] = fetch_cpo_report(
+                        performance,
+                        scope,
+                        window_start,
+                        window_end,
+                        ch=ch_client,
+                        account_id=account_id,
+                    )
+                day_payloads = cpo_daily_payloads(reports, window_start, window_end)
+                rows = []
+                for day, payload in day_payloads.items():
+                    orders = parse_cpo_day(payload, day)
+                    rows.append(
+                        {
+                            "run_id": run_id,
+                            "account_id": account_id,
+                            "day": day,
+                            "row_count": len(orders),
+                            "cost": sum((r["cost"] for r in orders), Decimal(0)),
+                            "payload": json.dumps(payload, ensure_ascii=False),
+                        }
+                    )
+                written = insert_rows(
+                    ch_client,
+                    "raw_ozon_cpo_daily",
+                    ["run_id", "account_id", "day", "row_count", "cost", "payload"],
+                    rows,
+                )
+                inserted += written
+                if written != len(rows):
+                    raise RuntimeError("Not all CPO daily snapshots were stored")
+                completed_to = window_end
+                window_start = window_end + timedelta(days=1)
+        reset_rate_limit_budget(
+            redis_client, marketplace="ozon", source=task_name, account_id=account_id
+        )
+        log_task_run(
+            ch_client,
+            task_name,
+            run_id,
+            started_at,
+            "success",
+            inserted,
+            "Ozon CPO selected and all orders collected",
+            meta={
+                "account_id": account_id,
+                "from_day": start.isoformat(),
+                "to_day": stop.isoformat(),
+            },
+        )
+        return {"status": "success", "rows": inserted}
+    except LockNotAcquiredError:
+        return {"status": "skipped", "reason": "lock_not_acquired"}
+    except httpx.HTTPStatusError as exc:
+        if exc.response is not None and exc.response.status_code == 429:
+            return handle_collector_rate_limit(
+                ch_client,
+                redis_client,
+                marketplace="ozon",
+                exc=exc,
+                task_name=task_name,
+                run_id=run_id,
+                started=started_at,
+                source=task_name,
+                account_id=account_id,
+                total_inserted=inserted,
+                completed_from=start if completed_to else None,
+                completed_to=completed_to,
+                requested_from=start,
+                requested_to=stop,
+                watermark=False,
+                retry_kwargs={"account_id": account_id},
+            )
+        log_task_run(ch_client, task_name, run_id, started_at, "failed", inserted, str(exc))
+        raise
+    except Defer:
+        raise
+    except Exception as exc:
+        log_task_run(ch_client, task_name, run_id, started_at, "failed", inserted, str(exc))
+        raise

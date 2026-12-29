@@ -156,6 +156,10 @@ beat_schedule = {
         "task": "tasks.ozon_collect.ozon_sku_ad_reports_daily",
         "schedule": crontab(minute="45", hour="*/6"),
     },
+    "ozon_cpo_orders_daily": {
+        "task": "tasks.ozon_collect.ozon_cpo_orders_daily",
+        "schedule": crontab(minute="10", hour="3,15"),
+    },
     "ozon_cis_buyouts_daily": {
         "task": "tasks.ozon_collect.ozon_cis_buyouts_daily",
         "schedule": crontab(minute="15", hour="4"),
