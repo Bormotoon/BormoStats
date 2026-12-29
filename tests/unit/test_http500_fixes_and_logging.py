@@ -33,17 +33,15 @@ def test_sales_monthly_sql_safe_for_pyformat_interpolation(marketplace: str) -> 
         "offset": 0,
     }
     assert "AS month" in rendered
-    assert "%Y" not in sql
+    assert "formatDateTime(toStartOfMonth(s.day), '%Y-%m')" in rendered
 
 
 def test_no_sql_query_file_has_unescaped_percent_tokens() -> None:
     """Every pyformat .sql file under backend/app/db/queries/ must escape literal %."""
     bad: list[str] = []
-    # Match any % not followed by (name)s or another %
-    pattern = re.compile(r"%(?!\([A-Za-z0-9_]+\)s|%)")
     for sql_file in sorted(SQL_QUERIES_DIR.glob("*.sql")):
         text = sql_file.read_text(encoding="utf-8")
-        if "%(" in text and pattern.search(text):
+        if "%(" in text and re.search(r"%(?!\([A-Za-z0-9_]+\)s|%)", text.replace("%%", "")):
             bad.append(sql_file.name)
     assert bad == []
 
