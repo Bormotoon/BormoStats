@@ -85,6 +85,10 @@
   - CRUD API для webhook подписок (+ React UI).
   - Marketplace API credentials добавлены в Settings backend'а (WB_TOKEN_STATISTICS, OZON_CLIENT_ID, OZON_API_KEY).
 
+## Backlog / На будущее
+
+- [ ] **Standalone-установщик для Windows (`setup.exe`) и one-click VPS-установщик поверх GHCR** — см. [docs/standalone-installer-rfc.md](standalone-installer-rfc.md) (отложено до появления приоритета).
+
 ---
 
 ### 💡 Подсказки для DeepSeek
