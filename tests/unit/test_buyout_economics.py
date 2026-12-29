@@ -61,7 +61,7 @@ class BuyoutEconomicsTests(unittest.TestCase):
         self.assertEqual(r["revenue"], D(100))
         self.assertEqual(r["eaeu_net"], D(45))
         self.assertEqual(r["commission"], D(52))
-        self.assertEqual(r["delivery"], D(10))
+        self.assertEqual(r["logistics"], D(10))
         self.assertEqual(e.net(), D(83))
         self.assertEqual(e.raw_total, D(83))
         self.assertEqual(r["revenue_rf"], D(100))

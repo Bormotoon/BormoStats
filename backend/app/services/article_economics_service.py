@@ -26,6 +26,7 @@ from common.article_economics import (
     AccrualEconomics,
     metric_row,
     number,
+    ozon_fee_name,
 )
 from common.cogs_resolver import (
     CogsResolutionResult,
@@ -35,6 +36,8 @@ from common.cogs_resolver import (
 from common.finance import classify_ym_finance, classify_ym_netting_contour
 from common.fulfillment import expand_fulfillment_filter, normalize_fulfillment_model
 from common.ozon_buyouts import parse_buyouts
+from common.ozon_cpo import parse_cpo_day
+from common.ozon_finance_control import balance_accrued, reconcile_balance_days, source_amount
 from common.pnl_tax import TaxProfile, calculate_tax
 from common.ym_bonus_overlap import distinct_bonus_rows
 
@@ -403,6 +406,11 @@ class ArticleEconomicsService:
                     first_run = scoped_runs[0]
                     r_status = str(first_run.get("status") or "")
                     r_msg = first_run.get("message")
+                    if r_status == "partial" and (first_run.get("meta") or {}).get("reason") in {
+                        "partial_finance_day",
+                        "all_rows_rejected_or_filtered",
+                    }:
+                        return r_status, "Финансовый отчёт Ozon содержит неполностью принятый день."
                     if r_status in {"rate_limited", "partial"}:
                         return r_status, rate_limit_msg
                     if r_status == "failed":
@@ -415,15 +423,20 @@ class ArticleEconomicsService:
         ozon_accounts = [aid for mp, aid in accounts if mp == "ozon"]
         ozon_finance_days: dict[str, set[date]] = defaultdict(set)
         ozon_finance_rows_by_acc: dict[str, int] = defaultdict(int)
+        ozon_balance_reconciliation: dict[str, dict[str, Any]] = {}
+        ozon_raw_daily: dict[str, dict[date, Decimal]] = defaultdict(dict)
+        ozon_raw_invalid: set[str] = set()
         ozon_sales_loaded_by_acc: set[str] = set()
         ozon_ads_loaded = False
         ozon_cis_events: dict[tuple[str, str], list[tuple[date, str, Decimal]]] = defaultdict(list)
-        ozon_cis_seen: set[tuple[str, str, str]] = set()
+        cis_unconfirmed: dict[tuple[str, str], Decimal] = defaultdict(lambda: ZERO)
+        cis_unconfirmed_qty: dict[tuple[str, str], Decimal] = defaultdict(lambda: ZERO)
         if ozon_accounts:
             ozon_params = {**params, "ozon_accounts": ozon_accounts}
             ozon_posting_models: dict[tuple[str, str], str] = {}
+            ozon_posting_dates: dict[tuple[str, str], str] = {}
             ozon_delivered_postings: dict[str, set[str]] = defaultdict(set)
-            ozon_seen_op_ids: dict[str, set[str]] = defaultdict(set)
+            ozon_seen_op_ids: dict[str, set[tuple[date, str]]] = defaultdict(set)
             ozon_delivery_applied = False
             with contextlib.suppress(Exception):
                 for p_aid, p_num, p_raw in self.ch.query(
@@ -448,6 +461,8 @@ class ArticleEconomicsService:
                             pm = "FBO"
                     if pm and p_num:
                         ozon_posting_models[(str(p_aid), str(p_num))] = pm
+                    if p_num and p_obj.get("created_at"):
+                        ozon_posting_dates[(str(p_aid), str(p_num))] = str(p_obj["created_at"])
                     if recognition_mode == "delivery" and p_num:
                         p_status = str(p_obj.get("status") or "").strip().lower()
                         if (
@@ -531,11 +546,17 @@ class ArticleEconomicsService:
                                 if not op_model:
                                     excluded_unattributed_rub += number(payload.get("total_amount"))
                                 continue
+                            source_posting = str(payload.get("accrual_id") or "")
+                            if (acc_s, source_posting) in ozon_posting_dates:
+                                payload["_bormostats_order_created_at"] = ozon_posting_dates[
+                                    (acc_s, source_posting)
+                                ]
                             engines[("ozon", acc_s)].add(payload)
                             ozon_finance_rows_by_acc[acc_s] += 1
 
             api_ozon_accounts = [a for a in ozon_accounts if a not in snapshot_accounts]
-            ops_sql = """SELECT account_id, payload FROM raw_ozon_finance_ops FINAL
+            ops_sql = """SELECT account_id, payload, type, operation_id
+              FROM raw_ozon_finance_ops FINAL
               WHERE account_id IN {api_ozon_accounts:Array(String)} AND source='accrual_by_day'
               AND operation_ts >= toDateTime(addDays({start:Date},-1), 'Europe/Moscow')
               AND operation_ts < toDateTime(addDays({stop:Date},2), 'Europe/Moscow')"""
@@ -548,25 +569,55 @@ class ArticleEconomicsService:
                     )
                     with stream:
                         for block in stream:
-                            for acc_id, raw in block:
+                            for op_row in block:
+                                acc_id, raw = op_row[:2]
                                 acc_str = str(acc_id)
                                 payload = json.loads(raw, parse_float=Decimal)
+                                if len(op_row) > 2 and op_row[2]:
+                                    payload["_bormostats_operation_type"] = str(op_row[2])
                                 op_date_raw = str(payload.get("date") or "")[:10]
                                 if len(op_date_raw) == 10:
                                     try:
                                         op_day_parsed = date.fromisoformat(op_date_raw)
                                     except ValueError:
+                                        ozon_raw_invalid.add(acc_str)
                                         continue
                                     if op_day_parsed < date_from or op_day_parsed > date_to:
                                         continue
                                     ozon_finance_days[acc_str].add(op_day_parsed)
                                 else:
+                                    ozon_raw_invalid.add(acc_str)
                                     continue
                                 op_id_val = str(
-                                    payload.get("operation_id") or payload.get("accrual_id") or ""
+                                    payload.get("operation_id")
+                                    or payload.get("accrual_id")
+                                    or (op_row[3] if len(op_row) > 3 else "")
+                                    or ""
                                 ).strip()
-                                if op_id_val:
-                                    ozon_seen_op_ids[acc_str].add(op_id_val)
+                                if not op_id_val:
+                                    # Historical malformed data must remain visible as unverified,
+                                    # not disappear from the financial total; new loads reject it.
+                                    ozon_raw_invalid.add(acc_str)
+                                elif (op_day_parsed, op_id_val) in ozon_seen_op_ids[acc_str]:
+                                    ozon_raw_invalid.add(acc_str)
+                                    continue
+                                else:
+                                    ozon_seen_op_ids[acc_str].add((op_day_parsed, op_id_val))
+                                    if not payload.get("accrual_id"):
+                                        payload["accrual_id"] = op_id_val
+                                try:
+                                    raw_amount = source_amount(payload.get("total_amount"))
+                                    currency = payload.get("total_amount") or {}
+                                    if isinstance(currency, dict) and currency.get(
+                                        "currency"
+                                    ) not in (None, "", "RUB"):
+                                        raise ValueError("Non-RUB accrual")
+                                    day_sums = ozon_raw_daily[acc_str]
+                                    day_sums[op_day_parsed] = (
+                                        day_sums.get(op_day_parsed, ZERO) + raw_amount
+                                    )
+                                except ValueError:
+                                    ozon_raw_invalid.add(acc_str)
                                 posting = payload.get("posting") or {}
                                 op_model = _ozon_op_model(acc_str, payload)
                                 if op_model:
@@ -580,6 +631,15 @@ class ArticleEconomicsService:
                                             payload.get("total_amount")
                                         )
                                     continue
+                                order_key = str(
+                                    posting.get("posting_number")
+                                    or payload.get("unit_number")
+                                    or ""
+                                )
+                                if (acc_str, order_key) in ozon_posting_dates:
+                                    payload["_bormostats_order_created_at"] = ozon_posting_dates[
+                                        (acc_str, order_key)
+                                    ]
                                 engines[("ozon", acc_str)].add(payload)
                                 ozon_finance_rows_by_acc[acc_str] += 1
                                 has_sku = any(
@@ -590,13 +650,7 @@ class ArticleEconomicsService:
                                 if non_item:
                                     amt = -number(non_item.get("accrued"))
                                     if amt != ZERO:
-                                        op_name = str(
-                                            non_item.get("type_name")
-                                            or non_item.get("title")
-                                            or payload.get("operation_type_name")
-                                            or payload.get("operation_type")
-                                            or "Услуга Ozon"
-                                        )
+                                        op_name = str(ozon_fee_name(non_item, payload))
                                         lbl = (
                                             f"{op_name} ({op_date_raw})" if op_date_raw else op_name
                                         )
@@ -604,12 +658,7 @@ class ArticleEconomicsService:
                                 for fee in (payload.get("container_fees") or {}).get("fees") or []:
                                     amt = -number(fee.get("accrued"))
                                     if amt != ZERO:
-                                        op_name = str(
-                                            fee.get("type_name")
-                                            or fee.get("title")
-                                            or payload.get("operation_type_name")
-                                            or "Услуга Ozon"
-                                        )
+                                        op_name = str(ozon_fee_name(fee, payload))
                                         lbl = (
                                             f"{op_name} ({op_date_raw})" if op_date_raw else op_name
                                         )
@@ -634,6 +683,7 @@ class ArticleEconomicsService:
                                         )
                                         unattributed_ops[("ozon", acc_str)][lbl] += amt
                 except Exception:
+                    ozon_raw_invalid.update(api_ozon_accounts)
                     LOGGER.exception(
                         "article_economics_ozon_ops_failed",
                         organization_id=self.org,
@@ -711,10 +761,13 @@ class ArticleEconomicsService:
                                     or payload.get("accrual_id")
                                     or ""
                                 ).strip()
-                                if op_id_val and op_id_val in ozon_seen_op_ids[acc_str]:
+                                if (
+                                    op_id_val
+                                    and (op_day_ext, op_id_val) in ozon_seen_op_ids[acc_str]
+                                ):
                                     continue
                                 if op_id_val:
-                                    ozon_seen_op_ids[acc_str].add(op_id_val)
+                                    ozon_seen_op_ids[acc_str].add((op_day_ext, op_id_val))
                                 op_model = _ozon_op_model(acc_str, payload)
                                 if allowed_models and op_model not in allowed_models:
                                     continue
@@ -733,10 +786,11 @@ class ArticleEconomicsService:
             snapshots: list[tuple[Any, ...]] = []
             cis_sql = (
                 "SELECT account_id, day, sku, offer_id, product_name AS title,"
-                " seller_price AS price, quantity, amount, payload "
+                " seller_price AS price, quantity, amount, payload, posting_number "
                 "FROM raw_ozon_cis_buyouts FINAL"
                 " WHERE account_id IN {ozon_accounts:Array(String)}"
                 " AND day >= {start:Date} AND day <= {stop:Date}"
+                " ORDER BY account_id, day, posting_number, sku"
             )
             if not allowed_models:
                 try:
@@ -766,89 +820,99 @@ class ArticleEconomicsService:
                         )
 
             for row in snapshots:
-                if len(row) >= 9:
-                    (
-                        account,
-                        day,
-                        sku_col,
-                        offer_col,
-                        title_col,
-                        price_col,
-                        qty_col,
-                        amt_col,
-                        raw,
-                    ) = row[:9]
-                    acc_str = str(account)
-                    day_val = (
-                        date.fromisoformat(str(day)[:10]) if not isinstance(day, date) else day
+                account, day = row[:2]
+                acc_str = str(account)
+                day_val = date.fromisoformat(str(day)[:10]) if not isinstance(day, date) else day
+                covered_cis.add((acc_str, day_val))
+                raw = row[8] if len(row) >= 9 else row[2]
+                try:
+                    payload = (
+                        json.loads(raw, parse_float=Decimal)
+                        if isinstance(raw, str)
+                        else (raw or {})
                     )
-                    covered_cis.add((acc_str, day_val))
-                    if (sku_col or offer_col or qty_col or amt_col) and (
-                        not (raw and isinstance(raw, str) and raw.strip().startswith("{"))
-                        or '"products"' not in str(raw)
-                    ):
-                        qty = number(qty_col or 1)
-                        price = number(price_col or 0)
-                        amt = number(amt_col or 0)
-                        p_line = {
-                            "products": [
-                                {
-                                    "sku": str(sku_col).strip(),
-                                    "posting_number": str(offer_col or sku_col).strip(),
-                                    "offer_id": str(offer_col or "").strip(),
-                                    "name": str(title_col or ""),
-                                    "quantity": qty,
-                                    "seller_price_per_instance": price,
-                                    "amount": amt,
-                                }
-                            ]
-                        }
-                        engines[("ozon", acc_str)].add_buyouts(day_val, p_line, mode=eaeu_mode)
-                        if resolved_cogs_method != "flat" and eaeu_mode != "exclude":
-                            for rec in parse_buyouts(p_line):
-                                ident = (rec["posting_number"], rec["sku"])
-                                if (
-                                    ident not in engines[("ozon", acc_str)].domestic_sales
-                                    and (acc_str, *ident) not in ozon_cis_seen
-                                ):
-                                    ozon_cis_seen.add((acc_str, *ident))
-                                    ozon_cis_events[(acc_str, rec["sku"])].append(
-                                        (day_val, rec["posting_number"], rec["quantity"])
-                                    )
-                        sku_cards_fallback.setdefault(
-                            ("ozon", str(sku_col).strip()),
-                            {"offer_id": str(offer_col or ""), "title": str(title_col or "")},
-                        )
+                except ValueError, TypeError:
+                    payload = {}
+                if not isinstance(payload, dict):
+                    payload = {}
+                if len(row) >= 9 and not isinstance(payload.get("products"), list):
+                    _, _, sku_col, offer_col, title_col, price_col, qty_col, amt_col, _ = row[:9]
+                    if not (sku_col or offer_col or qty_col or amt_col):
                         continue
-                else:
-                    account, day, raw = row[0], row[1], row[2]
-                    acc_str = str(account)
-                    day_val = (
-                        date.fromisoformat(str(day)[:10]) if not isinstance(day, date) else day
-                    )
-                    covered_cis.add((acc_str, day_val))
-
-                payload = (
-                    json.loads(raw, parse_float=Decimal) if isinstance(raw, str) else (raw or {})
-                )
-                if isinstance(payload, dict):
-                    engines[("ozon", acc_str)].add_buyouts(day_val, payload, mode=eaeu_mode)
-                    for record in parse_buyouts(payload):
-                        sku_str = str(record["sku"])
-                        if resolved_cogs_method != "flat" and eaeu_mode != "exclude":
-                            ident = (record["posting_number"], sku_str)
-                            if (
-                                ident not in engines[("ozon", acc_str)].domestic_sales
-                                and (acc_str, *ident) not in ozon_cis_seen
-                            ):
-                                ozon_cis_seen.add((acc_str, *ident))
-                                ozon_cis_events[(acc_str, sku_str)].append(
-                                    (day_val, record["posting_number"], record["quantity"])
+                    raw_posting = str(payload.get("posting_number") or "").strip()
+                    column_posting = str(row[9] or "").strip() if len(row) >= 10 else ""
+                    actual_posting = raw_posting or column_posting
+                    if raw_posting and column_posting and raw_posting != column_posting:
+                        actual_posting = ""
+                    if actual_posting in (str(sku_col).strip(), str(offer_col or "").strip()):
+                        actual_posting = ""  # never synthesize an order key from the article
+                    payload = {
+                        "products": [
+                            {
+                                "sku": str(sku_col).strip(),
+                                "posting_number": actual_posting,
+                                "offer_id": str(offer_col or "").strip(),
+                                "name": str(title_col or ""),
+                                "quantity": payload.get("quantity")
+                                if payload.get("quantity") is not None
+                                else qty_col,
+                                "seller_price_per_instance": payload.get(
+                                    "seller_price_per_instance"
                                 )
-                        sku_cards_fallback.setdefault(
-                            ("ozon", sku_str),
-                            {"offer_id": record["offer_id"], "title": record["title"]},
-                        )
+                                if payload.get("seller_price_per_instance") is not None
+                                else price_col,
+                                "amount": payload.get("amount")
+                                if payload.get("amount") is not None
+                                else amt_col,
+                            }
+                        ]
+                    }
+                valid_products = []
+                for rec in payload.get("products") or []:
+                    if not isinstance(rec, dict):
+                        continue
+                    sku_str = str(rec.get("sku") or "").strip()
+                    posting = str(rec.get("posting_number") or "").strip()
+                    offer = str(rec.get("offer_id") or "").strip()
+                    if eaeu_mode == "exclude":
+                        continue
+                    if not posting or posting in {sku_str, offer}:
+                        unconfirmed_key = (acc_str, sku_str or "unallocated")
+                        cis_unconfirmed[unconfirmed_key] += number(rec.get("amount"))
+                        cis_unconfirmed_qty[unconfirmed_key] += number(rec.get("quantity"))
+                        _ = engines[("ozon", acc_str)].rows[unconfirmed_key[1]]
+                        continue
+                    try:
+                        parse_buyouts({"products": [rec]})
+                    except ValueError:
+                        unconfirmed_key = (acc_str, sku_str or "unallocated")
+                        cis_unconfirmed[unconfirmed_key] += number(rec.get("amount"))
+                        cis_unconfirmed_qty[unconfirmed_key] += number(rec.get("quantity"))
+                        _ = engines[("ozon", acc_str)].rows[unconfirmed_key[1]]
+                        continue
+                    valid_products.append(rec)
+                    sku_cards_fallback.setdefault(
+                        ("ozon", sku_str), {"offer_id": offer, "title": str(rec.get("name") or "")}
+                    )
+                # Process individually: a repeated SKU/posting is deduplicated by the engine.
+                for rec in valid_products:
+                    engines[("ozon", acc_str)].add_buyouts(
+                        day_val, {"products": [rec]}, mode=eaeu_mode
+                    )
+
+            for aid in ozon_accounts:
+                eng_cis = engines[("ozon", aid)]
+                for day_str, posting, sku_str, qty in eng_cis.buyout_events:
+                    ozon_cis_events[(aid, sku_str)].append(
+                        (date.fromisoformat(day_str), posting, qty)
+                    )
+                for _, sku_str in eng_cis.buyout_conflicts:
+                    cis_unconfirmed.setdefault((aid, sku_str), ZERO)
+            if cis_unconfirmed:
+                warnings.append(
+                    "Часть выкупов ЕАЭС не подтверждена идентификатором "
+                    "или имеет конфликт количества. Суммы не добавлены повторно."
+                )
 
             requested_days = [
                 date_from + timedelta(days=i) for i in range((date_to - date_from).days + 1)
@@ -861,7 +925,7 @@ class ArticleEconomicsService:
                     if (account, day) not in covered_cis
                 }
             )
-            cis_complete = not cis_missing_days
+            cis_complete = not cis_missing_days and not cis_unconfirmed
 
             sku_ads_by_acc: dict[str, list[tuple[Any, ...]]] = defaultdict(list)
             ad_sql = (
@@ -885,12 +949,41 @@ class ArticleEconomicsService:
                 )
                 warnings.append("Не удалось загрузить рекламные отчёты Ozon из ClickHouse.")
 
+            cpo_by_acc: dict[str, dict[str, list[dict[str, Any]]]] = defaultdict(dict)
+            if not allowed_models:
+                try:
+                    for aid_c, day_c, count_c, cost_c, payload_c in self.ch.query(
+                        "SELECT account_id, day, row_count, cost, payload"
+                        " FROM raw_ozon_cpo_daily FINAL"
+                        " WHERE account_id IN {ozon_accounts:Array(String)}"
+                        " AND day BETWEEN {start:Date} AND {stop:Date}",
+                        parameters=ozon_params,
+                    ).result_rows:
+                        if str(aid_c) not in ozon_accounts or str(aid_c) in snapshot_accounts:
+                            continue
+                        try:
+                            day_obj = date.fromisoformat(str(day_c)[:10])
+                            rows_c = parse_cpo_day(json.loads(payload_c), day_obj)
+                            if len(rows_c) != int(count_c) or sum(
+                                (x["cost"] for x in rows_c), ZERO
+                            ) != number(cost_c):
+                                raise ValueError("CPO snapshot totals do not reconcile")
+                            cpo_by_acc[str(aid_c)][day_obj.isoformat()] = rows_c
+                            ozon_ads_loaded = True
+                        except ValueError, TypeError, KeyError:
+                            warnings.append("Неподтверждённый снимок CPO Ozon: расход не разнесён.")
+                except Exception:
+                    if any(engines[("ozon", aid)].cpo_charges for aid in ozon_accounts):
+                        warnings.append("Отчёт CPO Ozon ещё не загружен или недоступен.")
+
             for aid in ozon_accounts:
                 eng = engines[("ozon", aid)]
                 allocated_by_key[("ozon", aid)] = eng.allocate()
                 linked_ads, matched_campaigns = eng.bind_ad_costs(
                     sku_ads_by_acc.get(aid, []), ad_mode=ad_mode
                 )
+                if eng.cpo_charges or cpo_by_acc.get(aid):
+                    linked_ads += eng.bind_cpo_costs(cpo_by_acc.get(aid, {}), ad_mode=ad_mode)
                 if linked_ads:
                     allocated_by_key[("ozon", aid)]["marketing"] = (
                         allocated_by_key[("ozon", aid)].get("marketing", ZERO) - linked_ads
@@ -931,6 +1024,71 @@ class ArticleEconomicsService:
             except Exception:
                 pass
             ozon_sales_loaded = bool(ozon_sales_loaded_by_acc)
+
+            # Independent day-level control from raw official balance response. This is
+            # deliberately separate from delivery recognition, EAEU and SKU allocations.
+            balance_values: dict[str, dict[date, Decimal]] = defaultdict(dict)
+            balance_invalid: set[str] = set()
+            try:
+                for aid_b, day_b, raw_b in self.ch.query(
+                    "SELECT account_id, day, payload FROM raw_ozon_finance_balance FINAL"
+                    " WHERE account_id IN {ozon_accounts:Array(String)}"
+                    " AND day BETWEEN {start:Date} AND {stop:Date}",
+                    parameters=ozon_params,
+                ).result_rows:
+                    aid_b = str(aid_b)
+                    if aid_b not in ozon_accounts:
+                        continue
+                    try:
+                        d_b = date.fromisoformat(str(day_b)[:10])
+                        obj_b = (
+                            json.loads(raw_b, parse_float=Decimal)
+                            if isinstance(raw_b, str)
+                            else raw_b
+                        )
+                        balance_values[aid_b][d_b] = balance_accrued(obj_b)
+                    except ValueError, TypeError:
+                        balance_invalid.add(aid_b)
+            except Exception:
+                balance_invalid.update(ozon_accounts)
+            confirmed_empty: dict[str, set[date]] = defaultdict(set)
+            try:
+                from common.task_runs import query_scoped_task_runs
+
+                runs = query_scoped_task_runs(
+                    self.ch,
+                    allowed_accounts=[("ozon", aid) for aid in ozon_accounts],
+                    task_names=[
+                        "tasks.ozon_collect.ozon_finance_incremental",
+                        "tasks.ozon_collect.ozon_finance_backfill_days",
+                    ],
+                    limit=500,
+                )
+                for run in runs:
+                    meta = run.get("meta") or {}
+                    aid_e = str(meta.get("account_id") or "")
+                    if aid_e not in ozon_accounts or run.get("status") != "success":
+                        continue
+                    for day_e in meta.get("confirmed_empty_days") or []:
+                        confirmed_empty[aid_e].add(date.fromisoformat(str(day_e)))
+            except Exception:
+                pass
+            for aid_b in ozon_accounts:
+                control = reconcile_balance_days(
+                    requested_days,
+                    ozon_raw_daily.get(aid_b, {}),
+                    balance_values.get(aid_b, {}),
+                    confirmed_empty=confirmed_empty.get(aid_b, set()),
+                    source_errors=aid_b in ozon_raw_invalid or aid_b in balance_invalid,
+                )
+                if aid_b in snapshot_accounts:
+                    control["status"] = "not_applicable"
+                    control["basis"] = "Выбран снимок XLSX, не API начислений"
+                ozon_balance_reconciliation[aid_b] = control
+                if control["status"] == "mismatch":
+                    warnings.append(
+                        "Ozon: начисления API и баланс расходятся по датам; требуется сверка."
+                    )
 
             # Reconcile Ozon with mrt_finance_daily & check completeness
             ozon_finance_status = "complete"
@@ -1008,11 +1166,41 @@ class ArticleEconomicsService:
                             f"Финансовые транзакции Ozon покрывают "
                             f"{covered_oz_cnt} из {total_req_days} дн. периода."
                         )
-                if fin_days > 0 or target_net != ZERO:
+                # The raw balance API is the independent accounting control.
+                # Never compare a partial mart total against the full raw period
+                # or include separate EAEU receipts in the internal-RF control.
+                if not allowed_models and aid_val not in snapshot_accounts:
+                    control = ozon_balance_reconciliation.get(aid_val, {})
+                    compared = int(control.get("compared_days") or 0)
+                    if compared < total_req_days or control.get("source_errors"):
+                        # Legacy closed zero periods are supported only with full
+                        # mart coverage and no sales, raw accruals or EAEU receipts.
+                        # Missing finance for an active account is never zero.
+                        confirmed_empty_mart = (
+                            compared == 0
+                            and not control.get("source_errors")
+                            and fin_days >= total_req_days
+                            and target_net == ZERO
+                            and raw_fin_rows == 0
+                            and eng.raw_total == ZERO
+                            and aid_val not in ozon_sales_loaded_by_acc
+                        )
+                        if not confirmed_empty_mart:
+                            reconciliation_unavailable_accounts.append(f"ozon:{aid_val}")
+                    else:
+                        delta = Decimal(str(control.get("signed_delta_rub") or 0))
+                        if abs(delta) >= CENT:
+                            unreconciled_delta_total += delta
+                            unreconciled_breakdown[f"ozon:{aid_val}"] = float(delta)
+                elif fin_days >= total_req_days:
+                    # Scope-filtered or imported XLSX mode lacks comparable raw
+                    # account balances; compare a complete matching mart only.
                     delta = target_net - eng.raw_total
-                    if abs(delta) > Decimal("0.01"):
+                    if abs(delta) > CENT:
                         unreconciled_delta_total += delta
                         unreconciled_breakdown[f"ozon:{aid_val}"] = float(delta)
+                elif fin_days or raw_fin_rows:
+                    reconciliation_unavailable_accounts.append(f"ozon:{aid_val}")
 
             mp_finance_status["ozon"] = ozon_finance_status
             mp_last_finance_at["ozon"] = ozon_last_finance_at
@@ -1022,8 +1210,27 @@ class ArticleEconomicsService:
                 if (ozon_sales_loaded or any(ozon_finance_rows_by_acc.values()))
                 else "missing",
                 "finance": ozon_finance_status,
+                "balance": (
+                    "loaded"
+                    if all(c["status"] == "matched" for c in ozon_balance_reconciliation.values())
+                    else "missing"
+                    if all(
+                        c["status"] == "unavailable" for c in ozon_balance_reconciliation.values()
+                    )
+                    else "partial"
+                ),
                 "cis": "loaded" if cis_complete else "partial",
-                "ads": "loaded" if ozon_ads_loaded else "missing",
+                "ads": (
+                    "partial"
+                    if ozon_ads_loaded
+                    and any(
+                        engines[("ozon", aid)].ad_allocation_status in ("partial", "unallocated")
+                        for aid in ozon_accounts
+                    )
+                    else "loaded"
+                    if ozon_ads_loaded
+                    else "missing"
+                ),
             }
 
         # WB branch
@@ -3909,10 +4116,13 @@ class ArticleEconomicsService:
                 is_zero_confirmed = offer in confirmed_zero_offers
                 sku_sales = [e for e in mp_engine.sale_events if e[2] == sku]
                 sku_returns = [e for e in mp_engine.return_events if e[2] == sku]
+                sku_cis_events = ozon_cis_events.get((aid, sku), []) if mp == "ozon" else []
+                dated_cost_movements = bool(sku_sales or sku_returns or sku_cis_events)
+                resolved_cost_events: list[tuple[str, str, Decimal, Decimal, str]] = []
                 unlinked_return = False
                 eaeu_cogs_override: Decimal | None = None
 
-                if sku == "unallocated" or units == ZERO:
+                if sku == "unallocated" or (units == ZERO and not dated_cost_movements):
                     r["cogs"] = cost * units if (cost is not None and units != ZERO) else ZERO
                     cost_status = "not_applicable" if units == ZERO else "confirmed"
                 elif (
@@ -3948,7 +4158,7 @@ class ArticleEconomicsService:
                         r["cogs"] = dom_c + cis_c
                         eaeu_cogs_override = cis_c if r["cis_qty"] != ZERO else ZERO
                         cost_status = "confirmed_zero" if r["cogs"] == ZERO else "confirmed"
-                elif (sku_sales or sku_returns) and offer in history_cost_series:
+                elif dated_cost_movements and offer in history_cost_series:
                     series = history_cost_series[offer]
                     distinct_rates = {entry[1] for entry in series}
                     sale_day_by_posting = {e[1]: e[0] for e in sku_sales if e[1]}
@@ -3965,6 +4175,9 @@ class ArticleEconomicsService:
                             unconf_zero_rate = True
                         else:
                             total_cogs += rate_val * s_qty
+                            resolved_cost_events.append(
+                                (s_day_str, _p_num, s_qty, rate_val, "РФ продажа")
+                            )
 
                     for _r_day_str, r_posting, _r_sku, r_qty in sku_returns:
                         orig_day_str = sale_day_by_posting.get(r_posting)
@@ -4047,15 +4260,37 @@ class ArticleEconomicsService:
                             unconf_zero_rate = True
                         else:
                             total_cogs -= rate_val * abs(r_qty)
+                            resolved_cost_events.append(
+                                (_r_day_str, r_posting, -abs(r_qty), rate_val, "РФ возврат")
+                            )
 
-                    if r["cis_qty"] != ZERO:
-                        rate_val, rate_cz = _find_historical_rate(offer, date_to)
-                        if rate_val is None:
+                    cis_cogs = ZERO
+                    if r["cis_qty"] != ZERO or sku_cis_events:
+                        if sum((ev[2] for ev in sku_cis_events), ZERO) != r["cis_qty"]:
                             missing_rate = True
-                        elif rate_val == ZERO and not rate_cz and calc_version == "v2":
-                            unconf_zero_rate = True
-                        else:
-                            total_cogs += rate_val * r["cis_qty"]
+                        cis_sale_dates = {
+                            posting: day for day, posting, qty in sku_cis_events if qty > ZERO
+                        }
+                        for c_day, c_posting, c_qty in sku_cis_events:
+                            rate_day = c_day
+                            if c_qty < ZERO:
+                                if c_posting in cis_sale_dates:
+                                    rate_day = cis_sale_dates[c_posting]
+                                elif len(distinct_rates) != 1:
+                                    unlinked_return = True
+                                    continue
+                            rate_val, rate_cz = _find_historical_rate(offer, rate_day)
+                            if rate_val is None:
+                                missing_rate = True
+                            elif rate_val == ZERO and not rate_cz and calc_version == "v2":
+                                unconf_zero_rate = True
+                            else:
+                                cis_cogs += rate_val * c_qty
+                                resolved_cost_events.append(
+                                    (c_day.isoformat(), c_posting, c_qty, rate_val, "ЕАЭС")
+                                )
+                        total_cogs += cis_cogs
+                        eaeu_cogs_override = cis_cogs
 
                     if unlinked_return:
                         r["cogs"] = None
@@ -4079,6 +4314,62 @@ class ArticleEconomicsService:
                     r["cogs"] = cost * units
                     cost_status = "confirmed_zero" if cost == ZERO else "confirmed"
 
+                if (
+                    r["cogs"] is not None
+                    and not resolved_cost_events
+                    and cost is not None
+                    and resolved_cogs_method == "flat"
+                    and dated_cost_movements
+                    and offer not in history_cost_series
+                ):
+                    candidate_costs = (
+                        [
+                            (day, posting, qty, cost, "РФ продажа")
+                            for day, posting, _, qty in sku_sales
+                        ]
+                        + [
+                            (day, posting, -abs(qty), cost, "РФ возврат")
+                            for day, posting, _, qty in sku_returns
+                        ]
+                        + [
+                            (day.isoformat(), posting, qty, cost, "ЕАЭС")
+                            for day, posting, qty in sku_cis_events
+                        ]
+                    )
+                    if (
+                        sum((qty * rate for _, _, qty, rate, _ in candidate_costs), ZERO)
+                        == r["cogs"]
+                    ):
+                        resolved_cost_events = candidate_costs
+                if (
+                    collect_operations
+                    and mp == "ozon"
+                    and r["cogs"] is not None
+                    and resolved_cost_events
+                    and sum((qty * rate for _, _, qty, rate, _ in resolved_cost_events), ZERO)
+                    == r["cogs"]
+                ):
+                    for index, (ev_day, order, qty, unit_rate, region) in enumerate(
+                        resolved_cost_events
+                    ):
+                        if qty * unit_rate == ZERO:
+                            continue
+                        key = f"cogs:{sku}:{order}:{ev_day}:{index}"
+                        mp_engine._log_op(
+                            source="cost_ledger",
+                            day=ev_day,
+                            operation_id=key,
+                            operation_type=f"Себестоимость ({region}; {unit_rate} ₽/шт.)",
+                            sku=sku,
+                            offer_id=offer,
+                            qty_contribution=0,
+                            amount=-(qty * unit_rate),
+                            bucket="C",
+                            order_id=order,
+                            event_pk=key,
+                            binding_basis="Заказ и SKU" if order else "Только SKU",
+                        )
+
                 if r["cogs"] is None:
                     missing.append(offer)
                     missing_by_mp[mp].append(offer)
@@ -4099,6 +4390,22 @@ class ArticleEconomicsService:
                 r["self_buyout_extra_cost_rub"] = (
                     row_adj["self_buyout_extra_cost_rub"] if row_adj else ZERO
                 )
+                r["revenue_excludes_eaeu"] = mp == "ozon" and calc_version == "v2"
+                if mp == "ozon":
+                    regimes = mp_engine.ozon_finance_regimes.get(sku, set())
+                    r["ozon_finance_regime"] = (
+                        next(iter(regimes))
+                        if len(regimes) == 1
+                        else "mixed"
+                        if regimes
+                        else "unknown"
+                    )
+                    r["ozon_revenue_basis"] = (
+                        "Сумма реализации из начислений; предельная цена не восстановлена"
+                    )
+                else:
+                    r["ozon_finance_regime"] = None
+                    r["ozon_revenue_basis"] = None
                 r = metric_row(r)
                 prelim_cogs = r["cogs"] if r["cogs"] is not None else ZERO
                 prelim_operating = (
@@ -4125,6 +4432,25 @@ class ArticleEconomicsService:
                 r["cost_status"] = cost_status
                 r["currency"] = "RUB"
                 r["ad_allocation_status"] = mp_engine.ad_allocation_status
+                ad_unassigned = mp_engine.rows.get("unallocated", {}).get("marketing", ZERO)
+                ad_profit_preliminary = (
+                    sku != "unallocated"
+                    and mp_engine.ad_allocation_status != "full"
+                    and (abs(ad_unassigned) > CENT or abs(mp_engine.ad_discrepancy) > CENT)
+                )
+                # Store-level finance completeness is independent of SKU allocation.
+                r["sku_profit_status"] = (
+                    "preliminary"
+                    if ad_profit_preliminary
+                    else "not_applicable"
+                    if sku == "unallocated"
+                    else "allocated"
+                )
+                r["sku_profit_reason"] = (
+                    "Прибыль SKU предварительная: реклама распределена не полностью"
+                    if ad_profit_preliminary
+                    else None
+                )
                 has_points_discount = (
                     mp == "ym"
                     and sku != "unallocated"
@@ -4229,6 +4555,11 @@ class ArticleEconomicsService:
                     for key in ("revenue_cis", "buyer_cis", "commission_cis", "sales_cis"):
                         r[key] = None
                 row_reasons: list[str] = []
+                cis_unconfirmed_row = mp == "ozon" and (aid, sku) in cis_unconfirmed
+                if cis_unconfirmed_row:
+                    row_reasons.append("Не подтверждён идентификатор или количество выкупа ЕАЭС")
+                    r["eaeu_unconfirmed_rub"] = cis_unconfirmed[(aid, sku)]
+                    r["eaeu_unconfirmed_qty"] = cis_unconfirmed_qty.get((aid, sku), ZERO)
                 if row_reason:
                     row_reasons.append(row_reason)
                 if cost_status in ("missing", "unconfirmed_zero", "unlinked_return"):
@@ -4247,8 +4578,8 @@ class ArticleEconomicsService:
                     if ambig_msg not in warnings:
                         warnings.append(ambig_msg)
                 cost_incomplete = cost_status in ("missing", "unconfirmed_zero", "unlinked_return")
-                row_incomplete = bool(row_is_est or cost_incomplete)
-                if unconfirmed_netting or cost_incomplete:
+                row_incomplete = bool(row_is_est or cost_incomplete or cis_unconfirmed_row)
+                if unconfirmed_netting or cost_incomplete or cis_unconfirmed_row:
                     for k in (
                         "operating",
                         "operating_unit",
@@ -4325,8 +4656,22 @@ class ArticleEconomicsService:
                     it["tax"] = new_tax
                     it["tax_main"] = new_tax
                     it["tax_amount"] = new_tax
+                    was_incomplete = it.get("completeness_status") == "incomplete"
                     updated = metric_row(it)
                     it.update(updated)
+                    if was_incomplete:
+                        for k in (
+                            "operating",
+                            "operating_unit",
+                            "operating_pct",
+                            "profit",
+                            "profit_p",
+                            "profit_unit",
+                            "profit_per_unit",
+                            "profit_pct",
+                            "roi",
+                        ):
+                            it[k] = None
                     p_cogs = it["cogs"] if it.get("cogs") is not None else ZERO
                     p_oper = (
                         it["net_accrued"]
@@ -4411,6 +4756,7 @@ class ArticleEconomicsService:
                 )
                 for key in additive
             }
+            | {"revenue_excludes_eaeu": calc_version == "v2" and bool(ozon_accounts)}
         )
         total_mp = marketplaces[0] if len(marketplaces) == 1 else "mixed"
         any_row_estimated = any(bool(r.get("is_estimated")) for r in items)
@@ -4631,6 +4977,11 @@ class ArticleEconomicsService:
             "ad_allocated": float(ad_allocated),
             "ad_unallocated": float(ad_unallocated),
             "ad_discrepancy": float(ad_discrepancy),
+            "ad_reconciliation": {
+                f"{mp}:{aid}": e.ad_reconciliation
+                for (mp, aid), e in engines.items()
+                if e.ad_reconciliation
+            },
             "completeness_status": total.get("completeness_status", "complete"),
             "completeness_reasons": total.get("completeness_reasons", []),
             "updated_at": combined_last_finance_at,
@@ -4643,6 +4994,30 @@ class ArticleEconomicsService:
             "finance_error_message": combined_finance_error_msg,
             "unreconciled_delta": float(unreconciled_delta_total),
             "unreconciled_breakdown": unreconciled_breakdown,
+            "ozon_balance_reconciliation": ozon_balance_reconciliation,
+            "ozon_cpo_reconciliation": {
+                aid: e.cpo_reconciliation
+                for (mp, aid), e in engines.items()
+                if mp == "ozon" and e.cpo_reconciliation
+            },
+            "ozon_fee_classification": {
+                aid: [
+                    {
+                        "type_id": t,
+                        "name": name,
+                        "category": cat,
+                        "rule": rule,
+                        "label_source": label_source,
+                        "count": int(vals[0]),
+                        "signed_rub": float(vals[1]),
+                    }
+                    for (t, name, cat, rule, label_source), vals in sorted(
+                        e.ozon_fee_classification.items()
+                    )
+                ]
+                for (mp, aid), e in engines.items()
+                if mp == "ozon"
+            },
             "reconciliation_status": (
                 "unavailable" if reconciliation_unavailable_accounts else "available"
             ),
@@ -4701,6 +5076,15 @@ class ArticleEconomicsService:
                 else None
             ),
             "cis_coverage_complete": cis_complete if ozon_accounts else None,
+            "cis_unconfirmed_rows": [
+                {
+                    "account_id": aid,
+                    "sku": sku,
+                    "amount": float(amt),
+                    "quantity": float(cis_unconfirmed_qty.get((aid, sku), ZERO)),
+                }
+                for (aid, sku), amt in cis_unconfirmed.items()
+            ],
             "cis_missing_days": cis_missing_days if ozon_accounts else [],
             "cis_days_loaded": len(covered_cis) if ozon_accounts else 0,
             "cis_overlap_prevented": (
@@ -4815,6 +5199,10 @@ class ArticleEconomicsService:
                             "event_pk": str(entry.get("event_pk") or entry["operation_id"] or ""),
                             "order_status": str(entry.get("order_status") or ""),
                             "storno_ref": str(entry.get("storno_ref") or ""),
+                            "order_created_at": str(entry.get("order_created_at") or ""),
+                            "finance_regime": str(entry.get("finance_regime") or ""),
+                            "fee_type_id": str(entry.get("fee_type_id") or ""),
+                            "fee_label_source": str(entry.get("fee_label_source") or ""),
                             "participates_in_profit": bool(
                                 entry.get("participates_in_profit", True)
                             ),
@@ -4887,6 +5275,12 @@ class ArticleEconomicsService:
                         }
                     )
 
+        dated_cogs_keys = {
+            (mp, aid, entry["sku"])
+            for (mp, aid), engine in engines.items()
+            for entry in engine.operation_log
+            if entry["bucket"] == "C"
+        }
         for item in report.get("items", []):
             item_sku = str(item.get("sku") or "")
             if sku and item_sku != sku:
@@ -4894,7 +5288,12 @@ class ArticleEconomicsService:
             item_mp = str(item.get("marketplace") or "")
             item_aid = str(item.get("account_id") or "")
             synth_basis = "Без привязки" if item_sku == "unallocated" else "Только SKU"
-            if bucket in ("all", "C") and item.get("cogs") not in (None, 0, 0.0):
+            has_dated_cogs = (item_mp, item_aid, item_sku) in dated_cogs_keys
+            if (
+                bucket in ("all", "C")
+                and item.get("cogs") not in (None, 0, 0.0)
+                and not has_dated_cogs
+            ):
                 ops.append(
                     {
                         "marketplace": item_mp,
@@ -4902,12 +5301,12 @@ class ArticleEconomicsService:
                         "source": "cost_ledger",
                         "day": date_to.isoformat(),
                         "operation_id": f"cogs:{item_sku}",
-                        "operation_type": "Себестоимость",
+                        "operation_type": "Себестоимость за период (без даты товара)",
                         "sku": item_sku,
                         "offer_id": item.get("offer_id") or "",
                         "qty_contribution": 0,
                         "amount": -float(item["cogs"]),
-                        "sign": "-",
+                        "sign": "-" if item["cogs"] > 0 else "+",
                         "bucket": "C",
                         "currency": "RUB",
                         "order_id": "",

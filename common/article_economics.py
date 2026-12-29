@@ -16,8 +16,10 @@ from __future__ import annotations
 from collections import defaultdict
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
+from datetime import datetime
 from decimal import Decimal
 from typing import Any
+from zoneinfo import ZoneInfo
 
 from .decimal_utils import round_half_away_from_zero
 
@@ -114,21 +116,165 @@ def number(value: Any) -> Decimal:
     return result
 
 
-def category(type_id: Any) -> str:
-    n = int(type_id or 0)
+def ozon_finance_regime(order_created_at: Any) -> str:
+    """The December fee cutover applies to the ORIGINAL order, not its accrual day."""
+    if not order_created_at:
+        return "unknown"
+    try:
+        dt = datetime.fromisoformat(str(order_created_at).replace("Z", "+00:00"))
+        if dt.tzinfo is None:
+            return "unknown"
+        local = dt.astimezone(ZoneInfo("Europe/Moscow"))
+    except ValueError, TypeError:
+        return "unknown"
+    return "net_fee" if local >= datetime(2026, 12, 1, tzinfo=local.tzinfo) else "points"
+
+
+# Ozon /v1/finance/accrual/types, checked against actual seller data on 2026-12-28.
+# Map only observed and understood types; new IDs remain visible as unclassified.
+_OZON_VERIFIED_IDS = {
+    1: ("Acquiring", "acquiring"),
+    3: ("BrandCommission", "marketing"),
+    17: ("Drop-Off Agent", "partners"),
+    25: ("ItemCompensation", "compensation"),
+    29: ("LastMileCourier", "partners"),
+    32: ("Logistic", "logistics"),
+    38: ("PackageCost", "other_services"),
+    39: ("PackingFee", "partners"),
+    41: ("PayPerClick", "marketing"),
+    45: ("PickUpPointReturnAcceptance", "partners"),
+    46: ("Placements", "storage"),
+    52: ("PremiumSubscription", "other_services"),
+    54: ("Promotion", "marketing"),
+    57: ("RealizationReportCorrection", "other_services"),
+    59: ("ReturnFlowLogistic", "reverse_logistics"),
+    79: ("TemporaryPlacementsAgent", "partners"),
+    92: ("DefectFineComplaint", "other_services"),
+    93: ("DefectFineErrors", "other_services"),
+    94: ("DefectFineShipmentDelayRate", "other_services"),
+    98: ("DeliveryToHandoverPlaceByOzon", "delivery"),
+    127: ("AnalyticsPlus", "other_services"),
+    139: ("PenaltyFeeShipmentTimeExceeded", "other_services"),
+    142: ("CourierDeliveryReinvoice", "partners"),
+    143: ("CourierDeliveryReinvoiceReturn", "partners"),
+}
+
+
+def ozon_fee_label(fee: Mapping[str, Any], payload: Mapping[str, Any]) -> tuple[str, str]:
+    """Use source labels/type dictionaries, never POSTING/ITEM as a fee name."""
+    type_id = str(fee.get("type_id") or "")
+    dictionary = payload.get("_bormostats_accrual_type_names") or {}
+    if isinstance(dictionary, Mapping) and dictionary.get(type_id):
+        return str(dictionary[type_id]), "official_id_dictionary"
+    explicit = str(fee.get("type_name") or fee.get("name") or fee.get("title") or "").strip()
+    if explicit:
+        return explicit, "fee_payload"
+    # The collector labels a single-type accrual in the normalized type column.
+    normalized = str(payload.get("_bormostats_operation_type") or "").strip()
+    if (
+        normalized
+        and normalized.lower()
+        not in {"posting", "item", "non_item", "container_fees", "unspecified"}
+        and not normalized.startswith("accrual_type_")
+    ):
+        return normalized, "normalized_accrual"
+    if type_id.isdigit() and int(type_id) in _OZON_VERIFIED_IDS:
+        return _OZON_VERIFIED_IDS[int(type_id)][0], "verified_id_catalog"
     return (
-        "marketing"
-        if n in MARKETING
-        else "delivery"
-        if n in DELIVERY
-        else "partners"
-        if n in PARTNERS
-        else "fbo"
-        if n in FBO
-        else "compensation"
-        if n in COMPENSATION
-        else "other_services"
-    )
+        f"Тип начисления Ozon {type_id}" if type_id else "Неизвестный тип начисления Ozon"
+    ), "id_only"
+
+
+def ozon_fee_name(fee: Mapping[str, Any], payload: Mapping[str, Any]) -> str:
+    return ozon_fee_label(fee, payload)[0]
+
+
+# Exact labels from the Ozon accrual dictionary and the saved seller accrual export.
+# Generic keyword guesses are unsafe (e.g. "Потеря по вине Ozon в логистике"
+# is compensation, not logistics). Unrecognized labels use the legacy ID table.
+_OZON_FEE_LABELS = {
+    "acquiring": ["Acquiring", "Эквайринг"],
+    "logistics": ["Logistics", "Логистика", "Магистраль"],
+    "reverse_logistics": ["ReverseLogistics", "ReturnLogistic", "Обратная логистика"],
+    "cross_docking": ["CrossDock", "CrossDocking", "Кросс-докинг"],
+    "storage": ["Storage", "Хранение", "Размещение на складе", "ProductPlacementInOzonWarehouses"],
+    "marketing": [
+        "PayPerClick",
+        "PayPerOrder",
+        "Promotion",
+        "Оплата за клик",
+        "Продвижение с оплатой за заказ",
+        "Продвижение бренда",
+        "Продвижение в поиске",
+        "BrandPromotion",
+    ],
+    "delivery": ["Доставка до места выдачи силами Ozon", "DeliveryToHandoverPlaceByOzon"],
+    "partners": [
+        "Доставка до места выдачи",
+        "Доставка отправления до СЦ партнёрами",
+        "Доставка возврата до СЦ партнёрами",
+        "Временное размещение товара партнерами",
+        "Обработка отправления Drop-off партнёрами (ППЗ)",
+        "Обработка отправления Drop-off партнёрами (ПВЗ)",
+        "Обработка возвратов, отмен и невыкупов партнёрами",
+        "Упаковка товара партнёрами",
+    ],
+    "compensation": ["Потеря по вине Ozon в логистике"],
+    "other_services": [
+        "Пересчёт стоимости услуг",
+        "ServiceCostRecalculation",
+        "Аналитика Plus",
+        "Подписка Premium Plus",
+        "Сбор за увеличенное время на отгрузку",  # noqa: RUF001
+        "Отгрузка в нерекомендованный слот",
+        "Жалобы покупателей: привезли не тот товар",
+        "Превышение индекса ошибок: просроченная отгрузка",
+        "Превышение индекса ошибок: отмена",
+        "Обеспечение материалами для упаковки товара",
+    ],
+}
+
+
+def _ozon_label_key(value: str) -> str:
+    return "".join(c for c in value.casefold().replace("ё", "е") if c.isalnum())
+
+
+_OZON_EXACT_CATEGORIES = {
+    _ozon_label_key(name): cat for cat, labels in _OZON_FEE_LABELS.items() for name in labels
+}
+_OZON_EXACT_CATEGORIES.update(
+    {_ozon_label_key(name): cat for name, cat in _OZON_VERIFIED_IDS.values()}
+)
+# Older normalized rows used this label for ID 143 too; both are partner invoices.
+
+
+def ozon_category_rule(type_id: Any, type_name: str = "") -> tuple[str, str]:
+    """Use a resolved exact Ozon label, then a legacy ID rule; no silent fuzzy guesses."""
+    exact = _OZON_EXACT_CATEGORIES.get(_ozon_label_key(type_name))
+    if exact:
+        return exact, "exact_label"
+    try:
+        n = int(type_id or 0)
+    except ValueError, TypeError:
+        n = 0
+    if n in _OZON_VERIFIED_IDS and (not type_name or type_name.startswith("Тип начисления Ozon")):
+        return _OZON_VERIFIED_IDS[n][1], "verified_id"
+    if n == 1:
+        return "acquiring", "legacy_id"
+    for ids, cat in (
+        (MARKETING, "marketing"),
+        (DELIVERY, "delivery"),
+        (PARTNERS, "partners"),
+        (FBO, "fbo"),
+        (COMPENSATION, "compensation"),
+    ):
+        if n in ids:
+            return cat, "legacy_id"
+    return "other_services", "unclassified"
+
+
+def category(type_id: Any, type_name: str = "") -> str:
+    return ozon_category_rule(type_id, type_name)[0]
 
 
 def metric_row(values: Mapping[str, Any]) -> dict[str, Any]:
@@ -158,7 +304,11 @@ def metric_row(values: Mapping[str, Any]) -> dict[str, Any]:
     r["self_buyout_revenue_rub"] = buyout_rev
     r["self_buyout_extra_cost_rub"] = buyout_extra
     rev_val = r.get("revenue", ZERO)
-    r["organic_revenue_rub"] = None if rev_val is None else (rev_val - buyout_rev)
+    rf_only = bool(r.get("revenue_excludes_eaeu"))
+    margin_base = None if rev_val is None else rev_val + (eaeu_net if rf_only else ZERO)
+    r["margin_revenue_base"] = margin_base
+    r["margin_revenue_basis"] = "Выручка без ЕАЭС + ЕАЭС нетто" if rf_only else "Выручка"
+    r["organic_revenue_rub"] = None if margin_base is None else (margin_base - buyout_rev)
     r["total_ad_spend_rub"] = mkt_val + r["ad_direct_in_f"] + ext_ad
     r["total_drr_pct"] = (
         (r["total_ad_spend_rub"] / r["organic_revenue_rub"]) * Decimal("100")
@@ -194,9 +344,15 @@ def metric_row(values: Mapping[str, Any]) -> dict[str, Any]:
     )
     for key in money_keys:
         value = r.get(key)
-        r[key + "_unit"] = value / qty if value is not None and qty > 0 else None
+        # A v2 EAEU receipt is net and is kept out of the domestic revenue/commission.
+        rf_field = rf_only and key in ("revenue", "buyer_revenue", "commission")
+        qty_base = qty - cis_q if rf_field else qty
+        pct_base = rev_val if rf_field else margin_base
+        r[key + "_unit"] = value / qty_base if value is not None and qty_base > 0 else None
         r[key + "_pct"] = (
-            value / r["revenue"] if value is not None and r.get("revenue", ZERO) > 0 else None
+            value / pct_base
+            if value is not None and pct_base is not None and pct_base > ZERO
+            else None
         )
     unit_profit = (
         round_half_away_from_zero(r["profit"] / qty)
@@ -233,6 +389,9 @@ class AccrualEconomics:
         )
         self.campaign_charges: dict[tuple[str, str], Decimal] = defaultdict(lambda: ZERO)
         self.campaign_charges_by_id: dict[str, Decimal] = defaultdict(lambda: ZERO)
+        self.cpo_charges: dict[str, list[tuple[str, str, Decimal]]] = defaultdict(list)
+        self.cpo_finance_units: set[str] = set()
+        self.cpo_reconciliation: dict[str, Any] = {}
         self.domestic_sales: dict[tuple[str, str], dict[str, Any]] = defaultdict(
             lambda: defaultdict(lambda: ZERO)
         )
@@ -242,14 +401,19 @@ class AccrualEconomics:
             lambda: defaultdict(lambda: ZERO)
         )
         self.seen_buyouts: dict[tuple[str, str], dict[str, Any]] = {}
+        self.buyout_conflicts: set[tuple[str, str]] = set()
+        self.buyout_events: list[tuple[str, str, str, Decimal]] = []
         self._running_net: Decimal = ZERO
         self.missing_buyer_skus: set[str] = set()
+        self.ozon_finance_regimes: dict[str, set[str]] = defaultdict(set)
+        self.ozon_fee_classification: dict[tuple[str, str, str, str, str], list[Decimal]] = {}
         self.warnings: list[str] = []
         self.operation_log: list[dict[str, Any]] = []
         self.ad_pool_original: Decimal = ZERO
         self.ad_allocated_to_skus: Decimal = ZERO
         self.ad_discrepancy: Decimal = ZERO
         self.ad_allocation_status: str = "unallocated"
+        self.ad_reconciliation: dict[str, Any] = {}
         self.sale_events: list[tuple[str, str, str, Decimal]] = []
         self.return_events: list[tuple[str, str, str, Decimal]] = []
         self.currencies: set[str] = set()
@@ -275,6 +439,10 @@ class AccrualEconomics:
         storno_ref: str = "",
         participates_in_profit: bool = True,
         binding_basis: str = "",
+        order_created_at: str = "",
+        finance_regime: str = "",
+        fee_type_id: str = "",
+        fee_label_source: str = "",
     ) -> None:
         if not self.collect_operations:
             return
@@ -298,6 +466,10 @@ class AccrualEconomics:
                 "storno_ref": storno_ref,
                 "participates_in_profit": participates_in_profit,
                 "binding_basis": binding_basis,
+                "order_created_at": order_created_at,
+                "finance_regime": finance_regime,
+                "fee_type_id": fee_type_id,
+                "fee_label_source": fee_label_source,
             }
         )
 
@@ -325,7 +497,9 @@ class AccrualEconomics:
             return "acquiring", True
         if "обратн" in t or ("возврат" in t and ("логистик" in t or "достав" in t)):
             return "reverse_logistics", True
-        if "логистик" in t or "магистрал" in t or "доставк" in t or "последняя миля" in t:
+        if "логистик" in t or "магистрал" in t:
+            return "logistics", True
+        if "доставк" in t or "последняя миля" in t:
             return "delivery", True
         if "хранен" in t or "размещен" in t:
             return "storage", True
@@ -348,9 +522,24 @@ class AccrualEconomics:
             return "other_services", True
         return "other_accruals", False
 
-    def fee(self, sku: str | None, fee: dict[str, Any]) -> Decimal:
+    def fee(
+        self,
+        sku: str | None,
+        fee: dict[str, Any],
+        type_name: str = "",
+        *,
+        label_source: str = "unspecified",
+    ) -> Decimal:
         amt = number(fee.get("accrued"))
-        cat = category(fee.get("type_id"))
+        cat, rule = ozon_category_rule(fee.get("type_id"), type_name)
+        identity = (str(fee.get("type_id") or ""), type_name, cat, rule, label_source)
+        totals = self.ozon_fee_classification.setdefault(identity, [ZERO, ZERO])
+        totals[0] += 1
+        totals[1] += amt
+        if rule == "unclassified":
+            warning = f"Не классифицировано начисление: {identity[0]} {type_name}"
+            if warning not in self.warnings:
+                self.warnings.append(warning)
         if sku:
             # Direct SKU-attributed marketing belongs in F (promotion/mp_cost),
             # never in transferred pool A (`marketing`).
@@ -423,6 +612,10 @@ class AccrualEconomics:
         self.currencies.add(currency)
         if offer_id and sku:
             self.offer_to_skus[offer_id].add(sku)
+        if op_type in ("Сумма реализации", "Возврат суммы реализации"):
+            self.ozon_finance_regimes[sku].add(
+                ozon_finance_regime(payload.get("_bormostats_order_created_at"))
+            )
         if op_type == "Сумма реализации":
             row["sales_qty"] += abs(qty_contrib)
             row["revenue"] += total_amount
@@ -508,6 +701,10 @@ class AccrualEconomics:
         posting_num = str(posting.get("posting_number") or unit_num or "")
         acc_id_str = str(payload.get("accrual_id") or unit_num or "")
         sku_basis = "Заказ и SKU" if posting_num else "Только SKU"
+        order_created_at = str(
+            payload.get("_bormostats_order_created_at") or posting.get("created_at") or ""
+        )
+        finance_regime = ozon_finance_regime(order_created_at)
 
         raw_products = posting.get("products") or ()
         for p in raw_products:
@@ -525,6 +722,7 @@ class AccrualEconomics:
             revenue = number(commission.get("sale_amount"))
             comm_val = number(commission.get("commission"))
             if revenue:
+                self.ozon_finance_regimes[sku].add(finance_regime)
                 qty = number(p.get("quantity") or 1)
                 signed_qty = -qty if revenue < 0 else qty
                 row["sales_qty" if revenue > 0 else "returns_qty"] += signed_qty
@@ -566,6 +764,8 @@ class AccrualEconomics:
                         event_pk=acc_id_str,
                         order_status=ozon_order_status,
                         binding_basis=sku_basis,
+                        order_created_at=order_created_at,
+                        finance_regime=finance_regime,
                     )
                     if comm_val:
                         self._log_op(
@@ -583,6 +783,8 @@ class AccrualEconomics:
                             event_pk=acc_id_str,
                             order_status=ozon_order_status,
                             binding_basis=sku_basis,
+                            order_created_at=order_created_at,
+                            finance_regime=finance_regime,
                         )
             elif comm_val:
                 row["commission"] -= comm_val
@@ -640,9 +842,9 @@ class AccrualEconomics:
 
             # Direct product services list (p["services"])
             for fee in p.get("services") or ():
-                amt = self.fee(sku, fee)
+                fee_name, label_source = ozon_fee_label(fee, payload)
+                amt = self.fee(sku, fee, fee_name, label_source=label_source)
                 delta += amt
-                fee_name = str(fee.get("type_name") or fee.get("name") or "")
                 is_fee_recalc = is_recalc_op or "пересч" in fee_name.lower()
                 if is_fee_recalc:
                     row["recalculation_in_f"] += amt
@@ -652,6 +854,8 @@ class AccrualEconomics:
                         day=op_day_str,
                         operation_id=acc_id_str,
                         operation_type=fee_name or str(op_type_raw) or "product_service",
+                        fee_type_id=str(fee.get("type_id") or ""),
+                        fee_label_source=label_source,
                         sku=sku,
                         offer_id=offer_str,
                         qty_contribution=0,
@@ -667,9 +871,9 @@ class AccrualEconomics:
             delivery = p.get("delivery") or {}
             services = delivery.get("services") or ()
             for fee in services:
-                amt = self.fee(sku, fee)
+                fee_name, label_source = ozon_fee_label(fee, payload)
+                amt = self.fee(sku, fee, fee_name, label_source=label_source)
                 delta += amt
-                fee_name = str(fee.get("type_name") or "")
                 is_fee_recalc = is_recalc_op or "пересч" in fee_name.lower()
                 if is_fee_recalc:
                     row["recalculation_in_f"] += amt
@@ -681,6 +885,8 @@ class AccrualEconomics:
                         day=op_day_str,
                         operation_id=acc_id_str,
                         operation_type=fee_name or str(op_type_raw) or "Услуги доставки",
+                        fee_type_id=str(fee.get("type_id") or ""),
+                        fee_label_source=label_source,
                         sku=sku,
                         offer_id=offer_str,
                         qty_contribution=0,
@@ -692,9 +898,10 @@ class AccrualEconomics:
                         order_status=ozon_order_status,
                         binding_basis=sku_basis,
                     )
-            tot_acc = number(delivery.get("total_accrued"))
             svc_sum = sum((number(f.get("accrued")) for f in services), ZERO)
-            diff = tot_acc - svc_sum
+            tot_acc = delivery.get("total_accrued")
+            # Missing subtotal is not zero; explicit services remain recognized.
+            diff = number(tot_acc) - svc_sum if tot_acc is not None else ZERO
             row["other_services"] -= diff
             if is_recalc_op and diff:
                 row["recalculation_in_f"] += diff
@@ -720,9 +927,9 @@ class AccrualEconomics:
         for item in (payload.get("item_fees") or {}).get("fees") or ():
             item_sku = str(item.get("sku") or "").strip() or None
             for fee in item.get("fees") or ():
-                amt = self.fee(item_sku, fee)
+                fee_name, label_source = ozon_fee_label(fee, payload)
+                amt = self.fee(item_sku, fee, fee_name, label_source=label_source)
                 delta += amt
-                fee_name = str(fee.get("type_name") or "")
                 is_fee_recalc = is_recalc_op or "пересч" in fee_name.lower()
                 if item_sku:
                     if is_fee_recalc:
@@ -733,6 +940,8 @@ class AccrualEconomics:
                             day=op_day_str,
                             operation_id=acc_id_str,
                             operation_type=fee_name or str(op_type_raw) or "item_fee",
+                            fee_type_id=str(fee.get("type_id") or ""),
+                            fee_label_source=label_source,
                             sku=item_sku,
                             offer_id="",
                             qty_contribution=0,
@@ -750,6 +959,8 @@ class AccrualEconomics:
                         day=op_day_str,
                         operation_id=acc_id_str,
                         operation_type=fee_name or str(op_type_raw) or "item_fee_unalloc",
+                        fee_type_id=str(fee.get("type_id") or ""),
+                        fee_label_source=label_source,
                         sku="unallocated",
                         offer_id="",
                         qty_contribution=0,
@@ -764,20 +975,29 @@ class AccrualEconomics:
 
         non_item = payload.get("non_item_fee")
         if non_item:
-            amt = self.fee(None, non_item)
+            fee_name, label_source = ozon_fee_label(non_item, payload)
+            amt = self.fee(None, non_item, fee_name, label_source=label_source)
             delta += amt
-            fee_cat = category(non_item.get("type_id"))
+            fee_cat = category(non_item.get("type_id"), fee_name)
             if fee_cat == "marketing":
-                self.campaign_charges[(str(payload.get("date")), unit_num)] += amt
-                if unit_num:
-                    self.campaign_charges_by_id[unit_num] += amt
+                # Actual Ozon dictionary ID 54 Promotion is the separate CPO debit.
+                if str(non_item.get("type_id")) == "54":
+                    self.cpo_charges[op_day_str].append((acc_id_str, unit_num, amt))
+                    if unit_num:
+                        self.cpo_finance_units.add(unit_num)
+                else:
+                    self.campaign_charges[(op_day_str, unit_num)] += amt
+                    if unit_num:
+                        self.campaign_charges_by_id[unit_num] += amt
                 self.ad_pool_original += amt
             if collect:
                 self._log_op(
                     source="ozon_accrual_api",
                     day=op_day_str,
                     operation_id=acc_id_str,
-                    operation_type=str(non_item.get("type_name") or op_type_raw or "non_item_fee"),
+                    operation_type=fee_name,
+                    fee_type_id=str(non_item.get("type_id") or ""),
+                    fee_label_source=label_source,
                     sku="unallocated",
                     offer_id="",
                     qty_contribution=0,
@@ -791,14 +1011,17 @@ class AccrualEconomics:
                 )
 
         for fee in (payload.get("container_fees") or {}).get("fees") or ():
-            amt = self.fee(None, fee)
+            fee_name, label_source = ozon_fee_label(fee, payload)
+            amt = self.fee(None, fee, fee_name, label_source=label_source)
             delta += amt
             if collect:
                 self._log_op(
                     source="ozon_accrual_api",
                     day=op_day_str,
                     operation_id=acc_id_str,
-                    operation_type=str(fee.get("type_name") or op_type_raw or "container_fee"),
+                    operation_type=fee_name,
+                    fee_type_id=str(fee.get("type_id") or ""),
+                    fee_label_source=label_source,
                     sku="unallocated",
                     offer_id="",
                     qty_contribution=0,
@@ -893,18 +1116,53 @@ class AccrualEconomics:
 
             if identity in self.seen_buyouts:
                 prev = self.seen_buyouts[identity]
+                self.buyout_overlap_count += 1
                 if prev == record:
-                    self.buyout_overlap_count += 1
                     continue
-                extra_receipt = record["receipt"] - prev["receipt"]
-                if extra_receipt > ZERO:
+                if prev["quantity"] != record["quantity"]:
+                    # No stable event identifier distinguishes a replacement from
+                    # a second partial buyout. Do not silently add quantity.
+                    self.buyout_conflicts.add(identity)
+                    continue
+                original = self.domestic_sales.get(identity)
+                if original:
+                    base = original.get("net_accrued", original.get("receipt", ZERO))
+                    prev_extra = max(ZERO, prev["receipt"] - base)
+                    new_extra = max(ZERO, record["receipt"] - base)
+                    extra_receipt = new_extra - prev_extra
+                else:
+                    extra_receipt = record["receipt"] - prev["receipt"]
+                if self.calc_version == "legacy" and not original:
+                    gross_delta = record["gross"] - prev["gross"]
+                    deduction_delta = record["deduction"] - prev["deduction"]
+                    row["revenue"] += gross_delta
+                    row["revenue_cis"] += gross_delta
+                    row["buyer_revenue"] += extra_receipt
+                    row["buyer_cis"] += extra_receipt
+                    row["commission"] += deduction_delta
+                    row["commission_cis"] += deduction_delta
+                else:
                     row["eaeu_net"] += extra_receipt
                     row["revenue_cis"] += extra_receipt
                     row["buyer_cis"] += extra_receipt
-                    self.buyout_receipts += extra_receipt
-                    self.raw_total += extra_receipt
-                    self.seen_buyouts[identity] = {**prev, "receipt": record["receipt"]}
-                self.buyout_overlap_count += 1
+                self.buyout_receipts += extra_receipt
+                self.raw_total += extra_receipt
+                self.seen_buyouts[identity] = record
+                if extra_receipt:
+                    self._log_op(
+                        source="ozon_eaeu_buyout",
+                        day=str(day)[:10],
+                        operation_id=record["posting_number"],
+                        operation_type="Корректировка ЕАЭС (нетто)",
+                        sku=sku,
+                        offer_id=record.get("offer_id") or "",
+                        qty_contribution=0,
+                        amount=extra_receipt,
+                        bucket="E",
+                        order_id=record["posting_number"],
+                        event_pk=f"{record['posting_number']}:{sku}:{str(day)[:10]}:correction",
+                        binding_basis="Заказ и SKU",
+                    )
                 continue
 
             self.seen_buyouts[identity] = record
@@ -937,6 +1195,9 @@ class AccrualEconomics:
                 continue
 
             row["sales_cis"] += record["quantity"]
+            self.buyout_events.append(
+                (str(day)[:10], record["posting_number"], sku, record["quantity"])
+            )
             if self.calc_version == "legacy":
                 row["revenue"] += record["gross"]
                 row["revenue_cis"] += record["gross"]
@@ -983,131 +1244,396 @@ class AccrualEconomics:
             raise ValueError("Article attribution does not reconcile to the raw accruals")
         return original_pool
 
+    def _log_ad_transfer(self, day: str, campaign: str, sku: str, amount: Decimal) -> None:
+        """Transfer an expense between rows, never create another store expense."""
+        effect = "расход" if amount < ZERO else "возврат"
+        key = f"ad:{campaign}:{day}:{sku}:{effect}"
+        for target, delta, label in (
+            (sku, amount, "Реклама по SKU (перенос)"),
+            ("unallocated", -amount, "Обратная сторона переноса рекламы"),
+        ):
+            self._log_op(
+                source="ozon_performance_api",
+                day=day,
+                operation_id=campaign,
+                operation_type=label,
+                sku=target,
+                offer_id="",
+                qty_contribution=0,
+                amount=delta,
+                bucket="A",
+                event_pk=f"{key}:{target}",
+                binding_basis="Без привязки" if target == "unallocated" else "Только SKU",
+                storno_ref=key,
+            )
+
     def bind_ad_costs(
         self,
         records: Iterable[Any],
         *,
         ad_mode: str = "strict",
     ) -> tuple[Decimal, int]:
+        """Reclassify confirmed campaign charges, independently of report row order.
+
+        Performance rows describe attribution, not an additional financial charge.
+        An over-budget group with several SKUs cannot establish which SKU incurred
+        the remaining confirmed expense. Keep such a remainder at account level.
+        """
+        pool_before = self.rows.get("unallocated", {}).get("marketing", ZERO)
+        self.ad_pool_original = -pool_before
         if ad_mode == "disabled":
             self.ad_allocation_status = "disabled"
             self.ad_allocated_to_skus = ZERO
             self.ad_discrepancy = ZERO
             return ZERO, 0
 
-        linked = ZERO
-        matched = set()
-        reported_total = ZERO
-        # Campaign-level cap + per-(day, campaign) tracking prevents pool over-allocation.
-        remaining_by_cid = {k: -v for k, v in self.campaign_charges_by_id.items() if v < ZERO}
-        remaining_by_key = {k: -v for k, v in self.campaign_charges.items() if v < ZERO}
-        refund_by_cid = {k: v for k, v in self.campaign_charges_by_id.items() if v > ZERO}
-
+        by_campaign: dict[str, dict[tuple[str, str], Decimal]] = defaultdict(
+            lambda: defaultdict(lambda: ZERO)
+        )
+        refunds: dict[str, dict[tuple[str, str], Decimal]] = defaultdict(
+            lambda: defaultdict(lambda: ZERO)
+        )
         for day, campaign, sku, cost in records:
             amount = number(cost)
             if amount == ZERO:
                 continue
-            reported_total += amount
-            cid = str(campaign)
-            key = (str(day), cid)
-            sku_str = str(sku)
-
-            if amount < ZERO:
-                # Ad spend refund/reversal: apply with opposite sign within pool or SKU spend.
-                refund_abs = abs(amount)
-                avail_refund = min(
-                    refund_abs,
-                    refund_by_cid.get(cid, ZERO) + self.rows[sku_str]["marketing"],
-                )
-                if avail_refund > ZERO:
-                    if cid in refund_by_cid and refund_by_cid[cid] > ZERO:
-                        refund_by_cid[cid] = max(ZERO, refund_by_cid[cid] - avail_refund)
-                    self.rows[sku_str]["marketing"] -= avail_refund
-                    self.rows[sku_str]["ad_transferred"] += avail_refund
-                    self.rows["unallocated"]["marketing"] += avail_refund
-                    self.rows["unallocated"]["ad_transferred"] -= avail_refund
-                    linked -= avail_refund
-                    matched.add(key)
-                    self._log_op(
-                        source="ozon_performance_api",
-                        day=str(day),
-                        operation_id=cid,
-                        operation_type="Возврат рекламы по SKU",
-                        sku=sku_str,
-                        offer_id="",
-                        qty_contribution=0,
-                        amount=avail_refund,
-                        bucket="A",
-                        event_pk=cid,
-                        binding_basis="Только SKU",
-                    )
+            cid, sku_str = str(campaign), str(sku)
+            if not cid or cid in self.cpo_finance_units or not sku_str or sku_str == "unallocated":
                 continue
+            key = (str(day)[:10], sku_str)
+            (by_campaign if amount > ZERO else refunds)[cid][key] += abs(amount)
 
-            avail = ZERO
-            cid_cap = remaining_by_cid.get(cid, ZERO)
-            if cid_cap > ZERO:
-                if key in remaining_by_key and remaining_by_key[key] > ZERO:
-                    avail_day = min(amount, remaining_by_key[key], cid_cap)
-                    remaining_by_key[key] -= avail_day
-                    avail = avail_day
+        linked = ZERO
+        matched: set[tuple[str, str]] = set()
+        ambiguous: set[str] = set()
+        discrepancies: dict[str, Decimal] = {}
+        rounding_adjustments: list[dict[str, Any]] = []
+        report_campaigns = set(by_campaign) | set(refunds)
+        finance_campaigns = {
+            cid for cid, value in self.campaign_charges_by_id.items() if value != ZERO
+        }
+        finance_by_day: dict[str, dict[str, Decimal]] = defaultdict(dict)
+        for (day, cid), value in self.campaign_charges.items():
+            finance_by_day[cid][str(day)[:10]] = max(ZERO, -value)
+
+        def move(day: str, cid: str, sku: str, expense: Decimal) -> None:
+            nonlocal linked
+            if expense == ZERO:
+                return
+            self.rows[sku]["marketing"] += expense
+            self.rows[sku]["ad_transferred"] -= expense
+            self.rows["unallocated"]["marketing"] -= expense
+            self.rows["unallocated"]["ad_transferred"] += expense
+            linked += expense
+            matched.add((day, cid))
+            self._log_ad_transfer(day, cid, sku, -expense)
+
+        for cid in sorted(report_campaigns):
+            requests = dict(by_campaign.get(cid, {}))
+            refund_requests = refunds.get(cid, {})
+            confirmed = -self.campaign_charges_by_id.get(cid, ZERO)
+            # CPC reports round at the SKU/day level and finance at campaign/day.
+            # Only reconcile a one-kopeck residual if EVERY charged day of this
+            # campaign is covered, all daily differences are <=1 kopeck and no
+            # refunds or financing across dates are involved. Preserve an audit.
+            groups_for_rounding: dict[str, list[tuple[str, str]]] = defaultdict(list)
+            for key in requests:
+                groups_for_rounding[key[0]].append(key)
+            financial_days = {d: v for d, v in finance_by_day[cid].items() if v != ZERO}
+            if (
+                not refund_requests
+                and confirmed > ZERO
+                and set(groups_for_rounding) == set(financial_days)
+                and sum(financial_days.values(), ZERO) == confirmed
+            ):
+                adjustments = {
+                    d: financial_days[d] - sum((requests[k] for k in ks), ZERO)
+                    for d, ks in groups_for_rounding.items()
+                }
+                if all(abs(v) <= CENT for v in adjustments.values()):
+                    for d, delta in sorted(adjustments.items()):
+                        if not delta:
+                            continue
+                        key = max(groups_for_rounding[d], key=lambda k: (requests[k], k[1]))
+                        original = requests[key]
+                        if original + delta < ZERO:
+                            continue
+                        requests[key] += delta
+                        rounding_adjustments.append(
+                            {
+                                "campaign_id": cid,
+                                "day": d,
+                                "sku": key[1],
+                                "report_rub": float(original),
+                                "adjustment_rub": float(delta),
+                                "allocated_rub": float(requests[key]),
+                            }
+                        )
+            reported = sum(requests.values(), ZERO) - sum(refund_requests.values(), ZERO)
+            discrepancies[cid] = reported - confirmed
+            cap = max(ZERO, confirmed)
+            assigned: dict[str, Decimal] = defaultdict(lambda: ZERO)
+            pending = dict(requests)
+            # The finance cap is NET of refunds. Cancel report refunds only
+            # against the same campaign/SKU before allocating that net cap.
+            # This avoids counting a supported refund twice (100 - 25 = 75).
+            if ZERO <= reported <= cap:
+                request_keys: dict[str, list[tuple[str, str]]] = defaultdict(list)
+                for key in sorted(pending):
+                    request_keys[key[1]].append(key)
+                remaining_refunds: dict[tuple[str, str], Decimal] = {}
+                for key, amount in sorted(refund_requests.items()):
+                    for req in request_keys.get(key[1], []):
+                        take = min(amount, pending[req])
+                        pending[req] -= take
+                        amount -= take
+                        if amount == ZERO:
+                            break
+                    if amount > ZERO:
+                        remaining_refunds[key] = amount
+                refund_requests = remaining_refunds
+
+            def assign(
+                key: tuple[str, str],
+                amount: Decimal,
+                campaign: str = cid,
+                sku_assigned: dict[str, Decimal] = assigned,
+                outstanding: dict[tuple[str, str], Decimal] = pending,
+            ) -> None:
+                nonlocal cap
+                if amount <= ZERO:
+                    return
+                day, sku = key
+                move(day, campaign, sku, amount)
+                sku_assigned[sku] += amount
+                outstanding[key] -= amount
+                cap -= amount
+
+            # If all reported costs fit the campaign's actual charge, dates may
+            # differ because the finance charge is posted after ad consumption.
+            if sum(pending.values(), ZERO) > cap:
+                # Prefer fully confirmed same-day groups, not the first row in
+                # a partially funded group. Reserve remaining campaign cap for
+                # the pending groups; never use another campaign's balance.
+                groups: dict[str, list[tuple[str, str]]] = defaultdict(list)
+                for key in pending:
+                    groups[key[0]].append(key)
+                for day, keys in sorted(groups.items()):
+                    amount = sum((pending[key] for key in keys), ZERO)
+                    if amount <= min(cap, finance_by_day[cid].get(day, ZERO)):
+                        for key in sorted(keys):
+                            assign(key, pending[key])
+
+            remaining = {key: value for key, value in pending.items() if value > ZERO}
+            if remaining and cap > ZERO:
+                total = sum(remaining.values(), ZERO)
+                if total <= cap or len({key[1] for key in remaining}) == 1:
+                    for key in sorted(remaining):
+                        assign(key, min(pending[key], cap))
                 else:
-                    avail_day = ZERO
-                left_need = amount - avail_day
-                left_cap = cid_cap - avail_day
-                if left_need > ZERO and left_cap > ZERO:
-                    avail_lag = min(left_need, left_cap)
-                    to_drain = avail_lag
-                    for k_day, k_cid in list(remaining_by_key):
-                        if (
-                            k_cid == cid
-                            and remaining_by_key[(k_day, k_cid)] > ZERO
-                            and to_drain > ZERO
-                        ):
-                            take = min(to_drain, remaining_by_key[(k_day, k_cid)])
-                            remaining_by_key[(k_day, k_cid)] -= take
-                            to_drain -= take
-                    avail += avail_lag
-                if avail > ZERO:
-                    remaining_by_cid[cid] = cid_cap - avail
-                    matched.add(key)
+                    # No evidence for which of the remaining SKUs is funded.
+                    ambiguous.add(cid)
 
-            if avail > ZERO:
-                self.rows[sku_str]["marketing"] += avail
-                self.rows[sku_str]["ad_transferred"] -= avail
-                self.rows["unallocated"]["marketing"] -= avail
-                self.rows["unallocated"]["ad_transferred"] += avail
-                linked += avail
-                self._log_op(
-                    source="ozon_performance_api",
-                    day=str(day),
-                    operation_id=cid,
-                    operation_type="Реклама по SKU (перенесено из общей строки)",
-                    sku=sku_str,
-                    offer_id="",
-                    qty_contribution=0,
-                    amount=-avail,
-                    bucket="A",
-                    event_pk=cid,
-                    binding_basis="Только SKU",
-                )
+            # A report refund may reverse spend attributed to that same
+            # campaign and SKU, or use a confirmed positive finance adjustment.
+            # Never offset the spend of another campaign for the same SKU.
+            refund_cap = max(ZERO, -confirmed)
+            refund_left: dict[tuple[str, str], Decimal] = {}
+            for key, amount in sorted(refund_requests.items()):
+                day, sku = key
+                reversal = min(amount, assigned[sku])
+                if reversal:
+                    move(day, cid, sku, -reversal)
+                    assigned[sku] -= reversal
+                if amount > reversal:
+                    refund_left[key] = amount - reversal
+            if refund_left and refund_cap > ZERO:
+                total_refunds = sum(refund_left.values(), ZERO)
+                if total_refunds <= refund_cap or len({key[1] for key in refund_left}) == 1:
+                    for (day, sku), amount in sorted(refund_left.items()):
+                        take = min(amount, refund_cap)
+                        move(day, cid, sku, -take)
+                        refund_cap -= take
+                else:
+                    ambiguous.add(cid)
 
-        pool_abs = (
-            abs(self.ad_pool_original)
-            if self.ad_pool_original < ZERO
-            else self.rows.get("unallocated", {}).get("marketing", ZERO) + linked
-        )
+        # Report/finance mismatch is separate from the still-unattributed pool.
+        # Absolute per-campaign differences prevent unrelated over/under-spend
+        # from cancelling out in the displayed diagnostic.
+        self.ad_discrepancy = sum((abs(v) for v in discrepancies.values()), ZERO)
         self.ad_allocated_to_skus = -linked
-        self.ad_discrepancy = reported_total - linked
-        if linked == ZERO:
-            self.ad_allocation_status = "unallocated"
-        elif linked < pool_abs - CENT or abs(self.ad_discrepancy) > CENT:
+        unallocated = self.rows.get("unallocated", {}).get("marketing", ZERO)
+        self.ad_reconciliation = {
+            "finance_campaigns": len(finance_campaigns),
+            "report_campaigns": len(report_campaigns),
+            "matched_campaigns": len({cid for _, cid in matched}),
+            "finance_without_report": sorted(finance_campaigns - report_campaigns),
+            "report_without_finance": sorted(report_campaigns - finance_campaigns),
+            "ambiguous_campaigns": sorted(ambiguous),
+            "report_days": sorted(
+                {day for vals in (*by_campaign.values(), *refunds.values()) for day, _ in vals}
+            ),
+            "unallocated_rub": float(unallocated),
+            "discrepancy_rub": float(self.ad_discrepancy),
+            "rounding_adjustments": rounding_adjustments,
+            "rounding_net_rub": float(
+                sum((number(x["adjustment_rub"]) for x in rounding_adjustments), ZERO)
+            ),
+        }
+        if ambiguous or (report_campaigns & finance_campaigns and self.ad_discrepancy > CENT):
+            self.ad_allocation_status = "partial"
+        elif abs(unallocated) <= CENT and self.ad_discrepancy <= CENT:
+            self.ad_allocation_status = "full"
+        elif linked != ZERO:
             self.ad_allocation_status = "partial"
         else:
-            self.ad_allocation_status = "full"
+            self.ad_allocation_status = "unallocated"
 
         if abs(self.net() - self.raw_total) > CENT:
             raise ValueError("Performance binding changed the source finance total")
         return linked, len(matched)
+
+    def bind_cpo_costs(
+        self, daily: Mapping[str, list[dict[str, Any]]], *, ad_mode: str = "strict"
+    ) -> Decimal:
+        """Allocate only exact day-level type-54 debits, never add a second expense.
+
+        CPO is a distinct source from CPC. Sold SKU is the cost-bearing product;
+        promoted SKU remains separately auditable. Any unmatched day stays common.
+        """
+        if ad_mode == "disabled":
+            return ZERO
+        linked = ZERO
+        discrepancies = ZERO
+        matched_days: list[str] = []
+        missing_days: list[str] = []
+        mismatch_days: list[dict[str, Any]] = []
+        zero_days: list[str] = []
+        daily_control: list[dict[str, Any]] = []
+        for day in sorted(set(self.cpo_charges) | set(daily)):
+            charges = self.cpo_charges.get(day, [])
+            confirmed = -sum((x[2] for x in charges), ZERO)
+            if day not in daily:
+                if charges:
+                    missing_days.append(day)
+                    daily_control.append(
+                        {
+                            "day": day,
+                            "finance_rub": float(confirmed),
+                            "report_rub": None,
+                            "status": "missing",
+                        }
+                    )
+                continue
+            rows = daily[day]
+            reported = sum((number(r["cost"]) for r in rows), ZERO)
+            if not charges and not any(number(r["cost"]) for r in rows):
+                zero_days.append(day)
+                daily_control.append(
+                    {"day": day, "finance_rub": 0, "report_rub": 0, "status": "zero"}
+                )
+                continue
+            if not charges or reported != confirmed:
+                discrepancies += abs(reported - confirmed)
+                daily_control.append(
+                    {
+                        "day": day,
+                        "finance_rub": float(confirmed),
+                        "report_rub": float(reported),
+                        "status": "mismatch",
+                    }
+                )
+                mismatch_days.append(
+                    {
+                        "day": day,
+                        "finance_rub": float(confirmed),
+                        "report_rub": float(reported),
+                        "delta_rub": float(reported - confirmed),
+                    }
+                )
+                continue
+            matched_days.append(day)
+            daily_control.append(
+                {
+                    "day": day,
+                    "finance_rub": float(confirmed),
+                    "report_rub": float(reported),
+                    "status": "matched",
+                }
+            )
+            # Exact account-day finance group. If multiple accruals exist, identify
+            # the group using the source day, not a fictional posting/campaign ID.
+            op_id = charges[0][0] if len(charges) == 1 else f"cpo-day:{day}"
+            for r in rows:
+                sku = str(r["sku"])
+                amount = number(r["cost"])
+                if not amount:
+                    continue
+                if r.get("raw", {}).get("vendor_code"):
+                    self.offer_to_skus[str(r["raw"]["vendor_code"])].add(sku)
+                self.rows[sku]["marketing"] += amount
+                self.rows[sku]["ad_transferred"] -= amount
+                self.rows["unallocated"]["marketing"] -= amount
+                self.rows["unallocated"]["ad_transferred"] += amount
+                linked += amount
+                event = f"cpo:{day}:{r['order_id']}:{sku}:{r['adv_sku']}"
+                for target, delta, label in (
+                    (sku, -amount, "Оплата за заказ (CPO) — перенос"),
+                    ("unallocated", amount, "Оплата за заказ (CPO) — встречная запись"),
+                ):
+                    self._log_op(
+                        source="ozon_cpo_api",
+                        day=day,
+                        operation_id=op_id,
+                        operation_type=f"{label}; продвигаемый SKU {r['adv_sku']}",
+                        sku=target,
+                        offer_id=str(r.get("raw", {}).get("vendor_code") or "")
+                        if target == sku
+                        else "",
+                        qty_contribution=0,
+                        amount=delta,
+                        bucket="A",
+                        order_id=str(r["order_number"]),
+                        item_id=str(r["order_id"]),
+                        event_pk=f"{event}:{target}",
+                        storno_ref=event,
+                        fee_type_id="54",
+                        fee_label_source="official_cpo_report",
+                        binding_basis="Заказ и SKU" if target == sku else "Без привязки",
+                    )
+        self.ad_allocated_to_skus -= linked
+        self.ad_discrepancy += discrepancies
+        unallocated = self.rows.get("unallocated", {}).get("marketing", ZERO)
+        self.cpo_reconciliation = {
+            "linked_rub": float(linked),
+            "finance_rub": float(
+                -sum((x[2] for vals in self.cpo_charges.values() for x in vals), ZERO)
+            ),
+            "matched_days": matched_days,
+            "zero_days": zero_days,
+            "missing_days": missing_days,
+            "mismatch_days": mismatch_days,
+            "daily": daily_control,
+            "status": "partial"
+            if missing_days or mismatch_days
+            else "matched"
+            if matched_days or zero_days
+            else "unavailable",
+        }
+        self.ad_reconciliation["cpo"] = self.cpo_reconciliation
+        self.ad_reconciliation["unallocated_rub"] = float(unallocated)
+        self.ad_reconciliation["discrepancy_rub"] = float(self.ad_discrepancy)
+        if missing_days or mismatch_days or self.ad_discrepancy > CENT:
+            self.ad_allocation_status = (
+                "partial" if self.ad_allocated_to_skus != ZERO else "unallocated"
+            )
+        elif abs(unallocated) <= CENT:
+            self.ad_allocation_status = "full"
+        elif self.ad_allocated_to_skus != ZERO:
+            self.ad_allocation_status = "partial"
+        if abs(self.net() - self.raw_total) > CENT:
+            raise ValueError("CPO allocation changed the source finance total")
+        return linked
 
     def add_wb_realization_row(self, payload: dict[str, Any], *, default_day: str = "") -> None:
         """Process one line from raw_wb_sales_report (camelCase or snake_case) in O(1)."""

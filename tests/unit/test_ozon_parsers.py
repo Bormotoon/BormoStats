@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import json
-from datetime import date, datetime
+from datetime import UTC, date, datetime
 from pathlib import Path
 
 from collectors.ozon.parsers import (
@@ -244,6 +244,6 @@ def test_parse_finance_accruals_maps_every_category() -> None:
         ("1004", "container_fees", -25.0, "CNY"),
         ("1005", "accrual_type_999", -1.0, "RUB"),
     ]
-    assert all(r["operation_ts"] == datetime(2026, 9, 15) for r in rows)
+    assert all(r["operation_ts"] == datetime(2026, 9, 14, 21, tzinfo=UTC) for r in rows)
     assert all(r["source"] == "accrual_by_day" for r in rows)
     assert json.loads(rows[0]["payload"])["unit_number"] == "POST-1"

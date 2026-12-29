@@ -21,7 +21,7 @@ export const ECONOMICS_GROUPS = [
   {id:'operating',label:'Операционная прибыль',columns:[c('operating_unit','На единицу'),c('operating','Сумма'),c('operating_pct','Операционная маржа','percent')]},
   {id:'external',label:'Расходы вне МП',columns:[c('external_unit','На единицу'),c('external','Сумма'),c('external_pct','Процент','percent')]},
   {id:'tax',label:'Налог',columns:[c('tax_unit','На единицу'),c('tax','Сумма'),c('tax_main','Сумма основного налога'),c('vat','Сумма НДС')]},
-  {id:'profit',label:'Чистая Прибыль',columns:[c('profit_unit','На единицу'),c('profit','Сумма'),c('profit_pct','Маржинальность (прибыль / выручка), %','percent')]},
+  {id:'profit',label:'Чистая Прибыль',columns:[c('profit_unit','На единицу'),c('profit','Сумма'),c('profit_pct','Маржинальность (прибыль / база выручки), %','percent')]},
   {id:'roi',label:'',columns:[c('roi','ROI на себестоимость (прибыль / себестоимость), %','percent')]},
   {id:'abc',label:'ABC',columns:[c('abc','ABC','text')]},
   {id:'v2_breakdown',label:'Расшифровка и статус',columns:[
@@ -37,6 +37,12 @@ export const ECONOMICS_GROUPS = [
     c('ad_mode_label','Режим рекламы','text'),
     c('tax_mode_label','Налоговый режим','text'),
     c('updated_at_label','Дата обновления','text'),
+    c('sku_profit_status_label','Статус прибыли SKU по рекламе','text'),
+    c('finance_regime_label','Режим начислений Ozon','text'),
+    c('ozon_revenue_basis','Основание выручки Ozon','text'),
+    c('margin_revenue_base','База маржинальности, сумма'),
+    c('margin_revenue_basis','Основание базы маржинальности','text'),
+    c('eaeu_cogs','Себестоимость ЕАЭС'),
   ]},
 ];
 export const ALL_ECONOMICS_COLUMNS = ECONOMICS_GROUPS.flatMap(g=>g.columns.map(col=>({...col,group:g.id,groupLabel:g.label})));

@@ -279,3 +279,43 @@ def test_performance_client_refreshes_a_rejected_token_once() -> None:
 )
 def test_capability_errors_exclude_removed_methods(status: int, body: str, expected: bool) -> None:
     assert is_capability_error(_status_error(status, body)) is expected
+
+
+@pytest.mark.parametrize(
+    "bad_page",
+    [None, {}, {"accruals": "broken"}, {"accruals": [], "last_id": "next"}, {"accruals": [None]}],
+)
+def test_ozon_accrual_incomplete_page_never_returns_prior_records(bad_page):
+    def handler(_path, body, _):
+        return (
+            {"accruals": [{"accrual_id": 1}], "last_id": "p1"} if not body["last_id"] else bad_page
+        )
+
+    client, _ = _seller(handler)
+    with pytest.raises(ValueError):
+        client.finance_accruals_for_day(date(2026, 12, 1))
+
+
+def test_ozon_accrual_duplicate_is_idempotent_but_conflicting_duplicate_fails():
+    record = {"accrual_id": 1, "total_amount": {"amount": "100"}}
+
+    def handler(_path, body, _):
+        return (
+            {"accruals": [record], "last_id": "p1"}
+            if not body["last_id"]
+            else {"accruals": [record], "last_id": ""}
+        )
+
+    client, _ = _seller(handler)
+    assert client.finance_accruals_for_day(date(2026, 12, 1)) == [record]
+
+    def conflicting(_path, body, _):
+        return (
+            {"accruals": [record], "last_id": "p1"}
+            if not body["last_id"]
+            else {"accruals": [dict(record, total_amount={"amount": "200"})], "last_id": ""}
+        )
+
+    client, _ = _seller(conflicting)
+    with pytest.raises(ValueError, match="Conflicting"):
+        client.finance_accruals_for_day(date(2026, 12, 1))
