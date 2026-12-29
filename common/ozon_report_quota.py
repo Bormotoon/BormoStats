@@ -1,6 +1,7 @@
 """Performance report creation quotas, shared across accounts in one organization."""
 
 from hashlib import sha256
+from typing import Any
 from uuid import uuid4
 
 _RESERVE = """
@@ -36,18 +37,20 @@ redis.call('ZREM',KEYS[2],ARGV[1])
 """
 
 
-def digest(value):
+def digest(value: Any) -> str:
     return sha256(str(value).encode()).hexdigest()
 
 
-def keys(account, org):
+def keys(account: str, org: str) -> list[str]:
     # All keys share a Redis Cluster hash slot.
     prefix = "ozon:performance:{reports}:"
     a, o = prefix + "account:" + digest(account), prefix + "org:" + digest(org)
     return [a + ":daily", o + ":daily", a + ":active", o + ":active"]
 
 
-def reserve(redis, account, org, campaigns, active_campaigns):
+def reserve(
+    redis: Any, account: str, org: str, campaigns: int, active_campaigns: int
+) -> tuple[str, int, str]:
     if not account or not org or not 1 <= campaigns <= 10 or active_campaigns < 1:
         raise ValueError("invalid_performance_quota_scope")
     token = uuid4().hex
@@ -62,11 +65,11 @@ def reserve(redis, account, org, campaigns, active_campaigns):
     )
 
 
-def bind(redis, account, uuid, token):
+def bind(redis: Any, account: str, uuid: str, token: str) -> None:
     redis.set("ozon:performance:report:" + digest([account, uuid]), token, ex=86460)
 
 
-def release(redis, account, org, uuid):
+def release(redis: Any, account: str, org: str, uuid: str) -> None:
     key = "ozon:performance:report:" + digest([account, uuid])
     token = redis.get(key)
     if token:
