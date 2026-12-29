@@ -50,6 +50,9 @@ jobs:
       - name: Vulnerability waivers are current
         run: python scripts/check_vuln_waivers.py
 
+      - name: Install Redis for isolated integration tests
+        run: sudo apt-get update && sudo apt-get install -y redis-server
+
       - name: Pytest (unit + ClickHouse/Redis integration via Docker)
         run: pytest -q
 
