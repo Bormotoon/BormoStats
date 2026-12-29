@@ -23,6 +23,12 @@ def _extract_columns(columns: list[str], rows: list[dict[str, Any]]) -> list[lis
 def insert_rows(client: Any, table: str, columns: list[str], rows: list[dict[str, Any]]) -> int:
     if not rows:
         return 0
+    from common import ozon_jobs as jobs
+
+    job = jobs._current.get()
+    if job is not None:
+        with jobs.transaction() as db:
+            jobs.check_owner(db, job)
     data = _extract_columns(columns, rows)
     client.insert(table=table, data=data, column_names=columns)
     observe_rows(table=table, rows=len(rows))
@@ -198,10 +204,20 @@ def collect_snapshot(
                     "success",
                     inserted,
                     f"{source} snapshot",
+                    meta={"account_id": account_id, "source": source},
                 )
                 return {"status": "success", "rows": inserted}
             except Exception as exc:
-                log_task_run(ch_client, task_name, run_id, started_at, "failed", 0, str(exc))
+                log_task_run(
+                    ch_client,
+                    task_name,
+                    run_id,
+                    started_at,
+                    "failed",
+                    0,
+                    str(exc),
+                    meta={"account_id": account_id, "source": source},
+                )
                 raise
     except LockNotAcquiredError:
         return {"status": "skipped", "reason": "lock_not_acquired"}

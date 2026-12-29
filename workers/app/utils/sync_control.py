@@ -310,6 +310,10 @@ def trigger_post_backfill_rebuild(
     start_day: date | None = None,
 ) -> None:
     """Enqueue transform (with chained mart rebuild) after a backfill, deduplicated for 30s."""
+    from common.ozon_jobs import managed
+
+    if managed():
+        return
     resolved_days = int(days)
     if start_day is not None:
         moscow_today = datetime.now(ZoneInfo("Europe/Moscow")).date()

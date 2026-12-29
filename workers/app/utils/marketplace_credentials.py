@@ -154,6 +154,12 @@ def marketplace_task(provider: str | None = None) -> Callable[[Callable[P, R]], 
                                         "reason": "marketplace account mismatch",
                                     },
                                 )
+                        if provider == "ozon":
+                            from app.utils.ozon_dispatch import dispatch
+
+                            return cast(
+                                R, dispatch(fn, dict(bound.arguments), connection, get_ch_client)
+                            )
                         return fn(*bound.args, **bound.kwargs)
                 return fn(*args, **kwargs)
             finally:

@@ -26,6 +26,8 @@ class CircuitOpenError(RuntimeError):
 
 
 class JsonHttpClient:
+    quota_owner: str | None = None
+
     def __init__(
         self,
         base_url: str,
@@ -166,6 +168,12 @@ class JsonHttpClient:
         if self._closed:
             raise RuntimeError("http_client_closed")
 
+        if self.marketplace in ("ozon", "ozon_performance"):
+            from common.ozon_transport import route
+
+            value = route(self, method, path, headers, params, json_body)
+            if value is not NotImplemented:
+                return value
         sanitized_headers = redact_mapping(headers or {})
         safe_params = params or {}
         last_exception: Exception | None = None

@@ -12,6 +12,7 @@ from typing import Any
 
 import structlog
 from app.core.config import Settings
+from app.services import ozon_sync_status
 from app.services.task_queue import get_producer
 from app.services.tenancy import filter_active_accounts
 from clickhouse_connect.driver import Client
@@ -176,6 +177,14 @@ OZON_DATASETS: dict[str, dict[str, Any]] = {
         "default_interval": 180,
         "backfill": True,
         "mandatory": True,
+    },
+    "ads_sku": {
+        "label": "Реклама по SKU",
+        "task": "tasks.ozon_collect.ozon_sku_ad_reports_daily",
+        "source": "ozon_sku_ad_reports_daily",
+        "default_interval": 180,
+        "backfill": True,
+        "mandatory": False,
     },
 }
 
@@ -407,6 +416,8 @@ class SyncService:
 
     _STATUS_SEVERITY: MappingProxyType[str, int] = MappingProxyType(
         {
+            "waiting_quota": 4,
+            "waiting_report": 2,
             "failed": 5,
             "rate_limited": 4,
             "partial": 3,
@@ -429,6 +440,9 @@ class SyncService:
         account_id: str | None = None,
     ) -> dict[str, Any]:
         catalog = DATASETS_BY_MARKETPLACE[marketplace]
+        jobs = {}
+        if marketplace == "ozon":
+            jobs = ozon_sync_status.read_jobs(self._org, mp_accounts or [], account_id)
         datasets_out: list[dict[str, Any]] = []
         mandatory_statuses: list[str] = []
         all_statuses: list[str] = []
@@ -447,7 +461,7 @@ class SyncService:
             per_acc_runs: list[tuple[str, dict[str, Any]]] = []
             # A scheduled finance run can finish after a manual backfill.
             ym_report = marketplace == "ym" and (ds_key in YM_REPORT_TYPES or ds_key == "ads")
-            chronological = ym_report
+            chronological = marketplace == "ozon" or ym_report
 
             def latest_time(run: dict[str, Any], by_time: bool = chronological) -> str:
                 return (run.get("finished_at") or run.get("started_at") or "") if by_time else ""
@@ -542,9 +556,6 @@ class SyncService:
                 err_msg = (
                     "Финансовый отчёт вернул 0 строк за период, в котором есть заказы/продажи."
                 )
-            all_statuses.append(st)
-            if cfg["mandatory"]:
-                mandatory_statuses.append(st)
             ds_entry: dict[str, Any] = {
                 "dataset": ds_key,
                 "label": cfg["label"],
@@ -614,15 +625,39 @@ class SyncService:
                     for aid, r in per_acc_runs
                     for kind in [_ym_notice(r) if ym_report else ""]
                 ]
+            if marketplace == "ozon":
+                ds_entry["status_only"] = False
+                if per_acc_runs:
+                    for acc in ds_entry["accounts"]:
+                        acc["dataset"] = ds_key
+                        acc["started_at"] = acc["finished_at"]
+                        ozon_sync_status.enrich(acc, jobs.get(acc["account_id"], {}))
+                    worst = max(
+                        ds_entry["accounts"], key=lambda acc: self._STATUS_SEVERITY[acc["status"]]
+                    )
+                    ozon_sync_status.enrich(ds_entry, {})
+                    ds_entry.update(status=worst["status"], status_label=worst["status_label"])
+                    ds_entry["ozon_quota"] = worst.get("ozon_quota")
+                    if any(acc["rows_ingested"] is None for acc in ds_entry["accounts"]):
+                        ds_entry["rows_ingested"] = None
+                else:
+                    ozon_sync_status.enrich(ds_entry, next(iter(jobs.values()), {}))
+            all_statuses.append(ds_entry["status"])
+            if cfg["mandatory"]:
+                mandatory_statuses.append(ds_entry["status"])
             datasets_out.append(ds_entry)
 
-        incomplete_datasets = [
-            d["label"] for d in datasets_out if d["status"] in {"rate_limited", "partial", "failed"}
-        ]
+        incomplete = {"rate_limited", "partial", "failed"}
+        # Never claim full coverage when no account-scoped Ozon record exists.
+        if marketplace == "ozon":
+            incomplete.add("not_run")
+        incomplete_datasets = [d["label"] for d in datasets_out if d["status"] in incomplete]
         if any(s in {"rate_limited", "partial", "failed"} for s in all_statuses):
             overall = "partial"
             overall_label = "Обновлён частично (неполные данные)"
-        elif any(s in {"queued", "running"} for s in all_statuses):
+        elif any(
+            s in {"queued", "running", "waiting_report", "waiting_quota"} for s in all_statuses
+        ):
             overall = "running"
             overall_label = "Выполняется обновление"
         elif any(d.get("notice_kind") == "warning" for d in datasets_out):
@@ -686,13 +721,21 @@ class SyncService:
                 " OR startsWith(task_name, 'tasks.ozon_collect.')"
                 " OR startsWith(task_name, 'tasks.transforms.')"
                 " OR startsWith(task_name, 'tasks.marts.')"
-                " ORDER BY finished_at DESC LIMIT 300"
+                " ORDER BY finished_at DESC, started_at DESC, run_id DESC"
+                " LIMIT 1 BY task_name, JSONExtractString(meta_json, 'organization_id'),"
+                " JSONExtractString(meta_json, 'account_id'),"
+                " JSONExtractRaw(meta_json, 'account_ids'),"
+                " JSONExtractKeys(meta_json, 'accounts'), status"
             ).result_rows
             for tname, rid, st, st_at, fin_at, r_cnt, msg, meta_raw in rows:
                 tname_s = str(tname)
                 meta = parse_task_meta(meta_raw)
                 meta_aids = extract_meta_account_ids(meta)
                 t_mp = task_marketplace(tname_s)
+                if t_mp == "ozon" and (
+                    not org_mp_accounts or meta.get("organization_id") not in (None, "", self._org)
+                ):
+                    continue
                 if org_mp_accounts:
                     if not run_matches_accounts(
                         tname_s,
@@ -986,6 +1029,8 @@ class SyncService:
                         self._enqueue_ym_report(celery, lock_key, ds, task_kwargs, business)
                     )
                     continue
+                if mp_code == "ozon" and cfg["backfill"]:
+                    lock_key += f":{date_from}:{date_to}"
                 existing_run_id = None
                 if self._redis is not None:
                     try:
@@ -1017,7 +1062,15 @@ class SyncService:
                 if self._redis is not None:
                     with contextlib.suppress(Exception):
                         self._redis.set(lock_key, run_id, nx=True, ex=600)
-                celery.send_task(cfg["task"], kwargs=task_kwargs, task_id=run_id)
+                if mp_code == "ozon":
+                    celery.send_task(
+                        cfg["task"],
+                        kwargs=task_kwargs,
+                        task_id=run_id,
+                        headers={"ozon_priority": "manual"},
+                    )
+                else:
+                    celery.send_task(cfg["task"], kwargs=task_kwargs, task_id=run_id)
                 for extra_task in cfg.get("extra_tasks") or []:
                     celery.send_task(extra_task, kwargs=task_kwargs)
                 any_new_queued = True

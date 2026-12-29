@@ -913,6 +913,28 @@ def ozon_stocks_snapshot(account_id: str = OZON_ACCOUNT_ID) -> dict[str, Any]:
         try:
             fbo_rows = ozon.fbo_stocks(skus)
         except Exception as exc:
+            if isinstance(exc, httpx.HTTPStatusError) and (
+                exc.response.status_code == 429 or exc.response.is_server_error
+            ):
+                from common import ozon_jobs as jobs
+
+                current_job = jobs._current.get()
+                if current_job is not None:
+                    current_job["fallback"] = True
+                LOGGER.warning("ozon_fbo_analytics_fallback_v4 status=%s", exc.response.status_code)
+                if v4_items is None:
+                    v4_items = ozon.stocks()
+                if not v4_items:
+                    raise
+                if use_v4_fallback:
+                    return v4_items
+                # Preserve per-warehouse FBS/rFBS. v4 may aggregate FBO warehouses.
+                return fbs_rows + [
+                    {**item, "stocks": [stock]}
+                    for item in v4_items
+                    for stock in item.get("stocks") or []
+                    if isinstance(stock, dict) and str(stock.get("type")).lower() == "fbo"
+                ]
             # FBO stocks need the analytics role; FBS stocks are still worth storing
             if not is_capability_error(exc):
                 raise
@@ -985,7 +1007,11 @@ def ozon_ads_daily(
             "skipped",
             0,
             "ozon ads disabled: missing OZON_PERF_CLIENT_ID / OZON_PERF_CLIENT_SECRET",
-            meta={"capability": "ads", "reason": "missing_performance_credentials"},
+            meta={
+                "account_id": account_id,
+                "capability": "ads",
+                "reason": "missing_performance_credentials",
+            },
         )
         return {"status": "skipped", "reason": "missing_performance_credentials"}
 
@@ -1031,6 +1057,7 @@ def ozon_ads_daily(
                     "success",
                     inserted,
                     "ozon ads daily",
+                    meta={"account_id": account_id, "source": "ozon_ads"},
                 )
                 if is_backfill:
                     trigger_post_backfill_rebuild(
@@ -1048,7 +1075,16 @@ def ozon_ads_daily(
                 if is_capability_error(exc):
                     _log_capability_skip(ch_client, task_name, run_id, started_at, "ads", exc)
                     return {"status": "skipped", "reason": "capability_unavailable"}
-                log_task_run(ch_client, task_name, run_id, started_at, "failed", 0, str(exc))
+                log_task_run(
+                    ch_client,
+                    task_name,
+                    run_id,
+                    started_at,
+                    "failed",
+                    0,
+                    str(exc),
+                    meta={"account_id": account_id},
+                )
                 raise
             finally:
                 performance.close()
@@ -1323,7 +1359,16 @@ def ozon_cis_buyouts_daily(
 
     ozon = _ozon_client()
     if ozon is None:
-        log_task_run(ch_client, task_name, run_id, started_at, "skipped", 0, "missing credentials")
+        log_task_run(
+            ch_client,
+            task_name,
+            run_id,
+            started_at,
+            "skipped",
+            0,
+            "missing credentials",
+            meta={"account_id": account_id},
+        )
         return {"status": "skipped", "reason": "missing_credentials"}
     parsed_from = parse_optional_date(date_from)
     parsed_to = parse_optional_date(date_to)
@@ -1391,7 +1436,14 @@ def ozon_cis_buyouts_daily(
                     ch_client, "raw_ozon_cis_buyouts", RAW_OZON_CIS_BUYOUTS_COLUMNS, rows
                 )
         log_task_run(
-            ch_client, task_name, run_id, started_at, "success", inserted, "ozon cis buyouts"
+            ch_client,
+            task_name,
+            run_id,
+            started_at,
+            "success",
+            inserted,
+            "ozon cis buyouts",
+            meta={"account_id": account_id, "source": "ozon_cis_buyouts_daily"},
         )
         if is_backfill:
             trigger_post_backfill_rebuild(
@@ -1403,7 +1455,16 @@ def ozon_cis_buyouts_daily(
     except LockNotAcquiredError:
         return {"status": "skipped", "reason": "lock_not_acquired"}
     except Exception as exc:
-        log_task_run(ch_client, task_name, run_id, started_at, "failed", 0, str(exc))
+        log_task_run(
+            ch_client,
+            task_name,
+            run_id,
+            started_at,
+            "failed",
+            0,
+            str(exc),
+            meta={"account_id": account_id},
+        )
         raise
 
 
@@ -1414,6 +1475,7 @@ def ozon_sku_ad_reports_daily(
     account_id: str = OZON_ACCOUNT_ID,
     date_from: str | None = None,
     date_to: str | None = None,
+    days: int | None = None,
 ) -> dict[str, Any]:
     task_name = "tasks.ozon_collect.ozon_sku_ad_reports_daily"
     run_id, started_at = new_run_context()
@@ -1432,7 +1494,7 @@ def ozon_sku_ad_reports_daily(
         from_day = to_day = date.fromisoformat(target_day)
     else:
         to_day = _ozon_today() - timedelta(days=1)
-        from_day = to_day - timedelta(days=ADS_LOOKBACK_DAYS - 1)
+        from_day = to_day - timedelta(days=max(1, days or ADS_LOOKBACK_DAYS) - 1)
     total_inserted = 0
     try:
         with (
@@ -1445,6 +1507,33 @@ def ozon_sku_ad_reports_daily(
             ) as lock,
             performance,
         ):
+            from common.ozon_jobs import managed
+
+            if managed():
+                from collectors.ozon.managed_performance import collect
+
+                result = collect(
+                    ch_client,
+                    performance,
+                    account_id,
+                    from_day,
+                    to_day,
+                    run_id,
+                    RAW_OZON_SKU_AD_REPORTS_COLUMNS,
+                    lock,
+                    lambda day: trigger_post_backfill_rebuild(1, redis_client, start_day=day),
+                )
+                log_task_run(
+                    ch_client,
+                    task_name,
+                    run_id,
+                    started_at,
+                    result["status"],
+                    result["rows"],
+                    result["reason"] or "ozon sku ad reports",
+                    meta={"account_id": account_id, "source": "ozon_sku_ad_reports_daily"},
+                )
+                return result
             c_list = performance.campaigns()
             c_ids = [str(c["id"]) for c in c_list if c.get("id")]
             if c_ids:
@@ -1528,8 +1617,49 @@ def ozon_sku_ad_reports_daily(
                 watermark=False,
                 retry_kwargs={"account_id": account_id},
             )
-        log_task_run(ch_client, task_name, run_id, started_at, "failed", total_inserted, str(exc))
+        log_task_run(
+            ch_client,
+            task_name,
+            run_id,
+            started_at,
+            "failed",
+            total_inserted,
+            str(exc),
+            meta={"account_id": account_id, "source": "ozon_sku_ad_reports_daily"},
+        )
         raise
     except Exception as exc:
-        log_task_run(ch_client, task_name, run_id, started_at, "failed", total_inserted, str(exc))
+        log_task_run(
+            ch_client,
+            task_name,
+            run_id,
+            started_at,
+            "failed",
+            total_inserted,
+            str(exc),
+            meta={"account_id": account_id, "source": "ozon_sku_ad_reports_daily"},
+        )
         raise
+
+
+@shared_task(name="tasks.ozon_collect.recover")
+def ozon_recover() -> None:
+    from app.celery_app import celery_app
+    from app.utils.ozon_dispatch import recover
+
+    recover(celery_app)
+
+
+@shared_task(name="tasks.ozon_collect.rebuild")
+def ozon_rebuild(jid: str) -> None:
+    from app.utils.ozon_dispatch import rebuild
+
+    from common import ozon_jobs as jobs
+
+    with jobs.transaction() as db:
+        row = db.execute("SELECT reason FROM jobs WHERE id=?", (jid,)).fetchone()
+        if not row or row[0] != "rebuild_pending":
+            return
+    job = jobs.claim(jid, rebuilding=True)
+    if job:
+        rebuild(job)
