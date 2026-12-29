@@ -49,6 +49,7 @@ class OzonAdsActionsClient:
         self._client_id = client_id
         self._client_secret = client_secret
         self._http = JsonHttpClient(endpoints.PERFORMANCE_BASE_URL, marketplace="ozon_performance")
+        self._http.quota_owner = client_id
         self._token = ""
         self._token_expires_at = 0.0
 
