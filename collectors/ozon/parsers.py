@@ -10,9 +10,11 @@ from __future__ import annotations
 import json
 from datetime import UTC, date, datetime
 from typing import Any
+from zoneinfo import ZoneInfo
 
 from collectors.common.time import as_ch_datetime, parse_dt
 from common.finance import FINANCE_CATEGORIES
+from common.ozon_finance_control import balance_accrued, source_amount
 
 
 def _safe_int(value: Any, default: int = 0) -> int:
@@ -375,6 +377,14 @@ def _fee_type_ids(accrual: dict[str, Any]) -> list[int]:
             for fee in container.get("fees") or []
             if isinstance(fee, dict)
         )
+    for product in (accrual.get("posting") or {}).get("products") or []:
+        if not isinstance(product, dict):
+            continue
+        for fees in (
+            product.get("services") or [],
+            (product.get("delivery") or {}).get("services") or [],
+        ):
+            ids.extend(_safe_int(fee.get("type_id")) for fee in fees if isinstance(fee, dict))
     return ids
 
 
@@ -414,17 +424,33 @@ def parse_finance_accruals(
         if accrual_id is None or not str(accrual_id).strip() or operation_day is None:
             continue
         total = accrual.get("total_amount")
+        try:
+            signed_total = source_amount(total)
+        except ValueError:
+            continue
         rows.append(
             {
                 "run_id": run_id,
                 "account_id": account_id,
                 "operation_id": str(accrual_id),
-                "operation_ts": datetime.combine(operation_day, datetime.min.time()),
+                "operation_ts": datetime.combine(
+                    operation_day, datetime.min.time(), tzinfo=ZoneInfo("Europe/Moscow")
+                ).astimezone(UTC),
                 "type": accrual_operation_type(accrual, names),
-                "amount": _money(total),
+                "amount": float(signed_total),
                 "currency": _money_currency(total),
                 "source": "accrual_by_day",
-                "payload": json.dumps(accrual, ensure_ascii=True),
+                "payload": json.dumps(
+                    {
+                        **accrual,
+                        "_bormostats_accrual_type_names": {
+                            str(type_id): names[type_id]
+                            for type_id in set(_fee_type_ids(accrual))
+                            if names.get(type_id)
+                        },
+                    },
+                    ensure_ascii=True,
+                ),
             }
         )
     return rows
@@ -513,7 +539,7 @@ def parse_finance_balance(
         services[name] = services.get(name, 0.0) + value
         amounts[OZON_SERVICE_CATEGORIES.get(name, "other")] += value
 
-    net_accrued = _balance_value(total.get("accrued"))
+    net_accrued = float(balance_accrued(payload))
     remainder = net_accrued - sum(amounts.values())
     if abs(remainder) >= 0.005:
         amounts["other"] += remainder

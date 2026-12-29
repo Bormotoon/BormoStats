@@ -672,6 +672,8 @@ def test_9_wb_and_ozon_reconciliation_unavailable_and_confirmed_zero_parity() ->
 
     class ConfirmedZeroOzonCH(MissingOzonCH):
         def query(self, sql: str, parameters: dict[str, Any] | None = None) -> _Result:
+            if "FROM stg_sales FINAL" in sql:
+                return _Result(rows=[(0,)])
             if "FROM mrt_finance_daily" in sql and "marketplace = 'ozon'" in sql:
                 return _Result(
                     named=[

@@ -90,7 +90,15 @@ const ECONOMICS_OPERATIONS_EXPORT_COLUMNS = [
   { label: 'ID позиции', type: 'text', width: 20 },
   { label: 'Первичный ключ события', type: 'text', width: 32 },
   { label: 'Ссылка на сторно', type: 'text', width: 24 },
+  { label: 'Дата исходного заказа', type: 'text', width: 28 },
+  { label: 'Режим начислений Ozon', type: 'text', width: 28 },
+  { label: 'ID типа начисления Ozon', type: 'text', width: 22 },
+  { label: 'Источник названия услуги', type: 'text', width: 28 },
 ];
+const balanceStatusLabel = (v) => ({matched:'Сверено с балансом Ozon',mismatch:'Есть расхождения по дням',partial:'Неполная сверка',unavailable:'Нет данных для сверки',not_applicable:'Выбран XLSX, не API начислений'})[v] || 'Не проверено';
+const feeSourceLabel = (v) => ({official_id_dictionary:'Справочник Ozon по ID',official_cpo_report:'Отчёт Ozon CPO по заказам',fee_payload:'Название в ответе API',normalized_accrual:'Нормализованный тип начисления',verified_id_catalog:'Проверенный справочник ID Ozon',id_only:'Только ID'})[v] || '';
+const feeRuleLabel = (v) => ({exact_label:'Точное название',legacy_id:'Резервный справочник ID',unclassified:'Не классифицировано'})[v] || v;
+const financeRegimeLabel = (v) => ({points:'До 01.12.2026 (баллы)',net_fee:'С 01.12.2026 (фактическая комиссия)',mixed:'Смешанный режим',unknown:'Неизвестна дата заказа'})[v] || '';
 const asText = (v) => (v === null || v === undefined ? '' : String(v));
 const opOrderId = (op) => asText(op?.order_id ?? op?.order_number ?? op?.posting_number ?? '');
 const opAttributionBasis = (op) => asText(op?.binding_basis ?? op?.attribution_basis ?? op?.binding_reason ?? op?.allocation_basis ?? '');
@@ -122,6 +130,10 @@ const toOperationExportRow = (op) => [
   asText(op?.item_id ?? op?.order_item_id ?? ''),
   asText(op?.event_pk ?? op?.event_key ?? ''),
   asText(op?.reversal_ref ?? op?.storno_ref ?? ''),
+  asText(op?.order_created_at),
+  financeRegimeLabel(op?.finance_regime),
+  asText(op?.fee_type_id),
+  feeSourceLabel(op?.fee_label_source),
 ];
 
 export default function Economics() {
@@ -161,7 +173,9 @@ export default function Economics() {
     return [...old.filter(k=>!remove.has(k)),...(expanded?[g.columns[0].key]:g.columns.map(c=>c.key))];});
   const shownValue=(row,col)=>row.sku==='unallocated'&&col.key.endsWith('_unit')?row[col.key.slice(0,-5)]
     :row.sku==='unallocated'&&col.key==='period'?'Суммы за период':row[col.key];
+  const skuProfitKeys = new Set(['operating','operating_unit','operating_pct','profit','profit_unit','profit_pct','roi']);
   const missingCellTitle = (row, colKey) => {
+    if (row.sku_profit_status === 'preliminary' && skuProfitKeys.has(colKey)) return row.sku_profit_reason;
     if (row[colKey] != null) return undefined;
     if (colKey === 'roi' || colKey === 'profit_pct') {
       if (row.cogs == null) return 'Не задана себестоимость';
@@ -187,6 +201,8 @@ export default function Economics() {
     const rowAdStatus = r.ad_allocation_status || data?.ad_allocation_status;
     return {
       ...r,
+      sku_profit_status_label: r.sku_profit_status === 'preliminary' ? 'Предварительно: реклама не разнесена' : r.sku_profit_status === 'allocated' ? 'Реклама разнесена' : '—',
+      finance_regime_label: financeRegimeLabel(r.ozon_finance_regime),
       completeness_reasons_text: Array.isArray(r.completeness_reasons) && r.completeness_reasons.length ? r.completeness_reasons.join('; ') : (r.data_status_reason || ''),
       eaeu_mode_label: (rowMp === 'wb' || rowMp === 'ym')
         ? 'Не применимо'
@@ -235,6 +251,7 @@ export default function Economics() {
     const sumField = (k) => skuFiltered.some((r) => r[k] == null) ? null : skuFiltered.reduce((acc, r) => acc + Number(r[k] || 0), 0);
     const q = skuFiltered.reduce((acc, r) => acc + Number(r.qty || 0), 0);
     const rev = skuFiltered.reduce((a, r) => a + Number(r.revenue || 0), 0);
+    const marginBase = skuFiltered.reduce((a,r)=>a+Number(r.margin_revenue_base ?? r.revenue ?? 0),0);
     const cogs = sumField('cogs');
     const isInc = skuFiltered.some((r) => r.completeness_status === 'incomplete');
     const p = isInc ? null : sumField('profit');
@@ -260,7 +277,10 @@ export default function Economics() {
       cogs,
       profit: p,
       profit_unit: p != null && q > 0 ? roundHalfAwayFromZero(p / q, 2) : null,
-      profit_pct: p != null && rev > 0 ? p / rev : null,
+      margin_revenue_base: marginBase,
+      margin_revenue_basis: 'Сумма баз выбранных SKU',
+      eaeu_cogs: sumField('eaeu_cogs'),
+      profit_pct: p != null && marginBase > 0 ? p / marginBase : null,
       roi: p != null && cogs != null && cogs > 0 ? p / cogs : null,
       preliminary_profit: prelim,
       direct_accruals_f: skuFiltered.reduce((a, r) => a + Number(r.direct_accruals_f || 0), 0),
@@ -269,6 +289,8 @@ export default function Economics() {
       ad_transferred: skuFiltered.reduce((a, r) => a + Number(r.ad_transferred || 0), 0),
       divisor_q: q,
       completeness_status: isInc ? 'incomplete' : 'complete',
+      sku_profit_status: skuFiltered.some(r=>r.sku_profit_status==='preliminary') ? 'preliminary' : 'allocated',
+      sku_profit_reason: skuFiltered.some(r=>r.sku_profit_status==='preliminary') ? 'Прибыль выборки предварительная: реклама распределена не полностью' : null,
     });
   }, [hasActiveSkuFilter, filtered, eaeuMode, adMode, data]);
   const exportView=async (fullContract = false)=>{
@@ -278,7 +300,7 @@ export default function Economics() {
     const showDataStatus = !fullContract && Boolean(
       (data.finance_status && data.finance_status !== 'complete')
       || data.data_status_reason
-      || filtered.some((r) => Boolean(r.data_status_reason || r.is_estimated))
+      || filtered.some((r) => Boolean(r.data_status_reason || r.is_estimated || r.sku_profit_status==='preliminary'))
     );
     const rowsToExport = [data.total, ...filtered].filter(Boolean).map(enrichRow).map((r) => {
       const base = cols.map((c) => {
@@ -287,7 +309,7 @@ export default function Economics() {
       });
       if (showDataStatus) {
         const rowEstimated = Boolean(r.is_estimated || (r.sku === 'total' && data.is_estimated));
-        const rowReason = r.data_status_reason || (r.sku === 'total' ? data.data_status_reason : null);
+        const rowReason = [r.data_status_reason || (r.sku === 'total' ? data.data_status_reason : null), r.sku_profit_reason].filter(Boolean).join('; ');
         base.push(
           r.sku === 'unallocated'
             ? '—'
@@ -340,6 +362,12 @@ export default function Economics() {
       if (statusRow.length > 1) statusRow[1] = data.reconciliation_message || 'Сверка недоступна — нет финансовых данных';
       rowsToExport.push(statusRow);
     }
+    for (const [aid, control] of Object.entries(data.ozon_balance_reconciliation || {})) {
+      const statusRow = new Array(colCount).fill('');
+      statusRow[0] = `Баланс Ozon · ${aid}`;
+      if (colCount > 1) statusRow[1] = `${balanceStatusLabel(control.status)} (${control.compared_days}/${control.requested_days} дн.)`;
+      rowsToExport.push(statusRow);
+    }
     const exportHeaders = cols.map(c=>({label:c.groupLabel?`${c.groupLabel} · ${c.label}`:c.label,type:c.type==='image'?'text':c.type,width:c.type==='text'?24:18}));
     if (showDataStatus) {
       exportHeaders.push({label:'Статус данных',type:'text',width:34});
@@ -374,6 +402,27 @@ export default function Economics() {
             if (allowedKeys.has(opKey)) return true;
             return allowedSkus.has(opSku) && (!op?.marketplace || !op?.account_id);
           });
+      const diagnosticsSheets = [];
+      const balanceControls = Object.entries(data.ozon_balance_reconciliation || {});
+      if (balanceControls.length) diagnosticsSheets.push({
+        name:'Сверка Ozon API',
+        columns:[{label:'Магазин',type:'text'},{label:'Дата начисления',type:'date'},{label:'Начисления API, ₽',type:'money'},{label:'Баланс total.accrued, ₽',type:'money'},{label:'Разница, ₽',type:'money'},{label:'Статус периода',type:'text'},{label:'Основание',type:'text'}],
+        rows:balanceControls.flatMap(([aid,c])=>(c.daily||[]).map(d=>[aid,d.day,d.accrual_rub,d.balance_rub,d.delta_rub,balanceStatusLabel(c.status),c.basis])),
+      });
+      const cpcRounding = Object.entries(data.ad_reconciliation || {}).flatMap(([aid,c])=>(c.rounding_adjustments||[]).map(d=>[aid,d.campaign_id,d.day,d.sku,d.report_rub,d.adjustment_rub,d.allocated_rub]));
+      if (cpcRounding.length) diagnosticsSheets.push({name:'Округление CPC',columns:[{label:'Магазин',type:'text'},{label:'Кампания',type:'text'},{label:'Дата',type:'date'},{label:'SKU',type:'text'},{label:'Отчёт, ₽',type:'money'},{label:'Корректировка, ₽',type:'money'},{label:'Разнесено, ₽',type:'money'}],rows:cpcRounding});
+      const cpoControls = Object.entries(data.ozon_cpo_reconciliation || {});
+      if (cpoControls.length) diagnosticsSheets.push({
+        name:'Сверка CPO Ozon',
+        columns:[{label:'Магазин',type:'text'},{label:'Дата начисления',type:'date'},{label:'Начисление 54, ₽',type:'money'},{label:'Отчёты CPO, ₽',type:'money'},{label:'Статус',type:'text'}],
+        rows:cpoControls.flatMap(([aid,c])=>(c.daily||[]).map(d=>[aid,d.day,d.finance_rub,d.report_rub,({matched:'Совпало',zero:'Нет расхода',missing:'Отчёт не загружен',mismatch:'Расхождение'})[d.status]||d.status])),
+      });
+      const feeControls = Object.entries(data.ozon_fee_classification || {});
+      if (feeControls.length) diagnosticsSheets.push({
+        name:'Виды начислений Ozon',
+        columns:[{label:'Магазин',type:'text'},{label:'ID типа Ozon',type:'text'},{label:'Название услуги',type:'text'},{label:'Статья BormoStats',type:'text'},{label:'Основание классификации',type:'text'},{label:'Источник названия',type:'text'},{label:'Количество',type:'integer'},{label:'Сумма со знаком',type:'money'}],
+        rows:feeControls.flatMap(([aid,fees])=>fees.map(f=>[aid,f.type_id,f.name,f.category,feeRuleLabel(f.rule),feeSourceLabel(f.label_source),f.count,f.signed_rub])),
+      });
       downloadMultiSheetXlsx(fileName, [
         { name: 'Экономика', columns: exportHeaders, rows: rowsToExport },
         {
@@ -381,6 +430,7 @@ export default function Economics() {
           columns: ECONOMICS_OPERATIONS_EXPORT_COLUMNS,
           rows: matchingOps.map(toOperationExportRow),
         },
+        ...diagnosticsSheets,
       ]);
     } catch (e) {
       setExportError(`Не удалось сформировать полный Excel с операциями: ${String(e.message || e)}`);
@@ -413,7 +463,7 @@ export default function Economics() {
         <BuyerCardLink marketplace={rowMp} productId={row.sku}>{row.offer_id||row.sku}</BuyerCardLink>
       </span>;
     }
-    return format(row[col.key],col,Boolean(row.is_estimated || (row.sku==='total' && data?.is_estimated)));
+    return format(row[col.key],col,Boolean(row.is_estimated || (row.sku==='total' && data?.is_estimated) || (row.sku_profit_status==='preliminary' && skuProfitKeys.has(col.key))));
   };
   const hasOzon = marketplace === 'ozon' || (!marketplace && (data?.marketplaces?.includes('ozon') || data?.items?.some(r => r.marketplace === 'ozon')));
   const hasWb = marketplace === 'wb' || (!marketplace && (data?.marketplaces?.includes('wb') || Boolean(data?.source_coverage?.wb)));
@@ -481,7 +531,7 @@ export default function Economics() {
         <a href="#/taxes" className="underline hover:text-[var(--color-primary)]">Настроить налоги</a>
       </span>
       <span>{hasOzon?`ЕАЭС: ${eaeuMode==='exclude'?'без ЕАЭС':eaeuMode==='preliminary'?'предварительно':'подтверждённые'} · `:''}Полнота: {data.completeness_status==='incomplete'?'Неполные данные':'Полные данные'}{data.updated_at?` · Обновлено: ${data.updated_at}`:''}</span>
-      <span>Реклама: {data.ad_allocation_status==='disabled'||data.ad_allocation_status==='unallocated'?'До распределения рекламы':data.ad_allocation_status==='partial'?`Реклама распределена частично (расхождение ${Number(data.ad_discrepancy||0).toLocaleString('ru-RU',{maximumFractionDigits:2})} ₽)`:'Полная привязка'} · по SKU: {(data.ads_sku_linked||0).toLocaleString('ru-RU',{maximumFractionDigits:2})} ₽</span>
+      <span>Реклама: {data.ad_allocation_status==='disabled'||data.ad_allocation_status==='unallocated'?'До распределения рекламы':data.ad_allocation_status==='partial'?`Реклама распределена частично (расхождение ${Number(data.ad_discrepancy||0).toLocaleString('ru-RU',{maximumFractionDigits:2})} ₽)`:'Полная привязка'} · по SKU: {(data.ads_sku_linked||0).toLocaleString('ru-RU',{maximumFractionDigits:2})} ₽ · без привязки: {Math.abs(Number(data.ad_unallocated||0)).toLocaleString('ru-RU',{maximumFractionDigits:2})} ₽</span>
       {hasOzon&&<span>СНГ: {data.cis_coverage_complete?`${data.total?.sales_cis??0} шт. · отчёты за весь период`:'период загружен не полностью'}</span>}
       {hasYm&&ymSources&&<span>Источники ЯМ: Заказы ({sourceStatusLabel(ymSources.orders,'ym')}) · Финансы ({sourceStatusLabel(ymSources.finance,'ym')}) · Реклама ({sourceStatusLabel(ymSources.ads,'ym')}) · Себестоимость ({sourceStatusLabel(ymSources.costs,'ym')})</span>}
       {hasWb&&wbSources&&<span>Источники WB: Продажи ({sourceStatusLabel(wbSources.orders,'wb')}) · Отчёт реализации ({sourceStatusLabel(wbSources.finance,'wb')}) · Реклама ({sourceStatusLabel(wbSources.ads,'wb')}) · Себестоимость ({sourceStatusLabel(wbSources.costs,'wb')})</span>}
@@ -492,10 +542,30 @@ export default function Economics() {
     {(data.tax_status==='error'||data.tax_error_reason)&&<div role="alert" className="rounded-lg bg-amber-50 border border-amber-300 p-3 text-sm text-amber-950 flex flex-wrap items-center gap-2"><span className="px-2 py-0.5 rounded-full text-xs font-semibold bg-amber-200 text-amber-950">Прибыль предварительная</span><span>{data.tax_error_reason||'Ошибка расчёта налога. Прибыль показана предварительно без учёта налога.'}</span><a href="#/taxes" className="underline font-medium">Проверить настройки налогов</a></div>}
     {data.finance_status&&data.finance_status!=='complete'&&<div role="status" className="rounded-lg bg-amber-50 border border-amber-300 p-3 text-sm text-amber-950 flex flex-wrap items-center gap-2"><span className="px-2 py-0.5 rounded-full text-xs font-semibold bg-amber-200 text-amber-950">Расчётная оценка</span><span>{data.finance_error_message||'Финансовый отчёт за период загружен не полностью. Суммы с «≈» рассчитаны по заказам и тарифам и не являются подтверждённым фактом.'}{data.last_finance_report_at?` Последний успешный отчёт: ${data.last_finance_report_at}.`:''}</span></div>}
     {Math.abs(data.unreconciled_delta||0)>0.01&&<p className="rounded-lg bg-amber-50 border border-amber-200 p-3 text-sm">Неразобранная разница сверки: {(data.unreconciled_delta||0).toLocaleString('ru-RU',{maximumFractionDigits:2})} ₽.</p>}
+    {Object.entries(data.ozon_cpo_reconciliation||{}).filter(([,c])=>Math.abs(Number(c.finance_rub||0)-Number(c.linked_rub||0))>=0.005).map(([aid,c])=><p key={`cpo-${aid}`} role="status" className="rounded-lg border p-3 text-sm bg-amber-50 border-amber-200"><strong>Оплата за заказ Ozon ({aid}):</strong> разнесено {Number(c.linked_rub||0).toLocaleString('ru-RU',{maximumFractionDigits:2})} из {Number(c.finance_rub||0).toLocaleString('ru-RU',{maximumFractionDigits:2})} ₽. Подтверждено {(c.matched_days||[]).length} дней с расходом, {(c.zero_days||[]).length} пустых дней. {(c.missing_days||[]).length+(c.mismatch_days||[]).length>0?'Другие дни оставлены в общих расходах.':''}</p>)}
+    {Object.entries(data.ozon_balance_reconciliation||{}).map(([aid,c])=>{
+      const reconciled=(c.status==='matched'||c.status==='mismatch')&&c.requested_days>0&&c.compared_days===c.requested_days&&!c.source_errors&&c.signed_delta_rub!=null&&Math.abs(Number(c.signed_delta_rub))<0.005;
+      const money=value=>format(value,{type:'money'});
+      return <details key={`ozon-balance-${aid}`} className={`w-fit max-w-full rounded-lg border px-3 py-2 text-xs ${reconciled?'bg-green-50 border-green-200 text-green-900':'bg-amber-50 border-amber-200 text-amber-950'}`}>
+        <summary className="cursor-pointer font-semibold">{reconciled?'Баланс сверён':`Баланс Ozon: ${balanceStatusLabel(c.status)}`} ({aid}) · {c.compared_days}/{c.requested_days} дн.</summary>
+        <div className="mt-2 space-y-2">
+          <p>Начисления: {money(c.accrual_compared_rub)} ₽ · Баланс: {money(c.balance_compared_rub)} ₽ · Итоговое сальдо: {money(c.signed_delta_rub)} ₽.</p>
+          <p>Сумма абсолютных расхождений по датам: {money(c.absolute_delta_rub)} ₽. {balanceStatusLabel(c.status)}.</p>
+          {(c.differing_days||[]).length>0&&<div className="overflow-x-auto">
+            <table className="text-xs tabular-nums"><thead><tr>{['Дата','Начисления, ₽','Баланс, ₽','Разница, ₽'].map(label=><th key={label} className="px-2 py-1 text-right">{label}</th>)}</tr></thead>
+              <tbody>{c.differing_days.map(d=><tr key={d.day} className="border-t border-slate-200"><td className="px-2 py-1">{d.day}</td><td className="px-2 py-1 text-right">{money(d.accrual_rub)}</td><td className="px-2 py-1 text-right">{money(d.balance_rub)}</td><td className="px-2 py-1 text-right">{money(d.delta_rub)}</td></tr>)}</tbody>
+            </table>
+          </div>}
+          {(c.missing_accrual_days||[]).length>0&&<p>Нет начислений за даты: {c.missing_accrual_days.join(', ')}.</p>}
+          {(c.missing_balance_days||[]).length>0&&<p>Нет баланса за даты: {c.missing_balance_days.join(', ')}.</p>}
+          <p>Сверка начислений магазина по датам, без отдельного отчёта ЕАЭС; суммы не корректируются автоматически.</p>
+        </div>
+      </details>;
+    })}
+    {Object.values(data.ozon_fee_classification||{}).flat().some(f=>f.rule==='unclassified')&&<p role="status" className="rounded-lg border bg-amber-50 border-amber-200 p-3 text-sm">Некоторые типы услуг Ozon не классифицированы. Суммы сохранены в прочих услугах; ID и названия доступны в полном Excel.</p>}
     {data.reconciliation_status==='unavailable'&&<p className="rounded-lg bg-amber-50 border border-amber-200 p-3 text-sm">{data.reconciliation_message||'Сверка недоступна — нет финансовых данных'}.</p>}
     {data.missing_costs?.length>0&&<p className="rounded-lg bg-amber-50 border border-amber-200 p-3 text-sm">Не задана себестоимость: {data.missing_costs.join(', ')}. Прибыль этих артикулов и общий итог прибыли не определены.</p>}
     {data.external_period_incomplete&&<p className="rounded-lg bg-amber-50 border border-amber-200 p-3 text-sm">Есть внешние расходы за целый месяц. Их сумма за выбранные дни не определена; прибыль без этих данных не рассчитывается.</p>}
-    {hasOzon&&!data.cis_coverage_complete&&data.cis_missing_days?.length>0&&<p className="rounded-lg bg-amber-50 border border-amber-200 p-3 text-sm">Не загружены отчёты СНГ за {data.cis_missing_days.length} дн. выбранного периода. Итоги учитывают только имеющиеся данные. Сейчас обновлена последняя неделя; выберите её для полного расчёта.</p>}
     {Object.values(filters).some(Boolean)&&<button className={button} onClick={()=>setFilters({})}>Сбросить фильтры</button>}
     <div className="table-scroll rounded-xl border border-[var(--color-outline-variant)] max-w-full" style={{maxHeight:'68vh'}}>
       <table className="text-xs border-separate border-spacing-0" style={{width:'max-content',minWidth:'100%'}}>
@@ -519,6 +589,8 @@ export default function Economics() {
       </table>
     </div>
     <p className="text-xs text-[var(--color-on-surface-variant)]">Итого — весь выбранный период; поиск и фильтры меняют список артикулов. Скрытие столбцов не меняет расчёты. Выбранный вид сохраняется в этом браузере.</p>
+    {data.items?.some(r=>r.revenue_excludes_eaeu)&&<p className="text-xs text-slate-600">Ozon: выручка из начислений без ЕАЭС; ЕАЭС нетто учитывается отдельно. Маржинальность рассчитывается от этой выручки плюс ЕАЭС нетто. Предельная цена не восстановлена.</p>}
+    {data.items?.some(r=>r.sku_profit_status==='preliminary')&&<p role="status" className="text-xs text-amber-800">≈ Прибыль SKU и выборки предварительная, пока реклама не распределена полностью. Общий итог магазина учитывает нераспределённый расход.</p>}
     <p className="text-xs text-[var(--color-on-surface-variant)]">В строке «Расходы без привязки» показаны общие суммы за период. Они не распределяются между SKU. Разница между начислением рекламы и расходом Performance API остаётся в этой строке.</p>
     {drilldown&&<div role="dialog" aria-modal="true" aria-label="Детализация операций" className="fixed inset-0 z-50 bg-black/40 flex items-center justify-center p-4">
       <div className="bg-white rounded-xl max-w-6xl w-full max-h-[85vh] flex flex-col p-4 space-y-3 shadow-xl">
@@ -554,5 +626,6 @@ export default function Economics() {
         {Object.keys(data.unattributed_breakdown||{}).length>0&&<p>Детализация операций без привязки к SKU: {Object.entries(data.unattributed_breakdown).map(([k,v])=>`${k}: ${v.toLocaleString('ru-RU',{maximumFractionDigits:2})} ₽`).join('; ')}.</p>}
       </div>
     </details>
+    {hasOzon&&!data.cis_coverage_complete&&data.cis_missing_days?.length>0&&<p className="rounded-lg bg-amber-50 border border-amber-200 p-3 text-sm">Не загружены отчёты СНГ за {data.cis_missing_days.length} дн. выбранного периода. Итоги учитывают только имеющиеся данные. Сейчас обновлена последняя неделя; выберите её для полного расчёта.</p>}
   </div>;
 }

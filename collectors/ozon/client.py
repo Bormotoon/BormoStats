@@ -435,10 +435,21 @@ class OzonApiClient:
             endpoints.FINANCE_ACCRUAL_TYPES_PATH, headers=self._headers(), json={}
         )
         types: dict[int, str] = {}
-        if isinstance(payload, dict):
-            for item in _dict_items(payload.get("accrual_types")):
-                with suppress(KeyError, TypeError, ValueError):
-                    types[int(item["id"])] = str(item.get("name") or item.get("description") or "")
+        if not isinstance(payload, dict) or not isinstance(payload.get("accrual_types"), list):
+            raise ValueError("Invalid Ozon accrual type dictionary")
+        for item in _dict_items(payload["accrual_types"]):
+            try:
+                type_id = int(item["id"])
+            except KeyError, TypeError, ValueError:
+                continue
+            label = str(item.get("name") or item.get("description") or "").strip()
+            if not label:
+                continue
+            if type_id in types and types[type_id] != label:
+                raise ValueError(f"Conflicting Ozon accrual type dictionary ID {type_id}")
+            types[type_id] = label
+        if not types:
+            raise ValueError("Empty Ozon accrual type dictionary")
         return types
 
     def finance_balance(self, date_from: date, date_to: date) -> dict[str, Any]:
@@ -451,34 +462,46 @@ class OzonApiClient:
         return payload if isinstance(payload, dict) else {}
 
     def finance_accruals_for_day(self, day: date) -> list[dict[str, Any]]:
-        """All accruals for one calendar day, following ``last_id`` pagination."""
+        """Read a complete day or fail; never return a truncated successful response."""
         collected: list[dict[str, Any]] = []
         last_id = ""
         seen: set[str] = set()
+        by_id: dict[str, dict[str, Any]] = {}
         for _ in range(endpoints.FINANCE_ACCRUAL_MAX_PAGES_PER_DAY):
-            # the method accepts exactly one date; last_id is only valid with the same date
             body = {"date": day.isoformat(), "last_id": last_id}
             payload = self.http.post(
                 endpoints.FINANCE_ACCRUAL_BY_DAY_PATH, headers=self._headers(), json=body
             )
-            if not isinstance(payload, dict):
-                break
-            accruals = _dict_items(payload.get("accruals"))
-            collected.extend(accruals)
-
-            next_id = str(payload.get("last_id") or "")
-            if not accruals or not next_id:
-                return collected
-            if next_id in seen:
+            if not isinstance(payload, dict) or not isinstance(payload.get("accruals"), list):
+                raise ValueError(f"Invalid Ozon accrual page for {day}")
+            accruals = payload["accruals"]
+            cursor = payload.get("last_id")
+            if cursor is not None and not isinstance(cursor, (str, int)):
+                raise ValueError(f"Invalid Ozon accrual cursor for {day}")
+            next_id = str(cursor or "")
+            if next_id and next_id in seen:
                 raise RuntimeError(f"ozon accruals for {day} returned last_id {next_id} twice")
+            if not accruals and next_id:
+                raise ValueError(f"Empty Ozon accrual page with continuation for {day}")
+            for record in accruals:
+                if not isinstance(record, dict):
+                    raise ValueError(f"Invalid Ozon accrual record for {day}")
+                key = str(record.get("accrual_id") or "").strip()
+                if not key:
+                    raise ValueError(f"Missing Ozon accrual ID for {day}")
+                if key in by_id:
+                    if by_id[key] != record:
+                        raise ValueError(f"Conflicting Ozon accrual ID {key} for {day}")
+                    continue
+                by_id[key] = record
+                collected.append(record)
+            if not next_id:
+                return collected
             seen.add(next_id)
             last_id = next_id
-        else:
-            raise RuntimeError(
-                f"ozon accruals for {day} exceeded "
-                f"{endpoints.FINANCE_ACCRUAL_MAX_PAGES_PER_DAY} pages"
-            )
-        return collected
+        raise RuntimeError(
+            f"ozon accruals for {day} exceeded {endpoints.FINANCE_ACCRUAL_MAX_PAGES_PER_DAY} pages"
+        )
 
 
 class OzonPerformanceClient:

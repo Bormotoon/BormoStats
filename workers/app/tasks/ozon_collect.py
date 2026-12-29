@@ -484,6 +484,9 @@ def _collect_finance(
         inserted = 0
         completed_from: date | None = None
         completed_to: date | None = None
+        confirmed_empty_days: list[str] = []
+        incomplete_day: str | None = None
+        seen_accrual_ids: set[tuple[date, str]] = set()
         try:
             type_names = _accrual_type_names(ozon)
             day = start_day
@@ -493,12 +496,54 @@ def _collect_finance(
                 rows = parse_finance_accruals(
                     records, run_id=run_id, account_id=account_id, type_names=type_names
                 )
-                inserted += insert_rows(
+                # Ozon repeats legitimate IDs on adjacent days. Identity is day + ID.
+                # Reject only repeats within a day or records belonging to another day.
+                valid_rows = []
+                for row in rows:
+                    stamp = row.get("operation_ts")
+                    identity = str(row.get("operation_id") or row.get("accrual_id") or "")
+                    observed_day = (
+                        stamp.astimezone(OZON_TZ).date()
+                        if stamp is not None and stamp.tzinfo is not None
+                        else stamp.date()
+                        if stamp is not None
+                        else day
+                    )
+                    if observed_day != day or (day, identity) in seen_accrual_ids:
+                        continue
+                    if identity:
+                        seen_accrual_ids.add((day, identity))
+                    valid_rows.append(row)
+                rows = valid_rows
+                # Do not let a malformed record or a short insert advance the checkpoint.
+                # Valid rows can still be retained; the next run re-reads this day.
+                inserted_day = insert_rows(
                     ch_client,
                     "raw_ozon_finance_ops",
                     RAW_OZON_FINANCE_COLUMNS,
                     rows,
                 )
+                inserted += inserted_day
+                if len(rows) != len(records) or inserted_day != len(rows):
+                    incomplete_day = day.isoformat()
+                    break
+                from app.utils.ozon_accrual_refresh import reconcile_accrual_day
+
+                def fetch_day_balance(d: date = day) -> Any:
+                    return ozon.finance_balance(d, d)
+
+                if not reconcile_accrual_day(
+                    ch_client,
+                    account_id=account_id,
+                    day=day,
+                    run_id=run_id,
+                    records=records,
+                    get_balance=fetch_day_balance,
+                ):
+                    incomplete_day = day.isoformat()
+                    break
+                if not records:
+                    confirmed_empty_days.append(day.isoformat())
                 if completed_from is None:
                     completed_from = day
                 completed_to = day
@@ -511,33 +556,28 @@ def _collect_finance(
                 "filtered_out": 0,
                 "rejected": rejected_rows,
             }
-            if read_rows > 0 and inserted == 0:
-                observe_empty_payload("ozon_finance")
+            if incomplete_day is not None:
+                reason = "all_rows_rejected_or_filtered" if inserted == 0 else "partial_finance_day"
+                meta = {
+                    "account_id": account_id,
+                    "source": "ozon_finance",
+                    "from_day": start_day.isoformat(),
+                    "to_day": end_day.isoformat(),
+                    "incomplete_day": incomplete_day,
+                    "reason": reason,
+                    "ingestion_stats": ingestion_stats,
+                }
                 log_task_run(
                     ch_client,
                     task_name,
                     run_id,
                     started_at,
                     "partial",
-                    0,
-                    "ozon finance accruals rejected all rows",
-                    meta={
-                        "account_id": account_id,
-                        "source": "ozon_finance",
-                        "from_day": start_day.isoformat(),
-                        "to_day": end_day.isoformat(),
-                        "reason": "all_rows_rejected_or_filtered",
-                        "ingestion_stats": ingestion_stats,
-                    },
+                    inserted,
+                    "Ozon finance day has rejected or unwritten records",
+                    meta=meta,
                 )
-                return {
-                    "status": "partial",
-                    "reason": "all_rows_rejected_or_filtered",
-                    "rows": 0,
-                    "from_day": start_day.isoformat(),
-                    "to_day": end_day.isoformat(),
-                    "ingestion_stats": ingestion_stats,
-                }
+                return {"status": "partial", "rows": inserted, **meta}
             if inserted == 0:
                 observe_empty_payload("ozon_finance")
                 if _ozon_account_has_orders_or_sales(ch_client, account_id, start_day, end_day):
@@ -589,6 +629,7 @@ def _collect_finance(
                     "from_day": start_day.isoformat(),
                     "to_day": end_day.isoformat(),
                     "ingestion_stats": ingestion_stats,
+                    "confirmed_empty_days": confirmed_empty_days,
                 },
             )
             return {

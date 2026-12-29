@@ -156,6 +156,11 @@ def test_ozon_finance_empty_with_sales_guard_and_ingestion_stats(
 ) -> None:
     _, ozon_collect, _ = _import_collectors()
 
+    # The collector test mocks insertion, so the real daily refresh is tested separately.
+    from app.utils import ozon_accrual_refresh
+
+    monkeypatch.setattr(ozon_accrual_refresh, "reconcile_accrual_day", lambda *_a, **_kw: True)
+
     class _GuardCh:
         def query(self, sql: str, parameters: dict[str, Any] | None = None) -> _Result:
             if "FROM stg_sales" in sql or "FROM raw_ozon_postings" in sql:
@@ -213,27 +218,38 @@ def test_ozon_finance_empty_with_sales_guard_and_ingestion_stats(
     assert logged[-1][2]["reason"] == "empty_finance_with_sales"
     assert logged[-1][2]["ingestion_stats"] == res_empty["ingestion_stats"]
 
-    # Case B: Normal non-empty run -> success, watermark advanced, ingestion_stats in meta
+    # Case B: Partial non-empty run -> no watermark advance, ingestion_stats in meta
     raw_ops = [{"accrual_id": 1}, {"accrual_id": 2}, {"accrual_id": 3}, {"accrual_id": 4}]
     monkeypatch.setattr(ozon_collect, "_ozon_client", lambda: _OzonClient(raw_ops))
     monkeypatch.setattr(ozon_collect, "parse_finance_accruals", lambda rows, **_k: rows[:3])
     monkeypatch.setattr(ozon_collect, "insert_rows", lambda _ch, _tbl, _cols, rows: len(rows))
 
-    res_ok = ozon_collect._collect_finance(
+    res_partial = ozon_collect._collect_finance(
         "oz-1", from_day=date(2026, 12, 1), to_day=date(2026, 12, 1)
     )
-    assert res_ok["status"] == "success"
-    assert res_ok["rows"] == 3
-    assert len(watermarks) == 1
+    assert res_partial["status"] == "partial"
+    assert res_partial["incomplete_day"] == "2026-12-01"
+    assert res_partial["rows"] == 3
+    assert watermarks == []
     expected_stats = {
         "read_rows": 4,
         "accepted_rows": 3,
         "filtered_out": 0,
         "rejected": 1,
     }
-    assert res_ok["ingestion_stats"] == expected_stats
-    assert logged[-1][0] == "success"
+    assert res_partial["ingestion_stats"] == expected_stats
+    assert logged[-1][0] == "partial"
     assert logged[-1][2]["ingestion_stats"] == expected_stats
+
+    # Case C: All source rows accepted; only now may the watermark advance.
+    monkeypatch.setattr(ozon_collect, "parse_finance_accruals", lambda rows, **_k: rows)
+    res_ok = ozon_collect._collect_finance(
+        "oz-1", from_day=date(2026, 12, 1), to_day=date(2026, 12, 1)
+    )
+    assert res_ok["status"] == "success"
+    assert res_ok["rows"] == 4
+    assert len(watermarks) == 1
+    assert logged[-1][0] == "success"
 
 
 def test_ym_finance_recent_empty_with_sales_guard_and_ingestion_stats(

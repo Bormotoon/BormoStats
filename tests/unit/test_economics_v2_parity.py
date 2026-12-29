@@ -224,6 +224,7 @@ class _ParityMockCH:
                         1,
                         100.0,
                         None,
+                        "cis-actual-order-1",
                     )
                 ]
             )
@@ -497,12 +498,12 @@ class EconomicsV2ParityTests(unittest.TestCase):
 
     def test_01_historical_cogs_and_unlinked_return_parity(self) -> None:
         # On 12-02: 2 * 100 = 200; on 12-06: 1 * 150 = 150; on 12-07 return of 12-02 sale: -1 * 100
-        # Net COGS = 250 (Ozon also has +1 EAEU on STOP=12-10 -> +150 = 400).
+        # Net COGS = 250 (Ozon also has +1 EAEU on 12-04 -> +100 = 350).
         for mp, acc in [("wb", "wb-1"), ("ozon", "oz-1"), ("ym", "ym-1")]:
             ch = _ParityMockCH(accounts=[(mp, acc)], cost_history=self._history_for_all())
             res = ArticleEconomicsService(ch, "org-1").build(START, STOP, marketplace=mp)
             sku_item = next(i for i in res["items"] if i["sku"] != "unallocated")
-            expected_cogs = 400.0 if mp == "ozon" else 250.0
+            expected_cogs = 350.0 if mp == "ozon" else 250.0
             self.assertEqual(sku_item["cogs"], expected_cogs, msg=f"COGS mismatch for {mp}")
             self.assertEqual(sku_item["cost_status"], "confirmed")
 
@@ -575,6 +576,14 @@ class EconomicsV2ParityTests(unittest.TestCase):
                 self.assertEqual(res_part["ad_allocation_status"], "partial", msg=mp)
                 unalloc_p = next(i for i in res_part["items"] if i["sku"] == "unallocated")
                 self.assertEqual(unalloc_p["marketing"], 40.0, msg=mp)
+                item = next(i for i in res_part["items"] if i["sku"] != "unallocated")
+                self.assertEqual(item["sku_profit_status"], "preliminary", msg=mp)
+                self.assertIsNotNone(item["sku_profit_reason"], msg=mp)
+                if mp == "ozon":
+                    self.assertIn(f"ozon:{acc}", res_part["ad_reconciliation"])
+                    self.assertEqual(
+                        res_part["ad_reconciliation"][f"ozon:{acc}"]["unallocated_rub"], 40.0
+                    )
 
     def test_04_operations_drilldown_parity(self) -> None:
         for mp, acc, offer in [
@@ -661,3 +670,102 @@ class EconomicsV2ParityTests(unittest.TestCase):
         oz_v2 = next(i for i in res_v2["items"] if i["sku"] == "2001")
         self.assertEqual(oz_leg["revenue"], oz_v2["revenue"] + 200.0)
         self.assertEqual(oz_leg["profit"], oz_v2["profit"])
+
+
+def test_ozon_independent_balance_control_reads_raw_api_and_exports_type_mapping():
+    class _BalanceCH(_ParityMockCH):
+        def query(self, sql, parameters=None):
+            if "FROM raw_ozon_finance_balance FINAL" in sql:
+                # In the mock, financial accruals are 900, -100, 450, -450.
+                return _Result(
+                    [
+                        (
+                            "oz-1",
+                            date(2026, 12, 2),
+                            json.dumps({"total": {"accrued": {"value": "890"}}}),
+                        ),
+                        (
+                            "oz-1",
+                            date(2026, 12, 3),
+                            json.dumps({"total": {"accrued": {"value": "-90"}}}),
+                        ),
+                        (
+                            "oz-1",
+                            date(2026, 12, 6),
+                            json.dumps({"total": {"accrued": {"value": "450"}}}),
+                        ),
+                        (
+                            "oz-1",
+                            date(2026, 12, 7),
+                            json.dumps({"total": {"accrued": {"value": "-450"}}}),
+                        ),
+                    ]
+                )
+            return super().query(sql, parameters)
+
+    mock = _BalanceCH(accounts=[("ozon", "oz-1")], offer_costs=[("OZ-SKU-1", 100.0, 0)])
+    report = ArticleEconomicsService(mock, "org-1").build(START, STOP, marketplace="ozon")
+    control = report["ozon_balance_reconciliation"]["oz-1"]
+    assert control["status"] == "mismatch"
+    assert control["compared_days"] == 4
+    assert control["signed_delta_rub"] == 0
+    assert control["absolute_delta_rub"] == 20
+    assert report["source_coverage"]["ozon"]["balance"] == "partial"
+    assert any(
+        r["type_id"] == "41" and r["signed_rub"] == -100
+        for r in report["ozon_fee_classification"]["oz-1"]
+    )
+    # The independent check is diagnostic, not another expense or revenue.
+    baseline = ArticleEconomicsService(
+        _ParityMockCH(accounts=[("ozon", "oz-1")], offer_costs=[("OZ-SKU-1", 100.0, 0)]), "org-1"
+    ).build(START, STOP, marketplace="ozon")
+    assert report["total"]["preliminary_profit"] == baseline["total"]["preliminary_profit"]
+
+
+def test_ozon_cpo_snapshot_is_allocated_once_and_not_from_generic_cpc_report():
+    class _CpoCH(_ParityMockCH):
+        def query_row_block_stream(self, sql, parameters=None, **kw):
+            original = super().query_row_block_stream(sql, parameters, **kw)
+            if "FROM raw_ozon_finance_ops" not in sql:
+                return original
+            blocks = []
+            with original as stream:
+                for block in stream:
+                    converted = []
+                    for row in block:
+                        payload = json.loads(row[1])
+                        fee = payload.get("non_item_fee")
+                        if fee:
+                            fee["type_id"] = 54
+                            fee["type_name"] = "Promotion"
+                        converted.append((row[0], json.dumps(payload)))
+                    blocks.append(converted)
+            return _Stream(blocks)
+
+        def query(self, sql, parameters=None):
+            if "FROM raw_ozon_cpo_daily FINAL" in sql:
+                p = {
+                    "selected": {"rows": []},
+                    "all": {
+                        "rows": [
+                            {
+                                "date": "03.12.2026",
+                                "order_id": "1",
+                                "order_number": "post-cpo",
+                                "sku": "2001",
+                                "adv_sku": "999",
+                                "adv_money_spent": "100,00",
+                            }
+                        ]
+                    },
+                }
+                return _Result([("oz-1", date(2026, 12, 3), 1, 100, json.dumps(p))])
+            return super().query(sql, parameters)
+
+    mock = _CpoCH(accounts=[("ozon", "oz-1")], offer_costs=[("OZ-SKU-1", 100.0, 0)])
+    r = ArticleEconomicsService(mock, "org-1").build(START, STOP, marketplace="ozon")
+    assert r["ozon_cpo_reconciliation"]["oz-1"]["linked_rub"] == 100
+    assert r["ozon_cpo_reconciliation"]["oz-1"]["matched_days"] == ["2026-12-03"]
+    assert next(x for x in r["items"] if str(x["sku"]) == "2001")["marketing"] == 100
+    assert r["ad_unallocated"] == 0
+    assert all(str(x["sku"]) != "999" for x in r["items"])
