@@ -6,14 +6,16 @@ import json
 import os
 import sqlite3
 import time
+from collections.abc import Iterator
 from contextlib import closing, contextmanager
 from contextvars import ContextVar
 from datetime import UTC, datetime
 from hashlib import sha256
 from pathlib import Path
+from typing import Any
 from uuid import uuid4
 
-_current = ContextVar("ozon_job", default=None)
+_current: ContextVar[dict[str, Any] | None] = ContextVar("ozon_job", default=None)
 PRIORITIES = ("manual", "scheduled", "history")
 LIVE = ("queued", "running", "waiting_quota", "waiting_report", "partial")
 LEASE = 300
@@ -22,7 +24,14 @@ LEASE = 300
 class Defer(BaseException):
     """Control flow across collectors which catch Exception for task failures."""
 
-    def __init__(self, seconds, reason, partial=False, completed_units=0, total_units=None):
+    def __init__(
+        self,
+        seconds: int,
+        reason: str,
+        partial: bool = False,
+        completed_units: int = 0,
+        total_units: int | None = None,
+    ) -> None:
         self.seconds = max(1, seconds)
         self.reason = reason
         self.partial = partial
@@ -31,22 +40,22 @@ class Defer(BaseException):
         super().__init__(reason)
 
 
-def managed():
+def managed() -> bool:
     return _current.get() is not None
 
 
-def job_id():
-    return (_current.get() or {}).get("id", "")
+def job_id() -> str:
+    return str((_current.get() or {}).get("id", ""))
 
 
-def db_path():
+def db_path() -> Path:
     return Path(
         os.getenv("OZON_QUOTA_DB", str(Path.home() / ".local/state/bormostats/ozon.sqlite3"))
     )
 
 
 @contextmanager
-def transaction():
+def transaction() -> Iterator[sqlite3.Connection]:
     path = db_path()
     path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     if not path.exists():
@@ -80,17 +89,17 @@ scope TEXT,interval_s INTEGER,published_until REAL DEFAULT 0)""",
 )
 
 
-def digest(value):
+def digest(value: Any) -> str:
     return sha256(
         json.dumps(value, sort_keys=True, default=str, separators=(",", ":")).encode()
     ).hexdigest()
 
 
-def iso(t):
+def iso(t: float | None) -> str | None:
     return datetime.fromtimestamp(t, UTC).isoformat() if t else None
 
 
-def dataset_for(task):
+def dataset_for(task: str) -> str:
     name = task.split(".")[-1]
     for part, ds in (
         ("sku_ad", "ads_sku"),
@@ -109,7 +118,7 @@ def dataset_for(task):
     return ""
 
 
-def group_for(ds):
+def group_for(ds: str) -> str:
     return {
         "ads_sku": "ads",
         "campaigns": "ads",
@@ -119,7 +128,16 @@ def group_for(ds):
     }.get(ds, ds)
 
 
-def enqueue(org, account, scope, task, args, priority, request, interval_s=3600):
+def enqueue(
+    org: str,
+    account: str,
+    scope: str,
+    task: str,
+    args: dict[str, Any],
+    priority: str,
+    request: str,
+    interval_s: int = 3600,
+) -> str:
     ds = dataset_for(task)
     assert ds and priority in PRIORITIES
     now = time.time()
@@ -131,7 +149,7 @@ def enqueue(org, account, scope, task, args, priority, request, interval_s=3600)
             (request, key),
         ).fetchone()
         if old:
-            return old[0]
+            return str(old[0])
         row = db.execute(
             "SELECT id,priority FROM jobs WHERE fingerprint=? AND active=1", (key,)
         ).fetchone()
@@ -162,10 +180,10 @@ def enqueue(org, account, scope, task, args, priority, request, interval_s=3600)
             )
             db.execute("INSERT INTO events VALUES(?,?,?,?)", (jid, now, "queued", ""))
         db.execute("INSERT INTO requests VALUES(?,?)", (request, jid))
-        return jid
+        return str(jid)
 
 
-def claim(jid, *, rebuilding=False):
+def claim(jid: str, *, rebuilding: bool = False) -> dict[str, Any] | None:
     now = time.time()
     with transaction() as db:
         row = db.execute(
@@ -189,7 +207,7 @@ def claim(jid, *, rebuilding=False):
         return dict(db.execute("SELECT * FROM jobs WHERE id=?", (jid,)).fetchone())
 
 
-def check_owner(db, j):
+def check_owner(db: sqlite3.Connection, j: dict[str, Any]) -> None:
     if not db.execute(
         "UPDATE jobs SET lease=? WHERE id=? AND version=? "
         "AND active AND state='running' AND lease>?",
@@ -198,7 +216,14 @@ def check_owner(db, j):
         raise RuntimeError("stale_ozon_lease")
 
 
-def finish(j, state, reason="", delay=None, done=None, total=None):
+def finish(
+    j: dict[str, Any],
+    state: str,
+    reason: str = "",
+    delay: float | None = None,
+    done: int | None = None,
+    total: int | None = None,
+) -> None:
     now = time.time()
     with transaction() as db:
         check_owner(db, j)
@@ -222,7 +247,7 @@ def finish(j, state, reason="", delay=None, done=None, total=None):
             db.execute("DELETE FROM attempts WHERE job=?", (j["id"],))
 
 
-def due_jobs():
+def due_jobs() -> list[str]:
     now = time.time()
     with transaction() as db:
         db.execute("INSERT OR REPLACE INTO heartbeat VALUES('ozon',?)", (now,))
@@ -234,7 +259,7 @@ def due_jobs():
         return [r[0] for r in rows]
 
 
-def status_for(organization_id, account_id):
+def status_for(organization_id: str, account_id: str) -> dict[str, dict[str, Any]]:
     if not db_path().exists() or not organization_id or not account_id:
         return {}
     result = {}
@@ -270,7 +295,7 @@ def status_for(organization_id, account_id):
 
 
 @contextmanager
-def context(job):
+def context(job: dict[str, Any]) -> Iterator[None]:
     token = _current.set(job)
     try:
         yield
