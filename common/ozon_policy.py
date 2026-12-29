@@ -6,6 +6,7 @@ import os
 import re
 from dataclasses import dataclass, replace
 from hashlib import sha256
+from typing import Any
 from urllib.parse import urlsplit
 
 
@@ -17,15 +18,17 @@ class Policy:
     kind: str = "read"
     interval_ms: int = 1000
 
-    def rules(self):
+    def rules(self) -> dict[str, tuple[int, int, int, int]]:
         # Shared protective window, then an independent per-operation limit.
         return {"api": (60, 60000, 0, 4), self.operation: (60, 60000, self.interval_ms, 1)}
 
 
-REGISTRY = {}
+REGISTRY: dict[tuple[str, str, str], Policy] = {}
 
 
-def register(api, group, method, paths, kind="read", interval=1000):
+def register(
+    api: str, group: str, method: str, paths: str, kind: str = "read", interval: int = 1000
+) -> None:
     for path in paths.split():
         REGISTRY[api, method, path] = Policy(api, group, method + ":" + path, kind, interval)
 
@@ -82,7 +85,7 @@ register(
 register("performance", "writes", "PATCH", "/api/client/campaign/{id}", "write")
 
 
-def lookup(api, method, path):
+def lookup(api: str, method: str, path: str) -> Policy | None:
     path = urlsplit(path).path
     path = re.sub(r"^/api/client/campaign/[^/]+", "/api/client/campaign/{id}", path)
     if path not in ("/api/client/statistics/report", "/api/client/statistics/json"):
@@ -98,11 +101,11 @@ def lookup(api, method, path):
     return policy
 
 
-def owner_key(owner):
+def owner_key(owner: Any) -> str:
     return sha256(str(owner).encode()).hexdigest() if owner else ""
 
 
-def mode(group, owner=None, *, scope=None):
+def mode(group: str, owner: Any = None, *, scope: str | None = None) -> str:
     scope = scope if scope is not None else owner_key(owner)
     allowed = os.getenv("OZON_QUOTA_OWNER_KEYS")
     if allowed is not None and (not scope or scope not in {v.strip() for v in allowed.split(",")}):
