@@ -143,6 +143,16 @@ def _ym_service_mapping(
     return exp_f, exp_f, cost_after + netted
 
 
+def _verified_ym_settlement(
+    row: dict[str, Any], account: str, day: date, amount: Decimal, settlements: set[tuple[Any, ...]]
+) -> bool:
+    return (
+        not row.get("order_id")
+        and not row.get("offer_id")
+        and (account, row.get("transaction_id"), day, row.get("act_id"), amount) in settlements
+    )
+
+
 def _boost_shares(amount: Decimal, weights: dict[str, Decimal]) -> dict[str, Decimal]:
     """Round cumulative shares to keep signs and the exact campaign total."""
     total = sum(weights.values(), ZERO)
@@ -2708,6 +2718,21 @@ class ArticleEconomicsService:
             # 4. Load raw_ym_finance (money contour; skip Premia & covered order services)
             ym_finance_days: dict[str, set[date]] = defaultdict(set)
             ym_finance_rows_by_acc: dict[str, int] = defaultdict(int)
+            # Verified act settlements remain in cash reconciliation. Their service
+            # lines have already been recognized on the dates they were provided.
+            settlements = set()
+            try:
+                settlements = set(
+                    self.ch.query(
+                        "SELECT account_id,transaction_id,event_date,act_id,amount"
+                        " FROM ym_verified_service_settlements"
+                        " WHERE account_id IN {ym_accounts:Array(String)}"
+                        " AND event_date BETWEEN {start:Date} AND {stop:Date}",
+                        parameters=ym_params,
+                    ).result_rows
+                )
+            except Exception:
+                LOGGER.debug("ym_settlements_unavailable", exc_info=True)
             ym_fin_ops_sql = (
                 "SELECT account_id, transaction_id, event_date, order_id, offer_id,"
                 " transaction_type, service_type, transaction_source, payment_status,"
@@ -2771,6 +2796,8 @@ class ArticleEconomicsService:
                     if cat in {"sales", "returns"}:
                         continue
 
+                    if _verified_ym_settlement(r, aid_val, ev_d, amt, settlements):
+                        continue
                     exp_field = ym_fin_cat_map.get(cat)
                     if exp_field is None:
                         lower_txt = f"{svc_full} {tx_type}".lower()
