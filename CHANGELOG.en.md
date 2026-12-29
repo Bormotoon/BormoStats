@@ -7,6 +7,40 @@ All notable changes to this project are documented here. The project follows
 
 ## [Unreleased]
 
+## [1.8.6] — 2026-12-29
+
+**Ozon & Yandex Market API quota/queue management, Ozon balance reconciliation & CPO ingestion (migrations `0083`, `0084`), verified YM act settlements (migration `0085`), RNP finance status parity, and multi-platform GHCR Docker image releases (`linux/amd64`, `linux/arm64`).**
+
+### Added
+
+- **Multi-platform Docker image publishing to GitHub Container Registry (GHCR):**
+  - Added `.github/workflows/release-images.yml` to automatically build and publish `ghcr.io/bormotoon/bormostats-backend` and `ghcr.io/bormotoon/bormostats-worker` for `linux/amd64` and `linux/arm64` (including Apple Silicon and ARM servers) on `v*` tags and manual `workflow_dispatch`, with OCI labels, SBOMs, and build provenance attestations (`actions/attest-build-provenance`).
+  - Updated `frontend-builder` in `backend/Dockerfile` to `FROM --platform=$BUILDPLATFORM` so Vite static assets build natively without QEMU emulation.
+- **PR #161 — Ozon API quota management & sync recovery (`75d1619`):** thanks to external contributor [@zap-ai-ru](https://github.com/zap-ai-ru) — introduced centralized Ozon quota gates, job queues, and recovery (`common/ozon_gate.py`, `common/ozon_jobs.py`, `common/ozon_policy.py`, `common/ozon_report_quota.py`, `common/ozon_transport.py`, `collectors/ozon/managed_performance.py`, `workers/app/utils/ozon_dispatch.py`), `backend/app/services/ozon_sync_status.py`, `scripts/ozon_shadow.py`, Ozon quota/status display in `SyncPanel.jsx` (`frontend/src/utils/ozonSync.mjs`), `docs/ozon-quota-rollout.md`, and unit/worker tests (plus `redis-server` in CI).
+- **PR #162 — Ozon CPO ingestion by orders and SKU (`ba261f4`):** thanks to external contributor [@zap-ai-ru](https://github.com/zap-ai-ru) — added official CPO report collector `collectors/ozon/cpo_reports.py`, `common/ozon_cpo.py`, `raw_ozon_cpo_daily` table (migration `0083`), scheduled task in `workers/app/beat_schedule.py`, integration in `data_quality.py` / `history_archive.py`, and `tests/unit/test_ozon_cpo.py`.
+- **PR #159 — Ozon balance reconciliation & SKU unit economics (`33a3176`):** thanks to external contributor [@zap-ai-ru](https://github.com/zap-ai-ru) — added `common/ozon_finance_control.py`, `workers/app/utils/ozon_accrual_refresh.py`, and `raw_ozon_finance_superseded` (migration `0084`) for safe verified-day refreshes; enhanced SKU unit-economics allocation in `common/article_economics.py` / `ArticleEconomicsService`, added reconciliation notices in `Economics.jsx` + Playwright e2e `economics-reconciliation-notices.spec.js`, and expanded unit tests.
+- **PR #147 — Yandex Market finance report queue, recovery & completeness tracking (`943cd54`):** thanks to external contributor [@zap-ai-ru](https://github.com/zap-ai-ru) — added `common/ym_finance_run.py`, `common/ym_quota.py`, `workers/app/utils/ym_dispatch.py`, `workers/app/utils/ym_finance_run.py`, CLI `scripts/ym_quota_retry.py`, queue/wait visibility in `SyncPanel.jsx`, `docs/ym-finance-queue.md`, and unit/worker tests.
+- **PR #145 — Yandex Market API quota display in the automatic sync cycle panel (`5d9204f`):** thanks to external contributor [@zap-ai-ru](https://github.com/zap-ai-ru) — exposed YM report limits and remaining wait times in `SyncService` and `SyncPanel.jsx` (`frontend/src/utils/syncQuota.mjs`), with `docs/ym-sync-quota-display.md` and `tests/unit/test_sync_ym_quotas.py`.
+
+### Fixed
+
+- **PR #160 — Verified Yandex Market act settlements (`d5b34bf`):** thanks to external contributor [@zap-ai-ru](https://github.com/zap-ai-ru) — added `ym_verified_service_settlements` (migration `0085`) and wired verified act settlements into `ArticleEconomicsService` and `common/ym_quota.py`, covered by `tests/unit/test_ym_verified_settlements.py`.
+- **PR #157 — Continue YM sync after `NO_DATA` & preserve report history (`4fe96d9`):** thanks to external contributor [@zap-ai-ru](https://github.com/zap-ai-ru) — `NO_DATA` responses in `collectors/ym/client.py` and `ym_collect.py` no longer halt remaining windows, and report history is persisted and displayed in `SyncService` / `SyncPanel.jsx`; covered by `test_ym_client_no_data.py`, `test_sync_ym_no_data.py`, and `test_ym_no_data.py`.
+- **PR #158 — Preserve month format during ClickHouse parameter substitution (`2b3d50c`):** thanks to external contributor [@zap-ai-ru](https://github.com/zap-ai-ru) — fixed month formatting in `backend/app/db/queries/sales_monthly.sql` and added `tests/unit/test_sales_monthly_format.py`.
+- **PR #156 — RNP finance status for YM with WB/Ozon parity (`6561a36`):** thanks to external contributor [@zap-ai-ru](https://github.com/zap-ai-ru) — extracted `backend/app/services/rnp_finance_status.py` and fixed `finance_status` calculation in `RnpService` across YM, WB, and Ozon; updated `test_rnp_finance_status.py`, `test_rnp_status_response.py`, and Playwright `ym-multi-campaign.spec.js`.
+- **PR #146 — Prevent YM bonus/service double-counting, allocate SKU costs & preserve empty partitions (`a612794`):** thanks to external contributor [@zap-ai-ru](https://github.com/zap-ai-ru) — added `common/ym_bonus_overlap.py`, updated `ArticleEconomicsService`, `FinanceYmService`, `ym_collect.py`, and `workers/app/utils/rebuilds.py`, plus `docs/ym-cost-reconciliation.md` and tests.
+- **PR #144 — Coordinate YM finance, bonus & service report generation on `HTTP 420` (`6fd1405`):** thanks to external contributor [@zap-ai-ru](https://github.com/zap-ai-ru) — coordinated report slots across `ym_collect.py` and `workers/app/utils/report_quota.py`, with `docs/ym-finance-quota.md` and `test_ym_finance_report_slots.py`.
+
+### Infrastructure & Dependencies
+
+- Updated dependencies and base images (Dependabot PR #148–#155): `clickhouse/clickhouse-server` `26.3.77.6 → 26.3.81.11` (#149), Python packages (`prometheus-client`, `pyyaml`, `uvicorn`, `mypy`, `ruff`, #152; `types-pyyaml`, #153; `types-python-dateutil`, #154; `curl-cffi`, #155), frontend packages (`lucide-react`, `motion`, `react-router-dom`, `@playwright/test`, `vite`, #150), `astro` in `/docs/starlight` (#151), and `actions/upload-pages-artifact` (#148).
+
+### Migrations
+
+- `0083_ozon_cpo_daily.sql` (+ rollback `rollbacks/0083_ozon_cpo_daily.sql`): created `raw_ozon_cpo_daily` (`ReplacingMergeTree(ingested_at)`) for atomic daily snapshots of official Ozon CPO reports.
+- `0084_ozon_finance_superseded.sql` (+ rollback `rollbacks/0084_ozon_finance_superseded.sql`): created `raw_ozon_finance_superseded` to archive obsolete Ozon finance operation versions before refreshing verified days.
+- `0085_ym_verified_service_settlements.sql` (+ rollback `rollbacks/0085_ym_verified_service_settlements.sql`): created `ym_verified_service_settlements` for explicitly verified Yandex Market act settlements.
+
 ## [1.8.5] — 2026-12-24
 
 **ClickHouse OOM hardening, published AI review reply history (edit/delete), competitor price semantics & crawl observability (migration `0082`), and RNP monitoring optimization with full WB / Ozon / Yandex Market parity.**

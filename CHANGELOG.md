@@ -8,6 +8,40 @@
 
 ## [Не выпущено]
 
+## [1.8.6] — 2026-12-29
+
+**Релиз управления квотами и очередями Ozon и Яндекс Маркета, сверки баланса и CPO Ozon (миграции `0083`, `0084`), подтверждённых расчётов по актам ЯМ (миграция `0085`), статуса финансов в РНП и мультиплатформенной публикации Docker-образов в GHCR (`linux/amd64`, `linux/arm64`).**
+
+### Добавлено
+
+- **Мультиплатформенная публикация Docker-образов в GitHub Container Registry (GHCR):**
+  - Добавлен workflow `.github/workflows/release-images.yml` для автоматической сборки и публикации образов `ghcr.io/bormotoon/bormostats-backend` и `ghcr.io/bormotoon/bormostats-worker` под `linux/amd64` и `linux/arm64` (включая Apple Silicon и ARM-серверы) по тегам `v*` и ручному `workflow_dispatch`, с OCI-метками, SBOM и build provenance attestations (`actions/attest-build-provenance`).
+  - В `backend/Dockerfile` стадия `frontend-builder` переведена на `FROM --platform=$BUILDPLATFORM`, чтобы сборка статики Vite выполнялась нативно без эмуляции QEMU.
+- **PR #161 — управление лимитами API Ozon и восстановление загрузок (`75d1619`):** спасибо внешнему контрибьютору [@zap-ai-ru](https://github.com/zap-ai-ru) — внедрена централизованная система квот, шлюзов и восстановления задач Ozon (`common/ozon_gate.py`, `common/ozon_jobs.py`, `common/ozon_policy.py`, `common/ozon_report_quota.py`, `common/ozon_transport.py`, `collectors/ozon/managed_performance.py`, `workers/app/utils/ozon_dispatch.py`), добавлен сервис статуса `backend/app/services/ozon_sync_status.py`, shadow-скрипт `scripts/ozon_shadow.py`, отображение состояния и квот Ozon в `SyncPanel.jsx` (`frontend/src/utils/ozonSync.mjs`), документация `docs/ozon-quota-rollout.md` и тесты (вкл. `redis-server` в CI).
+- **PR #162 — загрузка CPO Ozon по заказам и SKU (`ba261f4`):** спасибо внешнему контрибьютору [@zap-ai-ru](https://github.com/zap-ai-ru) — добавлен сборщик официальных CPO-отчётов `collectors/ozon/cpo_reports.py`, модель `common/ozon_cpo.py`, таблица `raw_ozon_cpo_daily` (миграция `0083`), расписание в `workers/app/beat_schedule.py`, интеграция в `data_quality.py` / `history_archive.py` и тесты `tests/unit/test_ozon_cpo.py`.
+- **PR #159 — сверка баланса и юнит-экономика SKU для Ozon (`33a3176`):** спасибо внешнему контрибьютору [@zap-ai-ru](https://github.com/zap-ai-ru) — добавлены `common/ozon_finance_control.py`, `workers/app/utils/ozon_accrual_refresh.py` и таблица `raw_ozon_finance_superseded` (миграция `0084`) для безопасного обновления верифицированных дней; расширены расчёт и распределение юнит-экономики SKU в `common/article_economics.py` / `ArticleEconomicsService`, уведомления о сверке в `Economics.jsx` + Playwright e2e `economics-reconciliation-notices.spec.js` и набор unit-тестов.
+- **PR #147 — очередь финансовых отчётов Яндекс Маркета, восстановление и контроль полноты (`943cd54`):** спасибо внешнему контрибьютору [@zap-ai-ru](https://github.com/zap-ai-ru) — добавлены `common/ym_finance_run.py`, `common/ym_quota.py`, `workers/app/utils/ym_dispatch.py`, `workers/app/utils/ym_finance_run.py`, CLI `scripts/ym_quota_retry.py`, отображение состояния очереди и ожидания в `SyncPanel.jsx`, документация `docs/ym-finance-queue.md` и unit/worker-тесты.
+- **PR #145 — отображение квот API Яндекс Маркета в блоке «Автоматический цикл синхронизации» (`5d9204f`):** спасибо внешнему контрибьютору [@zap-ai-ru](https://github.com/zap-ai-ru) — в `SyncService` и `SyncPanel.jsx` (`frontend/src/utils/syncQuota.mjs`) выводятся лимиты генерации отчётов ЯМ и оставшееся время ожидания; добавлена документация `docs/ym-sync-quota-display.md` и тесты `tests/unit/test_sync_ym_quotas.py`.
+
+### Исправлено
+
+- **PR #160 — учёт подтверждённых расчётов по актам Яндекс Маркета (`d5b34bf`):** спасибо внешнему контрибьютору [@zap-ai-ru](https://github.com/zap-ai-ru) — добавлена таблица `ym_verified_service_settlements` (миграция `0085`) и учёт верифицированных актов в `ArticleEconomicsService` и `common/ym_quota.py`; покрыто тестами `tests/unit/test_ym_verified_settlements.py`.
+- **PR #157 — продолжение загрузки ЯМ после `NO_DATA` и сохранение истории отчётов (`4fe96d9`):** спасибо внешнему контрибьютору [@zap-ai-ru](https://github.com/zap-ai-ru) — статус `NO_DATA` в `collectors/ym/client.py` и `ym_collect.py` больше не обрывает загрузку остальных окон, история отчётов сохраняется и отображается в `SyncService` / `SyncPanel.jsx`; добавлены тесты `test_ym_client_no_data.py`, `test_sync_ym_no_data.py`, `test_ym_no_data.py`.
+- **PR #158 — сохранение формата месяца при подстановке параметров ClickHouse (`2b3d50c`):** спасибо внешнему контрибьютору [@zap-ai-ru](https://github.com/zap-ai-ru) — исправлено экранирование/формат месяца в `backend/app/db/queries/sales_monthly.sql`, добавлен тест `tests/unit/test_sales_monthly_format.py`.
+- **PR #156 — статус финансов в РНП для ЯМ с паритетом WB и Ozon (`6561a36`):** спасибо внешнему контрибьютору [@zap-ai-ru](https://github.com/zap-ai-ru) — вынесен `backend/app/services/rnp_finance_status.py` и исправлен расчёт `finance_status` в `RnpService` для ЯМ, WB и Ozon; обновлены `test_rnp_finance_status.py`, `test_rnp_status_response.py` и e2e `ym-multi-campaign.spec.js`.
+- **PR #146 — исключение повторного учёта бонусов и услуг ЯМ, распределение расходов по SKU и сохранение пустых партиций (`a612794`):** спасибо внешнему контрибьютору [@zap-ai-ru](https://github.com/zap-ai-ru) — добавлен `common/ym_bonus_overlap.py`, скорректированы `ArticleEconomicsService`, `FinanceYmService`, `ym_collect.py` и `workers/app/utils/rebuilds.py`, добавлена документация `docs/ym-cost-reconciliation.md` и тесты.
+- **PR #144 — согласование генерации отчётов ЯМ при `HTTP 420` (`6fd1405`):** спасибо внешнему контрибьютору [@zap-ai-ru](https://github.com/zap-ai-ru) — скоординированы слоты генерации финансового отчёта, бонусов и услуг в `ym_collect.py` и `workers/app/utils/report_quota.py`, добавлена документация `docs/ym-finance-quota.md` и тесты `test_ym_finance_report_slots.py`.
+
+### Инфраструктура и зависимости
+
+- Обновлены зависимости и образы (Dependabot PR #148–#155): `clickhouse/clickhouse-server` `26.3.77.6 → 26.3.81.11` (#149), Python-пакеты (`prometheus-client`, `pyyaml`, `uvicorn`, `mypy`, `ruff`, #152; `types-pyyaml`, #153; `types-python-dateutil`, #154; `curl-cffi`, #155), frontend-пакеты (`lucide-react`, `motion`, `react-router-dom`, `@playwright/test`, `vite`, #150), `astro` в `/docs/starlight` (#151), `actions/upload-pages-artifact` (#148).
+
+### Миграции
+
+- `0083_ozon_cpo_daily.sql` (+ rollback `rollbacks/0083_ozon_cpo_daily.sql`): создана таблица `raw_ozon_cpo_daily` (`ReplacingMergeTree(ingested_at)`) для атомарных дневных снимков CPO-отчётов Ozon.
+- `0084_ozon_finance_superseded.sql` (+ rollback `rollbacks/0084_ozon_finance_superseded.sql`): создана таблица `raw_ozon_finance_superseded` для сохранения устаревших версий финопераций Ozon перед обновлением верифицированного дня.
+- `0085_ym_verified_service_settlements.sql` (+ rollback `rollbacks/0085_ym_verified_service_settlements.sql`): создана таблица `ym_verified_service_settlements` для подтверждённых расчётов по актам Яндекс Маркета.
+
 ## [1.8.5] — 2026-12-24
 
 **Релиз стабильности ClickHouse, истории AI-ответов на отзывы, конкурентной аналитики (миграция `0082`) и оптимизации РНП с полным паритетом WB / Ozon / Яндекс Маркет.**
