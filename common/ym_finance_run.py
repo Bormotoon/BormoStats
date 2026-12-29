@@ -88,6 +88,7 @@ def finish(parent: str, part: str, result: dict[str, Any]) -> None:
         for k in (
             "status",
             "reason",
+            "message",
             "rows",
             "run_id",
             "next_retry_at",
