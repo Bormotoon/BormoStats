@@ -253,6 +253,24 @@ def _sanitize_error(msg: str) -> str:
     return sanitize_error_message(msg, max_len=400)
 
 
+def _ym_notice(run: dict[str, Any]) -> str:
+    if run["status"] == "completed":
+        message = run.get("message") or ""
+        if message.startswith("Предупреждение:"):
+            return "warning"
+        if message.startswith("Нет данных:"):
+            return "no_data"
+    return ""
+
+
+def _finance_part_label(key: str) -> str:
+    if key == "main":
+        return "Операции"
+    if key == "services":
+        return "Стоимость услуг"
+    return "Бонусы " + key.partition(":")[2]
+
+
 class SyncService:
     def __init__(
         self,
@@ -353,19 +371,23 @@ class SyncService:
         meta = entry["meta"]
         meta.update(next_retry_at=retry, retry_scheduled=bool(retry))
         if status == "completed":
-            entry["message"] = ""
+            notices = [
+                str(part.get("message") or "")
+                for part in parts.values()
+                if str(part.get("message") or "").startswith(("Предупреждение:", "Нет данных:"))
+            ]
+            if notices:
+                notices.sort(key=lambda msg: not msg.startswith("Предупреждение:"))
+                entry["message"] = _sanitize_error(" · ".join(dict.fromkeys(notices)))
+            elif not _ym_notice(entry):
+                entry["message"] = ""
             meta.update(reason=None, remaining_from=None, remaining_to=None)
             return
         details: list[str] = []
         for key, part in parts.items():
             if _map_task_status(part["status"]) == "completed":
                 continue
-            if key == "main":
-                label = "Операции"
-            elif key == "services":
-                label = "Стоимость услуг"
-            else:
-                label = "Бонусы " + key.partition(":")[2]
+            label = _finance_part_label(key)
             reason = part.get("reason")
             if not details:
                 meta["reason"] = reason
@@ -424,7 +446,8 @@ class SyncService:
             ]
             per_acc_runs: list[tuple[str, dict[str, Any]]] = []
             # A scheduled finance run can finish after a manual backfill.
-            chronological = marketplace == "ym" and ds_key == "finance"
+            ym_report = marketplace == "ym" and (ds_key in YM_REPORT_TYPES or ds_key == "ads")
+            chronological = ym_report
 
             def latest_time(run: dict[str, Any], by_time: bool = chronological) -> str:
                 return (run.get("finished_at") or run.get("started_at") or "") if by_time else ""
@@ -512,6 +535,7 @@ class SyncService:
                 and st == "completed"
                 and rows_ingested == 0
                 and finance_empty_with_orders
+                and not (ym_report and latest_for_dates and _ym_notice(latest_for_dates))
             ):
                 st = "partial"
                 st_label = "неполные данные (0 строк)"
@@ -545,12 +569,36 @@ class SyncService:
                 "error_message": _humanize_sync_error(err_msg, meta.get("reason")),
                 "run_id": latest_for_dates["run_id"] if latest_for_dates else None,
             }
+            if ym_report and latest_for_dates and st == "completed":
+                notices = [
+                    (aid, r, kind)
+                    for aid, r in (per_acc_runs or [("", latest_for_dates)])
+                    if (kind := _ym_notice(r))
+                ]
+                if notices:
+                    warning = any(kind == "warning" for _, _, kind in notices)
+                    ds_entry["notice_kind"] = "warning" if warning else "no_data"
+                    ds_entry["status_label"] = (
+                        "Предупреждение"
+                        if warning
+                        else ("Нет данных" if not rows_ingested else "Часть данных отсутствует")
+                    )
+                    ds_entry["notice_message"] = " · ".join(
+                        (f"{aid}: " if aid else "") + r["message"] for aid, r, _ in notices
+                    )
             if per_acc_runs:
                 ds_entry["accounts"] = [
                     {
                         "account_id": aid,
                         "status": r["status"],
-                        "status_label": STATUS_LABELS_RU.get(r["status"], r["status"]),
+                        "notice_kind": kind,
+                        "notice_message": r["message"] if kind else "",
+                        "status_label": {
+                            "warning": "Предупреждение",
+                            "no_data": "Часть данных отсутствует"
+                            if r["rows_ingested"]
+                            else "Нет данных",
+                        }.get(kind, STATUS_LABELS_RU.get(r["status"], r["status"])),
                         "rows_ingested": r["rows_ingested"],
                         "finished_at": r["finished_at"],
                         "next_retry_at": (r.get("meta") or {}).get("next_retry_at"),
@@ -564,6 +612,7 @@ class SyncService:
                         else "",
                     }
                     for aid, r in per_acc_runs
+                    for kind in [_ym_notice(r) if ym_report else ""]
                 ]
             datasets_out.append(ds_entry)
 
@@ -576,6 +625,9 @@ class SyncService:
         elif any(s in {"queued", "running"} for s in all_statuses):
             overall = "running"
             overall_label = "Выполняется обновление"
+        elif any(d.get("notice_kind") == "warning" for d in datasets_out):
+            overall = "partial"
+            overall_label = "Обновление завершено с предупреждением"
         elif all(s == "completed" for s in mandatory_statuses) and not incomplete_datasets:
             overall = "complete"
             overall_label = "Полностью обновлён"
@@ -660,7 +712,9 @@ class SyncService:
                     "status": _map_task_status(str(st)),
                     "started_at": str(st_at) if st_at else None,
                     "finished_at": str(fin_at) if fin_at else None,
-                    "rows_ingested": int(r_cnt or 0),
+                    "rows_ingested": int(meta.get("total_job_rows") or r_cnt or 0)
+                    if t_mp == "ym"
+                    else int(r_cnt or 0),
                     "message": _sanitize_error(str(msg or "")),
                     "meta": meta,
                 }
@@ -685,7 +739,11 @@ class SyncService:
                         and (tname_s, aid_key) not in runs_by_task_account
                     ):
                         runs_by_task_account[(tname_s, aid_key)] = entry
-                if entry["status"] == "completed" and tname_s not in last_success_by_task:
+                if (
+                    entry["status"] == "completed"
+                    and tname_s not in last_success_by_task
+                    and not (t_mp == "ym" and _ym_notice(entry) == "warning")
+                ):
                     last_success_by_task[tname_s] = str(fin_at) if fin_at else ""
         except Exception:
             LOGGER.exception("sync_status_query_failed", organization_id=self._org)

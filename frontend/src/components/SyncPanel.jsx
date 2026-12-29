@@ -12,6 +12,8 @@ const MARKETPLACE_TABS = [
 ];
 
 const STATUS_BADGE = {
+  no_data: "bg-slate-100 text-slate-700",
+  warning: "bg-amber-100 text-amber-900",
   completed: "bg-green-100 text-green-800",
   partial: "bg-amber-100 text-amber-900",
   rate_limited: "bg-amber-100 text-amber-900",
@@ -332,7 +334,7 @@ export default function SyncPanel() {
                 <tr key={ds.dataset} className="border-b border-slate-100">
                   <td className="py-2 pr-3 font-medium">{ds.label}</td>
                   <td className="py-2 pr-3">
-                    <span className={`px-2 py-0.5 rounded-full font-semibold ${STATUS_BADGE[ds.status] || STATUS_BADGE.not_run}`}>
+                    <span className={`px-2 py-0.5 rounded-full font-semibold ${STATUS_BADGE[ds.notice_kind || ds.status] || STATUS_BADGE.not_run}`}>
                       {ds.status_label}
                     </span>
                     {Array.isArray(ds.accounts) && ds.accounts.length > 1 && (
@@ -340,8 +342,8 @@ export default function SyncPanel() {
                         {ds.accounts.map((acc) => (
                           <span
                             key={acc.account_id}
-                            className={`px-1.5 py-0.5 rounded text-[10px] font-medium tabular-nums ${STATUS_BADGE[acc.status] || STATUS_BADGE.not_run}`}
-                            title={acc.error_message || acc.status_label}
+                            className={`px-1.5 py-0.5 rounded text-[10px] font-medium tabular-nums ${STATUS_BADGE[acc.notice_kind || acc.status] || STATUS_BADGE.not_run}`}
+                            title={acc.error_message || acc.notice_message || acc.status_label}
                           >
                             {acc.account_id}: {acc.status_label}
                           </span>
@@ -355,6 +357,11 @@ export default function SyncPanel() {
                     {ds.next_retry_at && (
                       <span className="inline-flex items-center gap-1 text-amber-800 mr-2">
                         <Clock size={12} /> Повтор: {String(ds.next_retry_at).slice(0, 16)}
+                      </span>
+                    )}
+                    {ds.notice_message && (
+                      <span className={ds.notice_kind === "warning" ? "text-amber-800" : "text-slate-600"}>
+                        {ds.notice_message}
                       </span>
                     )}
                     {ds.error_message && <span className="text-red-700">{ds.error_message}</span>}
