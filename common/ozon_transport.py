@@ -10,6 +10,7 @@ import random
 import time
 import zlib
 from functools import lru_cache
+from typing import Any
 
 import httpx
 from redis import Redis, RedisError
@@ -18,12 +19,12 @@ from collectors.common.retry import parse_retry_after_seconds
 from common import ozon_jobs as jobs
 from common import ozon_report_quota as reports
 from common.ozon_gate import Gate
-from common.ozon_policy import lookup, mode
+from common.ozon_policy import Policy, lookup, mode
 from common.redis_url import build_redis_url
 
 
 @lru_cache(maxsize=1)
-def gate():
+def gate() -> Gate:
     url = build_redis_url(
         os.getenv("REDIS_URL", "redis://localhost:6379/0"),
         os.getenv("REDIS_PASSWORD", ""),
@@ -32,13 +33,13 @@ def gate():
     return Gate(Redis.from_url(url, socket_connect_timeout=2, socket_timeout=2))
 
 
-def wait(seconds, reason):
+def wait(seconds: float, reason: str) -> None:
     if jobs.managed():
-        raise jobs.Defer(seconds, reason)
+        raise jobs.Defer(math.ceil(seconds), reason)
     raise RuntimeError("ozon_" + reason)
 
 
-def retry_delay(response, tries, *, stocks=False):
+def retry_delay(response: httpx.Response | None, tries: int, *, stocks: bool = False) -> int:
     status = response.status_code if response is not None else 0
     raw = parse_retry_after_seconds(response) if response is not None else None
     if raw is not None and math.isfinite(raw) and raw > 0:
@@ -49,7 +50,7 @@ def retry_delay(response, tries, *, stocks=False):
     return math.ceil(base * random.uniform(1, 1.1))
 
 
-def remember_limit(scope, policy, delay, status):
+def remember_limit(scope: str, policy: Policy, delay: int, status: int) -> None:
     until = time.time() + delay
     with jobs.transaction() as db:
         db.execute(
@@ -67,7 +68,9 @@ def remember_limit(scope, policy, delay, status):
     gate().cooldown(scope, policy.operation, delay * 1000)
 
 
-def execute(client, p, method, path, headers, params, body):
+def execute(
+    client: Any, p: Policy, method: str, path: str, headers: Any, params: Any, body: Any
+) -> Any:
     if p.kind == "write" and os.getenv("MARKETPLACE_ACTIONS_ENABLED", "false").lower() != "true":
         raise RuntimeError("ozon_writes_disabled")
     job = jobs._current.get()
@@ -146,7 +149,7 @@ def execute(client, p, method, path, headers, params, body):
             status = 0
             if p.kind in ("create", "write"):
                 raise RuntimeError("ozon_outcome_unknown") from None
-        if report_token and status == 429:
+        if report_token and report_org and status == 429:
             gate().redis.eval(
                 reports._RELEASE, 2, *reports.keys(owner, report_org)[2:], report_token
             )
@@ -177,6 +180,8 @@ def execute(client, p, method, path, headers, params, body):
                     wait(delay, "http_" + str(status or "timeout"))
             if response is None:
                 raise RuntimeError("ozon_transport_timeout")
+        if response is None:
+            raise RuntimeError("ozon_transport_timeout")
         response.raise_for_status()
         value = response.json() if response.content else None
         if report_token and isinstance(value, dict) and value.get("UUID"):
@@ -206,7 +211,7 @@ def execute(client, p, method, path, headers, params, body):
                     "WHERE scope=? AND operation=? AND until<=?",
                     (p.interval_ms, scope, p.operation, time.time()),
                 )
-        if cache:
+        if cache and job is not None:
             payload = zlib.compress(json.dumps(value, ensure_ascii=False).encode())
             with jobs.transaction() as db:
                 jobs.check_owner(db, job)
