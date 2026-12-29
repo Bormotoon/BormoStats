@@ -1,5 +1,6 @@
+import { moscowTime, ozonProgress } from "../utils/ozonSync.mjs";
 import { useCallback, useEffect, useRef, useState } from "react";
-import { localTime, quotaView, quotaWaitMs } from "../utils/syncQuota.mjs";
+import { localTime, quotaView } from "../utils/syncQuota.mjs";
 import { useSearchParams } from "react-router-dom";
 import { request, safeCall } from "../utils/api.js";
 import { isoDay } from "../utils/formats.js";
@@ -15,6 +16,8 @@ const STATUS_BADGE = {
   completed: "bg-green-100 text-green-800",
   partial: "bg-amber-100 text-amber-900",
   rate_limited: "bg-amber-100 text-amber-900",
+  waiting_quota: "bg-amber-100 text-amber-900",
+  waiting_report: "bg-blue-100 text-blue-800",
   queued: "bg-blue-100 text-blue-800",
   running: "bg-blue-100 text-blue-800",
   failed: "bg-red-100 text-red-800",
@@ -37,6 +40,8 @@ export default function SyncPanel() {
   const [notice, setNotice] = useState("");
   const [error, setError] = useState("");
 
+  const isOzon = marketplace === "ozon";
+  const [statusUnavailable, setStatusUnavailable] = useState(false);
   const isYm = marketplace === "ym";
   const scope = JSON.stringify([marketplace, accountId]);
   const active = useRef(null);
@@ -51,6 +56,7 @@ export default function SyncPanel() {
     const acctQuery = accountId ? `&account_id=${encodeURIComponent(accountId)}` : "";
     const res = await safeCall(() => request(`/api/v1/sync/status?marketplace=${encodeURIComponent(marketplace)}${acctQuery}`));
     if (active.current !== session || id !== session.requestId) return;
+    setStatusUnavailable(!res.ok);
     if (!res.ok) {
       setSnapshot(null);
       return;
@@ -58,7 +64,7 @@ export default function SyncPanel() {
     const datasets = res.data?.datasets || [];
     setStatusData(res.data);
     if (!session.initialized) {
-      setSelected(datasets.map(d => d.dataset));
+      setSelected(datasets.filter(d => !d.status_only).map(d => d.dataset));
       session.initialized = true;
     }
     if (isYm) {
@@ -72,6 +78,7 @@ export default function SyncPanel() {
     active.current = session;
     setSnapshot(null);
     setStatusData(null);
+    setStatusUnavailable(false);
     setSettingsList([]);
     setSelected([]);
     setBusy(false);
@@ -82,20 +89,21 @@ export default function SyncPanel() {
       .then(res => {
         if (active.current === session && res.ok) setSettingsList(res.data?.items || []);
       });
-    if (isYm) window.addEventListener("online", loadStatus);
-    const refresh = isYm && setInterval(() => {
-      if (!document.hidden) loadStatus();
-    }, 30000);
+    const refreshVisible = () => { if (!document.hidden) loadStatus(); };
+    if (isYm || isOzon) window.addEventListener("online", loadStatus);
+    if (isOzon) document.addEventListener("visibilitychange", refreshVisible);
+    const refresh = (isYm || isOzon) && setInterval(refreshVisible, 30000);
     return () => {
       if (refresh) clearInterval(refresh);
       active.current = null;
-      if (isYm) window.removeEventListener("online", loadStatus);
+      if (isOzon) document.removeEventListener("visibilitychange", refreshVisible);
+      if (isYm || isOzon) window.removeEventListener("online", loadStatus);
     };
-  }, [scope, marketplace, loadStatus, isYm]);
+  }, [scope, marketplace, loadStatus, isYm, isOzon]);
 
   useEffect(() => {
     if (!quotas) return;
-    const waits = [...quotas.values()].map(quotaWaitMs);
+    const waits = [...quotas.values()].map(q => Date.parse(q?.next_allowed_at) - Date.parse(q?.server_now));
     const first = Math.min(...waits.filter(ms => ms > 0));
     if (!Number.isFinite(first)) return;
     const tick = setInterval(() => {
@@ -103,6 +111,7 @@ export default function SyncPanel() {
       setElapsed(ms);
       if (ms >= first) {
         clearInterval(tick);
+        setSnapshot(null);
         loadStatus();
       }
     }, 1000);
@@ -142,44 +151,23 @@ export default function SyncPanel() {
       return;
     }
     const runs = res.data?.runs || [];
-    const failedRuns = runs.filter((r) => r.status !== "queued");
-    const queuedRuns = runs.filter((r) => r.status === "queued");
-    const dedupCount = queuedRuns.filter((r) => r.deduplicated).length;
     if (isYm) {
-      if (failedRuns.length || !runs.length) {
-        setError(
-          failedRuns[0]?.error_message ||
-            failedRuns[0]?.message ||
-            "Сервер не подтвердил постановку в очередь."
-        );
-      }
-      if (queuedRuns.length) {
-        const next = Math.min(
-          ...queuedRuns.map((r) => Date.parse(r.next_retry_at)).filter(Number.isFinite)
-        );
-        const dedupSuffix = dedupCount ? ` · уже в очереди: ${dedupCount}` : "";
-        setNotice(
-          (Number.isFinite(next) ? `В очереди · ближайшая попытка в ${localTime(next)}` : "В очереди") +
-            dedupSuffix
-        );
+      const failed = runs.find(r => r.status !== "queued");
+      if (failed || !runs.length) {
+        setError(failed?.error_message || failed?.message || "Сервер не подтвердил постановку в очередь.");
+      } else {
+        const next = Math.min(...runs.map(r => Date.parse(r.next_retry_at)).filter(Number.isFinite));
+        setNotice(Number.isFinite(next) ? `В очереди · ближайшая попытка в ${localTime(next)}` : "В очереди");
       }
       loadStatus();
       return;
     }
-    if (failedRuns.length) {
-      setError(
-        failedRuns[0]?.error_message ||
-          failedRuns[0]?.message ||
-          `Не удалось поставить в очередь задач: ${failedRuns.length}`
-      );
-    }
-    if (queuedRuns.length) {
-      setNotice(
-        `Запущено задач: ${queuedRuns.length - dedupCount}` +
-          (dedupCount ? `, уже в очереди (без дублей): ${dedupCount}` : "") +
-          ". После загрузки витрины пересчитаются автоматически."
-      );
-    }
+    const dedupCount = runs.filter((r) => r.deduplicated).length;
+    setNotice(
+      `Запущено задач: ${runs.length - dedupCount}` +
+        (dedupCount ? `, уже в очереди (без дублей): ${dedupCount}` : "") +
+        ". После загрузки витрины пересчитаются автоматически."
+    );
     loadStatus();
   };
 
@@ -236,7 +224,7 @@ export default function SyncPanel() {
               </button>
             ))}
           </div>
-          {statusData && (
+          {statusData && !(isOzon && statusUnavailable) && (
             <span
               className={`px-3 py-1 rounded-full text-xs font-semibold inline-flex items-center gap-1.5 ${
                 statusData.overall_status === "complete"
@@ -251,6 +239,11 @@ export default function SyncPanel() {
         </div>
       </div>
 
+      {isOzon && statusUnavailable && (
+        <p role="alert" className="rounded-lg bg-amber-50 p-3 text-sm text-amber-900">
+          Статус Ozon недоступен. Данные на экране могут быть устаревшими. Повторим проверку через 30 секунд.
+        </p>
+      )}
       {error && <p role="alert" className="rounded-lg bg-red-50 border border-red-200 p-3 text-sm text-red-800">{error}</p>}
       {notice && <p className="rounded-lg bg-blue-50 border border-blue-200 p-3 text-sm text-blue-900">{notice}</p>}
       {statusData && statusData.overall_status === "partial" && (statusData.incomplete_datasets?.length > 0 || statusData.datasets?.some((d) => d.error_message)) && (
@@ -298,7 +291,7 @@ export default function SyncPanel() {
         </div>
 
         <div data-tour="datasets" className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2 text-xs">
-          {(statusData?.datasets || []).map((ds) => (
+          {(statusData?.datasets || []).filter(ds => !ds.status_only).map((ds) => (
             <label key={ds.dataset} className="flex items-center gap-2 p-2 rounded-lg border border-slate-200">
               <input
                 type="checkbox"
@@ -324,7 +317,7 @@ export default function SyncPanel() {
                 <th className="py-2 pr-3">Загружено строк</th>
                 <th className="py-2 pr-3">Последний успех</th>
                 <th className="py-2 pr-3">Повтор / Причина</th>
-                <th className="py-2">Run ID</th>
+                <th className="py-2">{isOzon ? "Время загрузки" : "Run ID"}</th>
               </tr>
             </thead>
             <tbody>
@@ -335,6 +328,7 @@ export default function SyncPanel() {
                     <span className={`px-2 py-0.5 rounded-full font-semibold ${STATUS_BADGE[ds.status] || STATUS_BADGE.not_run}`}>
                       {ds.status_label}
                     </span>
+                    {isOzon && <div className="mt-1 tabular-nums">{ozonProgress(ds)}</div>}
                     {Array.isArray(ds.accounts) && ds.accounts.length > 1 && (
                       <div className="mt-1 flex flex-wrap gap-1">
                         {ds.accounts.map((acc) => (
@@ -349,17 +343,22 @@ export default function SyncPanel() {
                       </div>
                     )}
                   </td>
-                  <td className="py-2 pr-3 font-mono">{ds.rows_ingested ?? 0}</td>
-                  <td className="py-2 pr-3 font-mono">{ds.last_success_at ? String(ds.last_success_at).slice(0, 16) : "—"}</td>
+                  <td className="py-2 pr-3 font-mono">{ds.rows_ingested ?? (isOzon ? "—" : 0)}</td>
+                  <td className="py-2 pr-3 font-mono">{isOzon ? moscowTime(ds.last_success_at) : ds.last_success_at ? String(ds.last_success_at).slice(0, 16) : "—"}</td>
                   <td className="py-2 pr-3">
-                    {ds.next_retry_at && (
+                    {isOzon && ds.reason_label && <div>{ds.reason_label}</div>}
+                    {isOzon && ds.next_attempt_at && <span className="text-amber-800">Следующая попытка · {moscowTime(ds.next_attempt_at)}</span>}
+                    {!isOzon && ds.next_retry_at && (
                       <span className="inline-flex items-center gap-1 text-amber-800 mr-2">
                         <Clock size={12} /> Повтор: {String(ds.next_retry_at).slice(0, 16)}
                       </span>
                     )}
                     {ds.error_message && <span className="text-red-700">{ds.error_message}</span>}
                   </td>
-                  <td className="py-2 font-mono text-[10px]">{ds.run_id ? String(ds.run_id).slice(0, 8) : "—"}</td>
+                  <td className="py-2 font-mono text-[10px]">{isOzon ? <>
+                    <div>Попытка · {moscowTime(ds.last_attempt_at)}</div>
+                    <div>Данные на · {moscowTime(ds.data_as_of)}</div>
+                  </> : ds.run_id ? String(ds.run_id).slice(0, 8) : "—"}</td>
                 </tr>
               ))}
             </tbody>
@@ -419,7 +418,7 @@ export default function SyncPanel() {
             </table>
           </div>
           {isYm && <p className="text-xs text-[var(--color-on-surface-variant)]">
-            Лимиты API действуют для ручных и автоматических загрузок. Финансовый отчёт и загрузка бонусов используют общую квоту. Доступность рассчитана по данным BormoStats. Если отметки о запросе нет, отображается «Нет данных».
+            Лимиты API действуют для ручных и автоматических загрузок. Финансовый отчёт и загрузка бонусов используют общую квоту. Доступность рассчитана по данным BormoStats.
           </p>}
         </div>
       )}

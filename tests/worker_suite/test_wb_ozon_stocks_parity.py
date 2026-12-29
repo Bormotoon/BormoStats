@@ -232,8 +232,10 @@ def test_wb_stocks_snapshot_403_without_marketplace_token_keeps_fbw(
 # -- Ozon tests --
 
 
+@pytest.mark.parametrize("failure", [None, 429, 500])
 def test_ozon_stocks_snapshot_per_warehouse_no_v4_fbs_duplicates(
     monkeypatch: pytest.MonkeyPatch,
+    failure: int | None,
 ) -> None:
     ch = _FakeWorkerCH(query_rows=[(555,)])
     _patch_runtime(monkeypatch, ch)
@@ -273,6 +275,9 @@ def test_ozon_stocks_snapshot_per_warehouse_no_v4_fbs_duplicates(
 
         def fbo_stocks(self, skus: list[int]) -> list[dict[str, Any]]:
             assert skus == [555]
+            if failure:
+                req = httpx.Request("POST", "https://example.test/stocks")
+                httpx.Response(failure, request=req).raise_for_status()
             return [
                 {"sku": 555, "offer_id": "SKU-1", "warehouse_id": 900, "available_stock_count": 15}
             ]
@@ -280,15 +285,23 @@ def test_ozon_stocks_snapshot_per_warehouse_no_v4_fbs_duplicates(
         def stocks(self) -> list[dict[str, Any]]:
             nonlocal v4_called
             v4_called = True
-            return []
+            return [
+                {
+                    "stocks": [
+                        {"type": "fbs", "sku": 555, "present": 99},
+                        {"type": "fbo", "sku": 555, "warehouse_ids": [900], "present": 15},
+                    ]
+                }
+            ]
 
     monkeypatch.setattr(ozon_collect, "_ozon_client", lambda: _FakeOzonClient())
     res = ozon_collect.ozon_stocks_snapshot("ozon-acc-1")
     assert res == {"status": "success", "rows": 3}
-    assert v4_called is False
+    assert v4_called is (failure is not None)
     tables = {t: (cols, rows) for t, cols, rows in ch.inserted}
     assert "raw_ozon_warehouses" in tables
     cols, stock_rows = tables["raw_ozon_stocks"]
+    assert sum(r[cols.index("present")] for r in stock_rows) == 28
     wh_idx = cols.index("warehouse_id")
     fm_idx = cols.index("fulfillment_model")
     assert {(r[wh_idx], r[fm_idx]) for r in stock_rows} == {

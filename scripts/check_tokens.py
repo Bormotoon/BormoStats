@@ -68,6 +68,20 @@ def _request_json(
     params: dict[str, Any] | None = None,
     json_body: dict[str, Any] | None = None,
 ) -> tuple[int, Any]:
+    if url.startswith(("https://api-seller.ozon.ru/", "https://api-performance.ozon.ru/")):
+        from urllib.parse import urlsplit
+
+        from collectors.common.http_client import JsonHttpClient
+        from common.ozon_transport import route
+
+        parts = urlsplit(url)
+        api = "ozon" if parts.hostname == "api-seller.ozon.ru" else "ozon_performance"
+        with JsonHttpClient(
+            "https://" + parts.netloc, timeout_seconds=timeout_seconds, marketplace=api
+        ) as client:
+            response = route(client, method, parts.path, headers, params, json_body)
+            if response is not NotImplemented:
+                return 200, response
     query = urlencode(params or {})
     target_url = f"{url}?{query}" if query else url
     body_bytes = None

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import os as _os
+
 from celery.schedules import crontab
 
 beat_schedule = {
@@ -154,6 +156,10 @@ beat_schedule = {
         "task": "tasks.ozon_collect.ozon_sku_ad_reports_daily",
         "schedule": crontab(minute="45", hour="*/6"),
     },
+    "ozon_cpo_orders_daily": {
+        "task": "tasks.ozon_collect.ozon_cpo_orders_daily",
+        "schedule": crontab(minute="10", hour="3,15"),
+    },
     "ozon_cis_buyouts_daily": {
         "task": "tasks.ozon_collect.ozon_cis_buyouts_daily",
         "schedule": crontab(minute="15", hour="4"),
@@ -257,3 +263,10 @@ beat_schedule = {
         "schedule": crontab(minute="15", hour="8"),
     },
 }
+
+if any(k.startswith("OZON_QUOTA_") and v in ("enforce", "pause") for k, v in _os.environ.items()):
+    beat_schedule["ozon_quota_recovery"] = {"task": "tasks.ozon_collect.recover", "schedule": 5.0}
+
+# Only managed snapshot schedules use the same interval as the UI.
+if _os.getenv("OZON_QUOTA_STOCKS", _os.getenv("OZON_QUOTA_MODE")) == "enforce":
+    beat_schedule["ozon_stocks_snapshot"]["schedule"] = 60.0

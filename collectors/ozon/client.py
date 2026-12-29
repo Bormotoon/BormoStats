@@ -186,8 +186,17 @@ class OzonApiClient:
         unique = list(dict.fromkeys(sku for sku in skus if sku))
         collected: list[dict[str, Any]] = []
         batch = endpoints.FBO_STOCKS_SKU_BATCH
+        from common import ozon_jobs as jobs
+
+        if jobs.managed():
+            unique.sort()
+            with jobs.transaction() as db:
+                db.execute(
+                    "UPDATE jobs SET total=? WHERE id=?",
+                    ((len(unique) + batch - 1) // batch, jobs.job_id()),
+                )
         for start in range(0, len(unique), batch):
-            if start:
+            if start and not jobs.managed():
                 time.sleep(endpoints.FBO_STOCKS_BATCH_PAUSE_SECONDS)
             body = {"skus": [str(sku) for sku in unique[start : start + batch]]}
             orig_max = getattr(self.http, "max_attempts", None)
@@ -199,7 +208,7 @@ class OzonApiClient:
                         endpoints.FBO_STOCKS_PATH, headers=self._headers(), json=body
                     )
                 except httpx.HTTPStatusError as exc:
-                    if exc.response.status_code != 429:
+                    if jobs.managed() or exc.response.status_code != 429:
                         raise
                     time.sleep(endpoints.FBO_STOCKS_RATE_WINDOW_SECONDS)
                     payload = self.http.post(
@@ -482,6 +491,7 @@ class OzonPerformanceClient:
         self.client_id = client_id
         self.client_secret = client_secret
         self.http = JsonHttpClient(endpoints.PERFORMANCE_BASE_URL, marketplace="ozon_performance")
+        self.http.quota_owner = client_id
         self._token = ""
         self._token_expires_at = 0.0
 

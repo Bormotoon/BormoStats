@@ -518,6 +518,7 @@ EXPECTED_SCHEMA: dict[str, frozenset[str]] = {
             "payload",
         }
     ),
+    "raw_ozon_cpo_daily": frozenset({"account_id", "day", "row_count", "cost", "payload"}),
     "raw_ozon_sku_ad_reports": frozenset(
         {
             "account_id",
