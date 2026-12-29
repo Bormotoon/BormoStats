@@ -33,7 +33,7 @@ def test_sales_monthly_sql_safe_for_pyformat_interpolation(marketplace: str) -> 
         "offset": 0,
     }
     assert "AS month" in rendered
-    assert "%Y" not in sql
+    assert "formatDateTime(toStartOfMonth(s.day), '%Y-%m')" in rendered
 
 
 def test_no_sql_query_file_has_unescaped_percent_tokens() -> None:
