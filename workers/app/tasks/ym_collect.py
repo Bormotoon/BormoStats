@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import calendar
 import contextlib
 import hashlib
 import inspect
@@ -511,6 +512,53 @@ def _handle_ym_rate_limit(
     }
 
 
+def _empty_report_message(
+    ch: Any,
+    table: str,
+    accounts: list[str],
+    start: date,
+    end: date,
+    *,
+    business: str = "",
+    attribution: str = "",
+) -> str:
+    labels = {
+        "raw_ym_funnel": "Воронка продаж",
+        "raw_ym_ads": "Реклама",
+        "raw_ym_finance": "Взаиморасчёты",
+        "raw_ym_netting_bonuses": "Бонусы",
+        "raw_ym_marketplace_services": "Услуги",
+    }
+    label = labels[table]
+    params: dict[str, Any] = {"aids": accounts, "d1": start, "d2": end}
+    scope = "account_id IN {aids:Array(String)}"
+    if table == "raw_ym_ads":
+        scope += " AND business_id = {biz:String} AND attribution_type = {attr:String}"
+        params.update(biz=business, attr=attribution)
+
+    def exists(source: str, period: str) -> bool:
+        return bool(
+            ch.query(
+                f"SELECT 1 FROM {source} WHERE {scope} AND {period} LIMIT 1",
+                parameters=params,
+            ).result_rows
+        )
+
+    field = "day" if table in {"raw_ym_ads", "raw_ym_funnel"} else "event_date"
+    saved = exists(table, field + " BETWEEN {d1:Date} AND {d2:Date}")
+    if table == "raw_ym_ads" and not saved:
+        saved = exists("raw_ym_ads_offers", "date_from <= {d2:Date} AND date_to >= {d1:Date}")
+    period = f"{label}, {start:%d.%m.%Y} - {end:%d.%m.%Y}"
+    if saved:
+        return f"Предупреждение: {period}. Маркет не вернул данные. Прежние данные сохранены."
+    return f"Нет данных: {period}"
+
+
+def _report_notice(messages: list[str]) -> str:
+    warnings = [m for m in messages if m.startswith("Предупреждение:")]
+    return " ".join(warnings or messages)
+
+
 def _collect(
     name: str,
     source: str,
@@ -529,6 +577,7 @@ def _collect(
     extra_meta: dict[str, Any] | None = None,
     skip_watermark_if: Any = None,
     success_meta_fn: Any = None,
+    report_messages: list[str] | None = None,
 ) -> dict[str, Any]:
     resolved_account = account_id or _account_id()
     task_name = f"tasks.ym_collect.{name}"
@@ -691,6 +740,7 @@ def _collect(
         reset_rate_limit_budget(
             redis_client, marketplace="ym", source=source, account_id=resolved_account
         )
+        notice = _report_notice(report_messages or [])
         log_task_run(
             ch,
             task_name,
@@ -698,7 +748,7 @@ def _collect(
             started,
             "success",
             inserted,
-            f"{source} collected",
+            notice or f"{source} collected",
             meta=success_meta,
         )
         return {
@@ -706,6 +756,7 @@ def _collect(
             "rows": inserted,
             "run_id": run_id,
             "account_id": resolved_account,
+            **({"message": notice} if notice else {}),
         }
     except LockNotAcquiredError:
         return {"status": "skipped", "reason": "lock_not_acquired", "account_id": resolved_account}
@@ -2658,6 +2709,16 @@ def _collect_shows_sales_report(
                             )
                             return result
 
+                    if getattr(client, "report_no_data", False) is True:
+                        job.setdefault("report_messages", []).append(
+                            _empty_report_message(
+                                ch,
+                                table,
+                                [aid],
+                                date.fromisoformat(w_from_s),
+                                date.fromisoformat(w_to_s),
+                            )
+                        )
                     report_rows = [normalize_report_row(r) for r in (raw_rows or [])]
                     win_records = [
                         {**row, "_campaignId": cid}
@@ -2713,7 +2774,7 @@ def _collect_shows_sales_report(
                 started,
                 "success",
                 rows_this_run,
-                f"{source} collected",
+                _report_notice(job.get("report_messages", [])) or f"{source} collected",
                 meta=meta,
             )
             return result
@@ -2887,6 +2948,7 @@ def _collect_business_report(
     active_targets = _targets(account_id)
     primary_aid = _primary_account_id()
     lock_aid = account_id or primary_aid
+    messages: list[str] = []
     aid_to_cid = {aid: cid for cid, aid in all_targets}
     parse_stats: dict[str, Any] = {
         "bonus_rows": 0,
@@ -3031,6 +3093,23 @@ def _collect_business_report(
                         date_from=start.isoformat(),
                         date_to=end.isoformat(),
                     )
+                if getattr(client, "report_no_data", False) is True:
+                    messages.append(
+                        _empty_report_message(
+                            ch,
+                            table,
+                            [primary_aid],
+                            start,
+                            end,
+                            business=biz_id,
+                            attribution=attr_type,
+                        )
+                    )
+                    if flush is not None:
+                        flush([], start, end, req_start, req_end)
+                    window_index += 1
+                    start = end + timedelta(days=1)
+                    continue
                 # Always store business-level shows-boost data under primary_aid with shop_id=""
                 # NEVER match saleCampaignId against shop cid_to_aid!
                 parsed_offers = (
@@ -3087,6 +3166,14 @@ def _collect_business_report(
             except (ym_dispatch.DeferredError, _FinanceQuotaWaitError) as exc:
                 exc.bounds = (req_start, req_end)
                 raise
+            if getattr(client, "report_no_data", False) is True:
+                messages.append(_empty_report_message(ch, table, active_aids_list, start, end))
+                if flush is not None:
+                    flush([], start, end, req_start, req_end)
+                    ym_dispatch.commit_download()
+                window_index += 1
+                start = end + timedelta(days=1)
+                continue
             report_rows = [normalize_report_row(r) for r in raw_report]
 
             nonlocal partner_directory_cache
@@ -3319,6 +3406,8 @@ def _collect_business_report(
         if unmatched_rows > 0 or conflict_rows > 0:
             return _partial("partial_routing_unmatched_or_conflicted")
 
+        if messages and req_from and req_to and len(messages) == (req_to - req_from).days // 30 + 1:
+            return None
         if int(state.get("total_inserted") or 0) > 0:
             return None
         if not _account_has_orders_or_sales(ch, active_aids_list, req_from, req_to):
@@ -3334,6 +3423,7 @@ def _collect_business_report(
         base_retry_kwargs["attribution_type"] = attribution_type
 
     collect_kwargs: dict[str, Any] = {
+        "report_messages": messages,
         "account_id": lock_aid,
         "watermark": recent,
         "backfill_days": None if recent else safe,
@@ -3660,13 +3750,23 @@ def ym_netting_bonuses_month(
                     )
             if total_inserted == 0:
                 observe_empty_payload("ym_netting_bonuses")
-        ym_dispatch.commit_download()
         bonus_incomplete = (
             bonus_routing_stats["unmatched_rows"] > 0
             or bonus_routing_stats["conflict_rows"] > 0
             or bonus_routing_stats["directory_lookup_failed"]
             or bonus_routing_stats["order_owners_lookup_failed"]
         )
+        notice = ""
+        if getattr(client, "report_no_data", False) is True:
+            bonus_incomplete = False
+            notice = _empty_report_message(
+                ch,
+                "raw_ym_netting_bonuses",
+                active_aids_list,
+                date(target_year, target_month, 1),
+                date(target_year, target_month, calendar.monthrange(target_year, target_month)[1]),
+            )
+        ym_dispatch.commit_download()
         bonus_status = "partial" if bonus_incomplete else "success"
         meta_ok: dict[str, Any] = {
             "account_id": lock_aid,
@@ -3682,11 +3782,14 @@ def ym_netting_bonuses_month(
             started,
             bonus_status,
             total_inserted,
-            "ym_netting_bonuses partial" if bonus_incomplete else "ym_netting_bonuses collected",
+            "ym_netting_bonuses partial"
+            if bonus_incomplete
+            else notice or "ym_netting_bonuses collected",
             meta=meta_ok,
         )
         return {
             "status": bonus_status,
+            **({"message": notice} if notice else {}),
             "rows": total_inserted,
             "run_id": run_id,
             "routing_stats": bonus_routing_stats,
@@ -3973,6 +4076,11 @@ def ym_marketplace_services_collect(
                         )
             if total_inserted == 0 and not routing_stats["routed_rows"]:
                 observe_empty_payload("ym_marketplace_services")
+        notice = ""
+        if getattr(client, "report_no_data", False) is True:
+            notice = _empty_report_message(
+                ch, "raw_ym_marketplace_services", active_aids_list, start_d, end_d
+            )
         ym_dispatch.commit_download()
         svc_meta: dict[str, Any] = {
             "account_id": lock_aid,
@@ -4012,10 +4120,11 @@ def ym_marketplace_services_collect(
             started,
             run_status,
             total_inserted,
-            run_reason or "ym_marketplace_services collected",
+            run_reason or notice or "ym_marketplace_services collected",
             meta=svc_meta,
         )
         result_out: dict[str, Any] = {
+            **({"message": notice} if notice else {}),
             "status": run_status,
             "rows": total_inserted,
             "routing_stats": routing_stats,
