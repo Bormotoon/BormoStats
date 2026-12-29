@@ -103,6 +103,7 @@ def read_xlsx_sheets(content: bytes) -> dict[str, list[dict[str, Any]]]:
 class YmClient:
     def __init__(self, api_key: str, *, report_poll_seconds: float = 5.0) -> None:
         self.api_key = api_key
+        self.report_no_data = False
         self.report_poll_seconds = max(0.1, report_poll_seconds)
         self.http = JsonHttpClient(endpoints.BASE_URL, marketplace="ym")
 
@@ -378,6 +379,7 @@ class YmClient:
         output_format: str = "CSV",
     ) -> str:
         """Start an asynchronous YM report generation without internal 420 retries."""
+        self.report_no_data = False
         orig_max_attempts = getattr(self.http, "max_attempts", 5)
         if hasattr(self.http, "max_attempts"):
             self.http.max_attempts = 1
@@ -410,6 +412,7 @@ class YmClient:
         sheet_name: str | None = None,
     ) -> list[dict[str, Any]]:
         """Poll GET /v2/reports/info/{report_id} until DONE and download parsed rows."""
+        self.report_no_data = False
         deadline = time.monotonic() + timeout_seconds
         while time.monotonic() < deadline:
             info = self.http.get(
@@ -424,10 +427,17 @@ class YmClient:
             if status in {"FAILED", "ERROR"}:
                 raise RuntimeError(f"Yandex Market report {report_id} failed: {report}")
             if status == "DONE":
+                if report.get("subStatus") == "NO_DATA":
+                    self.report_no_data = True
+                    return []
                 url = str(report.get("file") or report.get("url") or "")
                 if not url:
                     rows = report.get("rows")
-                    if not isinstance(rows, list) or any(not isinstance(row, dict) for row in rows):
+                    if (
+                        not rows
+                        or not isinstance(rows, list)
+                        or any(not isinstance(row, dict) for row in rows)
+                    ):
                         raise ValueError(
                             f"Yandex Market report {report_id} DONE response has no valid rows"
                             " or file"
@@ -474,6 +484,7 @@ class YmClient:
         *,
         timeout_seconds: float = 900,
     ) -> dict[str, list[dict[str, Any]]]:
+        self.report_no_data = False
         deadline = time.monotonic() + timeout_seconds
         while time.monotonic() < deadline:
             info = self.http.get(
@@ -488,9 +499,12 @@ class YmClient:
             if status in {"FAILED", "ERROR"}:
                 raise RuntimeError(f"Yandex Market report {report_id} failed: {report}")
             if status == "DONE":
+                if report.get("subStatus") == "NO_DATA":
+                    self.report_no_data = True
+                    return {}
                 url = str(report.get("file") or report.get("url") or "")
                 if not url:
-                    return {}
+                    raise ValueError(f"Yandex Market report {report_id} DONE response has no file")
                 validate_outbound_url(url, resolve=False)
                 resp: httpx.Response | None = None
                 last_exc: Exception | None = None
@@ -533,6 +547,7 @@ class YmClient:
         timeout_seconds: float = 900,
     ) -> dict[str, Any]:
         """Generate and fetch a shows-boost report returning BOTH campaigns and offers datasets."""
+        self.report_no_data = False
         sanitized_body: dict[str, Any] = {
             k: body[k] for k in ("businessId", "dateFrom", "dateTo", "attributionType") if k in body
         }
@@ -572,17 +587,8 @@ class YmClient:
             if status in {"FAILED", "ERROR"}:
                 raise RuntimeError(f"Yandex Market report {report_id} failed: {report}")
             if status == "DONE":
-                url = str(report.get("file") or report.get("url") or "")
-                if not url:
-                    rows = report.get("rows")
-                    if isinstance(rows, list) and all(isinstance(r, dict) for r in rows):
-                        return {
-                            "report_id": report_id,
-                            "status": status,
-                            "sheets": ["business_shows_boost_consolidated_campaigns"],
-                            "campaigns": list(rows),
-                            "offers": [],
-                        }
+                if report.get("subStatus") == "NO_DATA":
+                    self.report_no_data = True
                     return {
                         "report_id": report_id,
                         "status": status,
@@ -590,6 +596,20 @@ class YmClient:
                         "campaigns": [],
                         "offers": [],
                     }
+                url = str(report.get("file") or report.get("url") or "")
+                if not url:
+                    rows = report.get("rows")
+                    if rows and isinstance(rows, list) and all(isinstance(r, dict) for r in rows):
+                        return {
+                            "report_id": report_id,
+                            "status": status,
+                            "sheets": ["business_shows_boost_consolidated_campaigns"],
+                            "campaigns": list(rows),
+                            "offers": [],
+                        }
+                    raise ValueError(
+                        f"Yandex Market report {report_id} DONE response has no valid rows or file"
+                    )
                 campaigns, offers, sheet_names = self._download_shows_boost_archive(url)
                 return {
                     "report_id": report_id,
