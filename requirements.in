@@ -8,7 +8,7 @@ httpx==0.29.0
 prometheus_client==0.27.0
 pydantic==2.14.4
 pydantic-settings==2.16.4
-python-dotenv==1.2.4
+python-dotenv==1.2.5
 python-dateutil==4.0.0
 PyYAML==6.0.5
 redis==8.2.1
